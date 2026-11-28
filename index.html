@@ -9,16 +9,16 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>偷闲獭 · 番茄小说检索</title>
 <link rel="manifest" href="./manifest.json">
-<link rel="icon" href="./assets/otter.svg?v=31">
-<link rel="apple-touch-icon" href="./assets/icon-192.png?v=31">
+<link rel="icon" href="./assets/otter.svg?v=32">
+<link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=31">
+<link rel="stylesheet" href="./assets/site.css?v=32">
 </head>
 <body>
 <header>
   <div class="bar">
-    <div class="brand"><img src="./assets/otter.svg?v=31" alt="" width="30" height="30"><span>偷闲獭</span></div>
+    <div class="brand"><img src="./assets/otter.svg?v=32" alt="" width="30" height="30"><span>偷闲獭</span></div>
     <nav aria-label="发现作品" id="nav"></nav>
     <div class="headStats"><span><span class="deskOnly">收录 </span><b id="size">—</b> 本</span><span class="statSep">·</span><span class="meta">加载中</span></div>
     <button type="button" id="themeBtn" class="themeBtn" aria-pressed="false" aria-label="当前深色模式，点击切换浅色模式" title="切换浅色模式"><svg class="thMoon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><svg class="thSun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg><span class="themeLbl" id="themeLbl">深色</span></button>
@@ -229,7 +229,7 @@
     <div class="wxCard appCard">
       <div id="appModalWxTip" class="wxTipTop" hidden><span>微信内会拦截安装包下载</span><span class="wxArrow">请点右上角 ··· ↗</span></div>
       <div class="appHead">
-        <img src="./assets/otter.svg?v=31" alt="" width="40" height="40">
+        <img src="./assets/otter.svg?v=32" alt="" width="40" height="40">
         <div>
           <h3 id="appModalTitle">偷闲獭 App</h3>
           <div class="appSub"><span class="appVerPill" id="appModalMeta">Android v2.1.1 · 仅 69 KB</span></div>
@@ -265,11 +265,11 @@
 
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=31';
-import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=31';
-import {loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=31';
-import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=31';
-import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=31';
+import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=32';
+import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=32';
+import {loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=32';
+import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
+import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=32';
 let age='', submitted='', trendFilter='', scoreFilter='', urlNotice='';
 const ageChoices=[['','不限'],['3','近3个月'],['6','近半年'],['12','近一年']];
 const trendChoices=[['','全部'],['rising','一路在涨'],['rebound','回升中'],['flat','走平'],['falling','回落中']];
@@ -1084,7 +1084,7 @@ function refreshVisibleCardFavs(){
     btn.setAttribute('aria-pressed',String(on));
     if(on)btn.setAttribute('aria-haspopup','menu');
     else btn.removeAttribute('aria-haspopup');
-    btn.textContent=on?'✓ 已加入':'+ 书篓';
+    btn.textContent=on?'✓ 已加入 ▾':'+ 加入书篓';
     btn.title=on?'管理收藏或设养肥目标':'加入书篓';
   });
 }
@@ -1155,7 +1155,8 @@ function bookCard(b,index){
     ?'<a class="readApp" data-book-id="'+esc(b.id)+'" data-book-title="'+esc(b.title)+'" href="'+esc(linkToApp)+'">番茄读 ↗</a>'
     :'<a class="readApp readWeb" data-book-id="'+esc(b.id)+'" data-book-title="'+esc(b.title)+'" href="'+esc(official)+'" target="_blank" rel="noopener">去读 ↗</a>';
   const isSaved=hasBook(b.id);
-  const saveHtml='<button type="button" class="cardSaveBtn'+(isSaved?' active':'')+'" data-save-btn="'+esc(b.id)+'" aria-pressed="'+isSaved+'"'+(isSaved?' aria-haspopup="menu"':'')+' title="'+(isSaved?'管理收藏或设养肥目标':'加入书篓')+'">'+(isSaved?'✓ 已加入':'+ 书篓')+'</button><button type="button" class="cardMoreBtn" data-card-more="'+esc(b.id)+'" aria-haspopup="menu" aria-label="更多操作" title="更多操作">···</button>';
+  const blockBtnHtml='<button type="button" class="cardMoreBtn" data-card-more="'+esc(b.id)+'" aria-haspopup="menu" aria-label="屏蔽此书或题材" title="屏蔽此书或题材">屏蔽</button>';
+  const saveBtnHtml='<button type="button" class="cardSaveBtn'+(isSaved?' active':'')+'" data-save-btn="'+esc(b.id)+'" aria-pressed="'+isSaved+'"'+(isSaved?' aria-haspopup="menu"':'')+' title="'+(isSaved?'管理收藏或设养肥目标':'加入书篓')+'">'+(isSaved?'✓ 已加入 ▾':'+ 加入书篓')+'</button>';
   const title=rankBadge+'<a class="nameLink" href="'+esc(detailHref)+'" data-open-book="'+esc(b.id)+'" title="'+esc(b.title)+'">'+esc(b.title)+'</a>';
   const tone=Number(String(b.id).slice(-2))%4||0;
   const tqTitle=(b.title||'').replace(/[：:·\s].*$/,'').slice(0,5)||String(b.title||'').slice(0,5);
@@ -1180,11 +1181,11 @@ function bookCard(b,index){
     +historyRow
     +(b.intro?'<button type="button" class="blurb" aria-expanded="false">'+esc(b.intro)+'</button><div class="blurbFull" hidden></div>':'')
     +radarStrip
-    +'<div class="aud"><span class="audMain"><span class="audLbl">在读</span><b>'+esc(Number.isFinite(readersVal)?format(readersVal):b.readersText||'暂无')+'</b></span>'
+    +'<div class="aud"><div class="audMetrics"><span class="audMain"><span class="audLbl">在读</span><b>'+esc(Number.isFinite(readersVal)?format(readersVal):b.readersText||'暂无')+'</b></span>'
     +deltaHtml+denseWords+wordLabel
-    +'<div class="cardOps">'+saveHtml+'<button type="button" class="trend" aria-expanded="false">走势 ▾</button>'
-    +readCtaHtml
-    +'</div></div><div class="trendBox" hidden></div></article>';
+    +'</div><button type="button" class="trend" aria-expanded="false">走势 ▾</button></div>'
+    +'<div class="trendBox" hidden></div>'
+    +'<div class="cardActions">'+blockBtnHtml+'<div class="cardActionsRight">'+saveBtnHtml+readCtaHtml+'</div></div></article>';
 }
 const listing=el('list');
 function openInlineIntro(card,btn){
@@ -1550,7 +1551,7 @@ function renderPage(opts={}){
   listing.classList.toggle('sortByScore',mode==='rank'&&(mold===9||mold===10));
   const isSurgePos=mode==='rank'&&mold===8;
   const deltaCol=(curSort==='gain30'||(isSurgePos&&surgeWin===30))?'近30天':(curSort==='gain7'||curSort==='gain'||(isSurgePos&&surgeWin===7))?'近7天':'较昨日';
-  const headHtml=slice.length?'<div class="denseHead" aria-hidden="true"><span>#</span><span>书名 / 分类 · 作者</span><span class="dhNum">字数</span><span class="dhNum">在读</span><span class="dhNum">'+deltaCol+'</span><span class="dhNum">日更</span><span class="dhNum">走势</span></div>':'';
+  const headHtml=slice.length?'<div class="denseHead" aria-hidden="true"><span>#</span><span>书名 / 分类 · 作者</span><span class="dhNum">字数</span><span class="dhNum">在读</span><span class="dhNum">'+deltaCol+'</span><span class="dhNum">日更</span><span class="dhNum">操作</span></div>':'';
   listing.innerHTML=slice.length?(headHtml+slice.map(bookCard).join('')):'<div class="empty">'+emptyMsg+'</div>';
 }
 function resetFilters(defaultHeat){
@@ -1942,7 +1943,7 @@ function renderPop(){
     const b=resolveDetailBook(bid)||lookupBook(bid)||{id:bid,title:'作品 '+bid};
     const title=b.title||('作品 '+bid);
     pop.innerHTML=`<div class="popMenuHead">《${esc(title)}》</div>
-      <div class="popList" role="menu" aria-label="更多操作">
+      <div class="popList" role="menu" aria-label="屏蔽操作">
         <button type="button" class="popOpt popMenuItem" data-cm-act="hide"><div><b>不再展示这本</b><small class="popMenuSub">隐藏这本书，不影响书篓收藏</small></div></button>
         <button type="button" class="popOpt popMenuItem" data-cm-act="tags"><div><b>屏蔽题材…</b><small class="popMenuSub">只勾选你想屏蔽的分类或题材</small></div></button>
       </div>
@@ -2896,7 +2897,7 @@ el('mySubView').addEventListener('click',e=>{
     const rem=live?findAllBookBlockMatches(live,tagsFor(live,channel),{includeBook:false}):[];
     renderMySubPage();applyFilters({keepPage:true});
     if(mode==='shelf')renderShelfView();
-    showFavToast(rem.length?('已解除单书隐藏；该书仍命中「'+rem.map(r=>r.label).join('、')+'」'):'已恢复展示');
+    showFavToast(rem.length?('已从屏蔽书单恢复；该书仍命中「'+rem.map(r=>r.label).join('、')+'」'):'已恢复展示');
     return;
   }
   const addTagBtn=e.target.closest('[data-add-block-tag]');

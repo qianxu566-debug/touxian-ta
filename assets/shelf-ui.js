@@ -15,7 +15,7 @@ import {
   getActiveIdentity,
   matchBookBlock,
   findAllBookBlockMatches,
-} from './shelf.js?v=31';
+} from './shelf.js?v=32';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -138,7 +138,7 @@ export function renderShelfViewMarkup(ctx) {
   if (!items.length) {
     return {
       html: oldTipHtml + headRowHtml + filterBar
-        + '<div class="shelfEmpty"><div class="shelfEmptyTitle">书篓还是空的</div><p>在找书列表或作品详情页点击 <strong>+ 书篓</strong> 收集想看的作品，或点 <strong>🌱 设养肥目标</strong> 跟踪字数、日期或完结进度。</p><button type="button" class="dPrimaryBtn" id="shelfExploreBtn">去搜作品淘书</button></div>',
+        + '<div class="shelfEmpty"><div class="shelfEmptyTitle">书篓还是空的</div><p>在找书列表或作品详情页点击 <strong>+ 加入书篓</strong> 收集想看的作品，或点 <strong>🌱 设养肥目标</strong> 跟踪字数、日期或完结进度。</p><button type="button" class="dPrimaryBtn" id="shelfExploreBtn">去搜作品淘书</button></div>',
       counts: { items: 0, ready: unackedReadyCount },
     };
   }
@@ -269,7 +269,7 @@ export function renderMyDrawerMarkup(ctx) {
     <button type="button" class="myMenuItem" data-open-mypage="blocks" role="menuitem">
       <div class="myMenuText">
         <b>屏蔽管理</b>
-        <small>单书搜索管理 · 分类题材多选 · 关键词</small>
+        <small>已屏蔽书单 · 分类题材多选 · 关键词</small>
       </div>
       <span class="myMenuRight"><em>${totalBlocks}</em><i>›</i></span>
     </button>
@@ -325,7 +325,7 @@ function renderHistoryPageBody(ctx) {
         <div class="shelfMeta">${meta.map(esc).join(' · ')}</div>
         <div class="shelfOps">
           <button type="button" class="shelfDetailBtn" data-open-book="${esc(h.id)}">看详情</button>
-          <button type="button" class="cardSaveBtn${saved ? ' active' : ''}" data-save-btn="${esc(h.id)}" aria-pressed="${saved}"${saved ? ' aria-haspopup="menu"' : ''}>${saved ? '✓ 已加入' : '+ 书篓'}</button>
+          <button type="button" class="cardSaveBtn${saved ? ' active' : ''}" data-save-btn="${esc(h.id)}" aria-pressed="${saved}"${saved ? ' aria-haspopup="menu"' : ''}>${saved ? '✓ 已加入 ▾' : '+ 加入书篓'}</button>
           <button type="button" class="shelfRemoveBtn" data-hist-remove="${esc(h.id)}">删除</button>
         </div>
       </div>
@@ -351,12 +351,12 @@ function renderBlocksPageBody(ctx) {
   const clearBtnLabel = confirmAction === 'clearBlocks' ? '确认清空全部屏蔽？' : '清空全部';
 
   const topNote = `<div class="blockScopeNote">
-    <div>在此集中管理「不再展示的单书」、屏蔽题材标签和关键词，四个找书入口（搜作品、排行榜、扫榜、首秀）统一生效。</div>
+    <div>在此集中管理「已屏蔽书单」、屏蔽题材标签和关键词，四个找书入口（搜作品、排行榜、扫榜、首秀）统一生效。</div>
     ${totalBlocks ? `<button type="button" class="shelfDangerBtn${confirmAction === 'clearBlocks' ? ' armed' : ''}" id="clearBlocksBtn">${clearBtnLabel}</button>` : ''}
   </div>`;
 
   const subTabs = `<div class="blockSubTabs" role="tablist" aria-label="屏蔽类型切换">
-    <button type="button" class="bstBtn${activeTab === 'books' ? ' active' : ''}" data-block-subtab="books">已屏蔽单书 <em>${blocks.books.length}</em></button>
+    <button type="button" class="bstBtn${activeTab === 'books' ? ' active' : ''}" data-block-subtab="books">已屏蔽书单 <em>${blocks.books.length}</em></button>
     <button type="button" class="bstBtn${activeTab === 'tags' ? ' active' : ''}" data-block-subtab="tags">屏蔽标签 <em>${blocks.tags.length}</em></button>
     <button type="button" class="bstBtn${activeTab === 'keywords' ? ' active' : ''}" data-block-subtab="keywords">屏蔽关键词 <em>${blocks.keywords.length}</em></button>
   </div>`;
@@ -383,12 +383,12 @@ function renderBlocksPageBody(ctx) {
         <input type="search" id="blockBookSearchInput" value="${esc(blockBookQuery)}" placeholder="在已屏蔽作品中搜索书名或作者…">
         ${qClean ? '<button type="button" class="blockSearchClear" id="blockBookSearchClear" aria-label="清空搜索">✕</button>' : ''}
       </div>
-      <span class="blockSearchMeta">${qClean ? `匹配 ${matched.length} / ${blocks.books.length} 本` : `共 ${blocks.books.length} / ${MAX_BLOCKED_BOOKS} 本`}</span>
+      <span class="blockSearchMeta">${qClean ? `匹配 ${matched.length} / ${blocks.books.length} 本` : `仅计手动单本屏蔽 · 共 ${blocks.books.length} / ${MAX_BLOCKED_BOOKS} 本`}</span>
     </div>`;
 
     let listHtml = '';
     if (!blocks.books.length) {
-      listHtml = '<div class="blockEmptyHint">暂无单书屏蔽（可在找书卡片点「···」或详情页点「不再展示这本」添加）。</div>';
+      listHtml = '<div class="blockEmptyHint">暂无已屏蔽书单（仅记录手动点「不再展示这本」的作品；可在卡片点「屏蔽」或详情页添加，屏蔽标签与关键词不会加入此处、不占名额）。</div>';
     } else if (!matched.length) {
       listHtml = '<div class="blockEmptyHint">没有找到匹配「' + esc(qClean) + '」的已屏蔽作品。</div>';
     } else {
@@ -396,7 +396,7 @@ function renderBlocksPageBody(ctx) {
         const live = typeof lookupBook === 'function' ? lookupBook(b.id) : null;
         const otherMatches = findAllBookBlockMatches(live || b, live && typeof tagsForBook === 'function' ? tagsForBook(live) : null, { includeBook: false });
         const alsoHitHtml = otherMatches.length
-          ? `<div class="blockAlsoHit">同时命中：${otherMatches.map((m) => esc(m.label)).join('、')}（解除单书后仍会隐藏）</div>`
+          ? `<div class="blockAlsoHit">同时命中：${otherMatches.map((m) => esc(m.label)).join('、')}（移出书单后仍会因上述规则隐藏）</div>`
           : '';
         return `<div class="blockBookRow">
           <div class="blockBookInfo">
@@ -493,7 +493,7 @@ function renderBackupPageBody(ctx) {
       <ul class="bpDiffList">
         <li><b>书篓作品</b>：备份包共 ${it.incomingTotal} 本 → <strong>新增 +${it.added}</strong> · <strong>更新 ${it.updated}</strong> · 保持 ${it.kept} → 合并后共 <b>${it.mergedTotal}</b> 本</li>
         <li><b>游客足迹</b>：合并后新增 +${hist.added} 条 → 共 <b>${hist.mergedTotal}</b> 条（上限 ${MAX_HISTORY}）</li>
-        <li><b>屏蔽规则</b>：单书 +${blk.booksAdded} · 标签 +${blk.tagsAdded} · 关键词 +${blk.keywordsAdded} → 共 <b>${blk.mergedTotal}</b> 条</li>
+        <li><b>屏蔽规则</b>：已屏蔽书单 +${blk.booksAdded} · 标签 +${blk.tagsAdded} · 关键词 +${blk.keywordsAdded} → 共 <b>${blk.mergedTotal}</b> 条</li>
         ${prefs.changed ? `<li><b>默认养肥目标</b>：${esc(fmtWanTarget(prefs.currentFattenWords))} → ${esc(fmtWanTarget(prefs.incomingFattenWords))}</li>` : ''}
       </ul>
       <div class="bpModeRow">

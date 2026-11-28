@@ -1,4 +1,4 @@
-import { isAndroidAppShell } from './reader.js?v=31';
+import { isAndroidAppShell } from './reader.js?v=32';
 
 const SHELF_KEY = 'touxian-shelf-v1';
 const NATIVE_MIGRATED_KEY = 'touxian-shelf-native-migrated-v1';
@@ -1064,7 +1064,7 @@ export function blockBook(book) {
   const current = loadShelf({ forceReload: true });
   const curBooks = current.blocks?.books || {};
   if (!curBooks[bid] && Object.keys(curBooks).length >= MAX_BLOCKED_BOOKS) {
-    return { ok: false, error: `单书屏蔽最多保留 ${MAX_BLOCKED_BOOKS} 本` };
+    return { ok: false, error: `已屏蔽书单最多保留 ${MAX_BLOCKED_BOOKS} 本` };
   }
   const nowIso = new Date().toISOString();
   const nextBooks = {
