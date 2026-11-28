@@ -1,4 +1,4 @@
-import { isAndroidAppShell } from './reader.js?v=29';
+import { isAndroidAppShell } from './reader.js?v=30';
 
 const SHELF_KEY = 'touxian-shelf-v1';
 const NATIVE_MIGRATED_KEY = 'touxian-shelf-native-migrated-v1';
@@ -34,7 +34,7 @@ function emptyShelf() {
     v: 1,
     updatedAt: '',
     items: {},
-    prefs: { defaultFattenWords: DEFAULT_FATTEN_WORDS },
+    prefs: { defaultFattenWords: DEFAULT_FATTEN_WORDS, hideDoneInLists: true },
     history: [],
     histories: { guest: [] },
     blocks: { books: {}, tags: [], keywords: [] },
@@ -191,7 +191,7 @@ function normalizeShelf(raw) {
     const customTarget = item.fattenTargetWords != null ? normalizeFattenWords(item.fattenTargetWords, null) : null;
     cleanItems[bid] = {
       id: bid,
-      state: item.state === 'reading' || item.state === 'done' ? item.state : 'want',
+      state: item.state === 'done' ? 'done' : 'want',
       fatten: Boolean(item.fatten),
       fattenMode: normalizeFattenMode(item.fattenMode),
       fattenTargetWords: customTarget,
@@ -204,6 +204,7 @@ function normalizeShelf(raw) {
   }
 
   const defaultFattenWords = normalizeFattenWords(raw.prefs?.defaultFattenWords, DEFAULT_FATTEN_WORDS);
+  const hideDoneInLists = raw.prefs?.hideDoneInLists === false ? false : true;
 
   const histories = {};
   if (raw.histories && typeof raw.histories === 'object' && !Array.isArray(raw.histories)) {
@@ -239,7 +240,7 @@ function normalizeShelf(raw) {
     v: 1,
     updatedAt: String(raw.updatedAt || ''),
     items: cleanItems,
-    prefs: { defaultFattenWords },
+    prefs: { defaultFattenWords, hideDoneInLists },
     history: histories.guest,
     histories,
     blocks: {
@@ -377,9 +378,14 @@ export function mergeShelfStates(nativeRaw, legacyRaw, { historyTargetIdentity =
 
   // Merge prefs
   let defaultFattenWords = nat.prefs.defaultFattenWords;
+  let hideDoneInLists = nat.prefs.hideDoneInLists;
   let prefsChanged = false;
   if (defaultFattenWords === DEFAULT_FATTEN_WORDS && legState.prefs.defaultFattenWords !== DEFAULT_FATTEN_WORDS) {
     defaultFattenWords = legState.prefs.defaultFattenWords;
+    prefsChanged = true;
+  }
+  if (!nat.updatedAt && legState.prefs.hideDoneInLists === false) {
+    hideDoneInLists = false;
     prefsChanged = true;
   }
 
@@ -398,7 +404,7 @@ export function mergeShelfStates(nativeRaw, legacyRaw, { historyTargetIdentity =
       v: 1,
       updatedAt,
       items,
-      prefs: { defaultFattenWords },
+      prefs: { defaultFattenWords, hideDoneInLists },
       history: mergedHistories.guest,
       histories: mergedHistories,
       blocks: {
@@ -587,6 +593,28 @@ export function getDefaultFattenWords() {
   return loadShelf().prefs?.defaultFattenWords || DEFAULT_FATTEN_WORDS;
 }
 
+export function getHideDoneInLists() {
+  return loadShelf().prefs?.hideDoneInLists !== false;
+}
+
+export function setHideDoneInLists(enabled) {
+  const current = loadShelf({ forceReload: true });
+  const nextVal = Boolean(enabled);
+  const nextState = {
+    ...current,
+    updatedAt: new Date().toISOString(),
+    prefs: { ...current.prefs, hideDoneInLists: nextVal },
+  };
+  const writeRes = writeShelfState(nextState);
+  return writeRes.ok ? { ok: true, hideDoneInLists: nextVal } : writeRes;
+}
+
+export function isBookDone(id) {
+  const bid = String(id || '').trim();
+  if (!bid) return false;
+  return loadShelf().items[bid]?.state === 'done';
+}
+
 export function setDefaultFattenWords(words) {
   const clean = normalizeFattenWords(words, null);
   if (!clean) return { ok: false, error: '目标字数须在 5 万～1000 万字之间' };
@@ -688,7 +716,7 @@ export function toggleShelfBook(book, obsDate = '') {
 export function setShelfItemState(id, nextStateVal) {
   const bid = String(id || '').trim();
   if (!bid) return { ok: false, error: '无效书号' };
-  const valid = nextStateVal === 'reading' || nextStateVal === 'done' ? nextStateVal : nextStateVal === 'want' ? 'want' : '';
+  const valid = nextStateVal === 'done' ? 'done' : (nextStateVal === 'want' || nextStateVal === 'reading' ? 'want' : '');
   if (!valid) return { ok: false, error: '无效书篓状态' };
   const current = loadShelf({ forceReload: true });
   const existing = current.items[bid];
@@ -697,6 +725,8 @@ export function setShelfItemState(id, nextStateVal) {
   const nextItem = {
     ...existing,
     state: valid,
+    fatten: valid === 'done' ? false : existing.fatten,
+    fattenAckKey: valid === 'done' ? '' : existing.fattenAckKey,
     updatedAt: nowIso,
   };
   const writeRes = writeShelfState({
@@ -705,6 +735,33 @@ export function setShelfItemState(id, nextStateVal) {
     items: { ...current.items, [bid]: nextItem },
   });
   return writeRes.ok ? { ok: true, item: nextItem } : writeRes;
+}
+
+export function markBookDone(bookOrId, obsDate = '') {
+  const isObj = bookOrId && typeof bookOrId === 'object';
+  const bid = String(isObj ? bookOrId.id : bookOrId || '').trim();
+  if (!bid) return { ok: false, error: '无效书号' };
+  const current = loadShelf({ forceReload: true });
+  const existing = current.items[bid];
+  const nowIso = new Date().toISOString();
+  const nextItem = {
+    id: bid,
+    state: 'done',
+    fatten: false,
+    fattenMode: normalizeFattenMode(existing?.fattenMode),
+    fattenTargetWords: existing?.fattenTargetWords ?? null,
+    fattenTargetDate: existing?.fattenTargetDate || '',
+    fattenAckKey: '',
+    addedAt: existing?.addedAt || nowIso,
+    updatedAt: nowIso,
+    snap: isObj ? buildSnapshot(bookOrId, obsDate, existing?.snap) : cleanSnap(existing?.snap),
+  };
+  const writeRes = writeShelfState({
+    ...current,
+    updatedAt: nowIso,
+    items: { ...current.items, [bid]: nextItem },
+  });
+  return writeRes.ok ? { ok: true, added: !existing, item: nextItem } : writeRes;
 }
 
 export function setShelfItemFatten(id, enabled, targetWords = undefined) {
@@ -767,7 +824,7 @@ export function configureBookFatten(bookOrId, opts = {}, obsDate = '') {
   const nowIso = new Date().toISOString();
   const nextItem = {
     id: bid,
-    state: existing?.state || 'want', // Preserve existing want/reading/done state cleanly
+    state: 'want', // Fattening books belong to active 待看 + 🌱 养肥
     fatten: true,
     fattenMode,
     fattenTargetWords: nextWords,

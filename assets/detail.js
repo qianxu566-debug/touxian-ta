@@ -1,5 +1,5 @@
-import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=29';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=29';
+import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=30';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=30';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -688,20 +688,16 @@ export function renderDetailMarkup(ctx) {
         <div class="dActRow">
           <a class="dPrimaryBtn dReadPrimary" id="detailReadPrimary" data-kind="${readAct.primary.kind}" data-book-id="${esc(book.id)}" data-book-title="${esc(book.title)}" href="${esc(readAct.primary.href)}"${readAct.primary.kind === 'web' ? ' target="_blank" rel="noopener"' : ''}>${esc(readAct.primary.label)}</a>
           ${readAct.secondary ? `<a class="dSecBtn" href="${esc(readAct.secondary.href)}" target="_blank" rel="noopener">${esc(readAct.secondary.label)}</a>` : ''}
-          <button type="button" class="dFavBtn${saved ? ' active' : ''}" id="detailFavBtn" aria-pressed="${saved}">${saved ? '★ 已加入书篓' : '☆ 加入书篓'}</button>
+          <button type="button" class="dFavBtn${saved ? ' active' : ''}" id="detailFavBtn" aria-pressed="${saved}">${saved ? (shelfItem?.state === 'done' ? '★ 已在书篓' : '★ 已在待看') : '☆ 加入待看'}</button>
           <button type="button" class="dFattenActBtn${shelfItem?.fatten ? ' active' : ''}" id="detailFattenBtn" aria-pressed="${Boolean(shelfItem?.fatten)}">${shelfItem?.fatten ? '🌱 养肥中（改目标）' : '🌱 养肥'}</button>
+          <button type="button" class="dDoneActBtn${shelfItem?.state === 'done' ? ' active' : ''}" id="detailDoneBtn" aria-pressed="${shelfItem?.state === 'done'}">${shelfItem?.state === 'done' ? '✓ 已看' : '标为已看'}</button>
           <button type="button" class="dBlockBtn${isSingleBookBlocked ? ' active' : ''}" id="detailBlockBtn" aria-pressed="${isSingleBookBlocked}" title="仅屏蔽此单书，不影响同名作者其他作品">${isSingleBookBlocked ? '已屏蔽此书' : '屏蔽此书'}</button>
         </div>
-        ${saved && shelfItem ? `<div class="dShelfControls">
-          <div class="shelfStateSeg" role="group" aria-label="书篓阅读状态">
-            ${[['want', '想看'], ['reading', '在读'], ['done', '已看']].map(([k, lbl]) =>
-              `<button type="button" class="ssBtn${shelfItem.state === k ? ' active' : ''}" data-detail-state="${k}" aria-pressed="${shelfItem.state === k}">${lbl}</button>`
-            ).join('')}
-          </div>
-          ${shelfItem.fatten ? `<span class="dFattenInfo">${esc(fattenEval?.targetDesc || '养肥中')}</span>` : ''}
-          ${shelfItem.fatten && fattenEval?.alerts?.length ? fattenEval.alerts.map((a) => `<span class="fAlertPill ${esc(a.tone)}">${esc(a.label)}</span>`).join('') : ''}
-          ${shelfItem.fatten && fattenEval?.warnBadges?.length ? fattenEval.warnBadges.map((w) => `<span class="fAlertPill ${esc(w.tone)}">${esc(w.label)}</span>`).join('') : ''}
-          ${shelfItem.fatten ? '<button type="button" class="fCancelInlineBtn" id="detailCancelFattenBtn">取消养肥</button>' : ''}
+        ${saved && shelfItem?.fatten ? `<div class="dShelfControls">
+          <span class="dFattenInfo">${esc(fattenEval?.targetDesc || '养肥中')}</span>
+          ${fattenEval?.alerts?.length ? fattenEval.alerts.map((a) => `<span class="fAlertPill ${esc(a.tone)}">${esc(a.label)}</span>`).join('') : ''}
+          ${fattenEval?.warnBadges?.length ? fattenEval.warnBadges.map((w) => `<span class="fAlertPill ${esc(w.tone)}">${esc(w.label)}</span>`).join('') : ''}
+          <button type="button" class="fCancelInlineBtn" id="detailCancelFattenBtn">取消养肥</button>
         </div>` : ''}
         ${blockMatch?.blocked && !isSingleBookBlocked ? `<div class="dBlockNotice">当前作品命中你的屏蔽规则：<strong>${esc(blockMatch.label)}</strong></div>` : ''}
         <div class="dToast" id="detailToast" role="status"${toastMsg ? '' : ' hidden'}>${esc(toastMsg)}</div>

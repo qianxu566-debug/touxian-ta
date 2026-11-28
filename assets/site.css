@@ -1924,37 +1924,8 @@ body.rankSimple .activeBar { display: none !important; }
   color: var(--ink-1);
 }
 .pager span { font-size: 12.5px; color: var(--ink-3); }
-
-.coverage {
-  margin-top: 20px;
-  padding: 12px 15px;
-  border-radius: 12px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-1);
-  font-size: 12.5px;
-  color: var(--ink-3);
-}
-.coverage summary {
-  cursor: pointer;
-  color: var(--ink-2);
-  font-weight: 600;
-}
-.coverage p { margin: 8px 0 0; line-height: 1.65; }
-footer {
-  padding-top: 16px;
-  padding-bottom: 30px;
-  font-size: 12px;
-  color: var(--ink-4);
-}
-footer a { color: var(--ink-3); }
-.footLinkBtn {
-  border: 0;
-  background: transparent;
-  padding: 0;
-  color: var(--accent);
-  font-size: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+@media (max-width: 680px) {
+  .pager { margin-bottom: 24px; }
 }
 
 /* WeChat Modal */
@@ -3725,43 +3696,6 @@ body.shelfMode .coverage {
   font-weight: 600;
 }
 .blockedCountChip:hover { color: var(--accent); border-color: var(--accent); }
-article.book.blockedRankCard {
-  padding: 10px 14px;
-  opacity: 0.72;
-  background: var(--bg-sunken);
-}
-.blockedRankRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 10px;
-}
-.blockedRankMain {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px;
-  font-size: 12.5px;
-  color: var(--ink-3);
-  min-width: 0;
-}
-.blockedRankTitle { color: var(--ink-2); font-weight: 600; }
-.blockedRankOps { display: flex; align-items: center; gap: 6px; }
-.rankFoldBanner {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-bottom: 8px;
-  padding: 5px 9px;
-  border-radius: 7px;
-  background: var(--bg-sunken);
-  border: 1px dashed var(--line-2);
-  font-size: 11.5px;
-  color: var(--ink-3);
-}
 .shelfBody {
   min-width: 0;
   display: flex;
@@ -4730,6 +4664,79 @@ html[data-theme="light"] .fBannerGoBtn {
   border: 1px dashed var(--line-2);
   margin-bottom: 10px;
 }
+.myDrawerCoverage {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--bg-sunken);
+  border: 1px solid var(--line-1);
+}
+.myDrawerCoverage summary {
+  cursor: pointer;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.myDrawerCoverageBody p {
+  margin: 6px 0 0;
+  font-size: 11px;
+  line-height: 1.55;
+  color: var(--ink-3);
+}
+.doneCardTag {
+  flex: none;
+  margin-top: 2px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  background: var(--pill);
+  color: var(--ink-3);
+}
+.shelfDoneBtn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-sunken);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.shelfDoneBtn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.doneFilterNotice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 10px;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  font-size: 12px;
+  color: var(--ink-2);
+}
+.dDoneActBtn {
+  height: 38px;
+  padding: 0 13px;
+  border-radius: 10px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-sunken);
+  color: var(--ink-1);
+  font-size: 13px;
+  font-weight: 600;
+}
+.dDoneActBtn.active {
+  background: var(--accent-tint);
+  border-color: rgba(114, 216, 196, 0.45);
+  color: var(--accent);
+}
 .myDrawerEnvLine {
   display: flex;
   align-items: center;
@@ -5137,7 +5144,7 @@ html[data-theme="light"] .blockCard {
   .dCoverBox { width: 78px; }
   .dTitle { font-size: 17.5px; }
   .dPrimaryBtn { flex: 1 1 100%; }
-  .dSecBtn, .dFavBtn, .dFattenActBtn { flex: 1 1 auto; }
+  .dSecBtn, .dFavBtn, .dFattenActBtn, .dDoneActBtn { flex: 1 1 auto; }
   .dStatItem b { font-size: 17px; }
   .shelfItem { grid-template-columns: 60px minmax(0, 1fr); gap: 10px; padding: 12px; }
   .shelfItem .cover { width: 60px; }
