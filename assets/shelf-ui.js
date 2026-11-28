@@ -13,8 +13,9 @@ import {
   getNativeAppVersion,
   shouldShowOldAppTip,
   getActiveIdentity,
-  getHideDoneInLists,
-} from './shelf.js?v=30';
+  matchBookBlock,
+  findAllBookBlockMatches,
+} from './shelf.js?v=31';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -71,8 +72,9 @@ export function renderShelfViewMarkup(ctx) {
   const items = listShelfItems();
   const defaultTarget = getDefaultFattenWords();
   const {
-    stateFilter: rawStateFilter = 'want',
+    stateFilter: rawStateFilter = 'all',
     lookupBook,
+    tagsForBook = null,
     coverSource,
     resolveReadAction,
     latestObsDate = '',
@@ -80,24 +82,20 @@ export function renderShelfViewMarkup(ctx) {
     radarReady = false,
     refNowSec = Math.floor(Date.now() / 1000),
     todayStr = '',
+    fattenBannerExpanded = false,
   } = ctx;
 
-  const stateFilter = rawStateFilter === 'fatten' || rawStateFilter === 'done' ? rawStateFilter : 'want';
-  const hideDone = getHideDoneInLists();
+  const stateFilter = rawStateFilter === 'fatten' ? 'fatten' : 'all';
 
   const evaluated = items.map((it) => {
     const live = lookupBook(it.id);
-    const fattenEval = evaluateFattenAlerts(it, live, refNowSec, defaultTarget, todayStr);
     const isLostCatalog = Boolean(coreReady && radarReady && !live);
+    const fattenEval = evaluateFattenAlerts(it, live, refNowSec, defaultTarget, todayStr, { isLostCatalog });
     return { it, live, fattenEval, isLostCatalog };
   });
 
-  const wantItems = evaluated.filter((x) => x.it.state !== 'done');
-  const fattenItems = wantItems.filter((x) => x.it.fatten);
-  const doneItems = evaluated.filter((x) => x.it.state === 'done');
-  const cntWant = wantItems.length;
+  const fattenItems = evaluated.filter((x) => x.it.fatten);
   const cntFatten = fattenItems.length;
-  const cntDone = doneItems.length;
   const unackedReadyItems = fattenItems.filter((x) => x.fattenEval.isUnackedReady);
   const unackedReadyCount = unackedReadyItems.length;
 
@@ -109,10 +107,9 @@ export function renderShelfViewMarkup(ctx) {
     <h1 class="shelfPageTitle">书篓</h1>
   </div>`;
 
-  const filterBar = `<div class="shelfFilterBar" role="tablist" aria-label="书篓分组筛选">
-    <button type="button" class="sfChip${stateFilter === 'want' ? ' active' : ''}" data-sf="want" aria-pressed="${stateFilter === 'want'}">待看 <em>${cntWant}</em></button>
-    <button type="button" class="sfChip${stateFilter === 'fatten' ? ' active' : ''}" data-sf="fatten" aria-pressed="${stateFilter === 'fatten'}">🌱 养肥 <em>${cntFatten}</em>${unackedReadyCount ? `<span class="fattenAlertCnt" title="有 ${unackedReadyCount} 本养肥已达标">${unackedReadyCount}</span>` : ''}</button>
-    <button type="button" class="sfChip${stateFilter === 'done' ? ' active' : ''}" data-sf="done" aria-pressed="${stateFilter === 'done'}">已看 <em>${cntDone}</em></button>
+  const filterBar = `<div class="shelfFilterBar" role="tablist" aria-label="书篓筛选">
+    <button type="button" class="sfChip${stateFilter === 'all' ? ' active' : ''}" data-sf="all" aria-pressed="${stateFilter === 'all'}">全部 <em>${items.length}</em></button>
+    <button type="button" class="sfChip${stateFilter === 'fatten' ? ' active' : ''}" data-sf="fatten" aria-pressed="${stateFilter === 'fatten'}">🌱 养肥中 <em>${cntFatten}</em>${unackedReadyCount ? `<span class="fattenAlertCnt" title="有 ${unackedReadyCount} 条养肥提醒">${unackedReadyCount}</span>` : ''}</button>
   </div>`;
 
   const ackMap = {};
@@ -120,43 +117,38 @@ export function renderShelfViewMarkup(ctx) {
     if (x.fattenEval.eventKey) ackMap[x.it.id] = x.fattenEval.eventKey;
   }
 
-  // Show banner ONLY when there is at least one unacknowledged ready book and not already in fatten tab
-  const readyBannerHtml = (unackedReadyCount > 0 && stateFilter !== 'fatten')
-    ? `<div class="fattenReadyBanner" data-fatten-ack-map="${esc(JSON.stringify(ackMap))}" role="status">
-        <span class="fattenReadyTxt">🎉 有 <b>${unackedReadyCount}</b> 本养肥作品已达标可看</span>
+  // Unified top banner: shown ONLY when there is at least one unacknowledged ready event
+  let readyBannerHtml = '';
+  if (unackedReadyCount > 0) {
+    const reasonsHtml = unackedReadyItems.map((x) =>
+      `<li class="fBannerItem"><a href="?book=${encodeURIComponent(x.it.id)}" data-open-book="${esc(x.it.id)}">${esc(x.fattenEval.bannerText)}</a></li>`
+    ).join('');
+    readyBannerHtml = `<div class="fattenReadyBanner" data-fatten-ack-map="${esc(JSON.stringify(ackMap))}" role="status">
+      <div class="fBannerHead">
+        <span class="fattenReadyTxt">🌱 <strong>养肥提醒</strong> · ${unackedReadyCount} 本有新动态</span>
         <div class="fattenReadyOps">
-          <button type="button" class="fBannerGoBtn" id="fattenBannerGoBtn">去查看 ›</button>
+          <button type="button" class="fBannerGoBtn" id="fattenBannerToggleBtn" aria-expanded="${fattenBannerExpanded}">${fattenBannerExpanded ? '收起详情 ▴' : '查看详情 ▾'}</button>
           <button type="button" class="fBannerAckBtn" id="fattenBannerAckBtn">知道了</button>
         </div>
-      </div>`
-    : '';
-
-  const doneNoticeHtml = stateFilter === 'done'
-    ? `<div class="doneFilterNotice" role="status">
-        <span>${hideDone ? '已看作品默认在搜作品、排行榜、扫榜、首秀中自动隐藏，方便专注淘新书' : '当前已关闭列表隐藏，已看作品会在列表中显示「已看」角标'}</span>
-        <button type="button" class="shelfDetailBtn" id="shelfToggleHideDoneBtn">${hideDone ? '改为列表显示' : '改为自动隐藏'}</button>
-      </div>`
-    : '';
+      </div>
+      ${fattenBannerExpanded ? `<ul class="fBannerList">${reasonsHtml}</ul>` : ''}
+    </div>`;
+  }
 
   if (!items.length) {
     return {
       html: oldTipHtml + headRowHtml + filterBar
-        + '<div class="shelfEmpty"><div class="shelfEmptyTitle">书篓还是空的</div><p>在任意书籍名片或作品详情页点击 <strong>☆ 加入待看</strong>，或直接点 <strong>🌱 养肥</strong> 设定追更目标、点 <strong>标为已看</strong> 归档逛榜避重。</p><button type="button" class="dPrimaryBtn" id="shelfExploreBtn">去搜作品淘书</button></div>',
+        + '<div class="shelfEmpty"><div class="shelfEmptyTitle">书篓还是空的</div><p>在找书列表或作品详情页点击 <strong>+ 书篓</strong> 收集想看的作品，或点 <strong>🌱 设养肥目标</strong> 跟踪字数、日期或完结进度。</p><button type="button" class="dPrimaryBtn" id="shelfExploreBtn">去搜作品淘书</button></div>',
       counts: { items: 0, ready: unackedReadyCount },
     };
   }
 
-  const visible = stateFilter === 'fatten' ? fattenItems : (stateFilter === 'done' ? doneItems : wantItems);
+  const visible = stateFilter === 'fatten' ? fattenItems : evaluated;
 
   if (!visible.length) {
-    const emptyDesc = stateFilter === 'fatten'
-      ? '在待看卡片或作品详情页点击「🌱 养肥」设定字数、完结或日期目标。'
-      : stateFilter === 'done'
-        ? '可将读完或早年看过的好书标为「已看」留档，淘新书时默认自动隐藏不刷屏。'
-        : '所有已看作品都在「已看」分组留档，可去搜作品继续淘书。';
     return {
-      html: oldTipHtml + headRowHtml + filterBar + readyBannerHtml + doneNoticeHtml
-        + `<div class="shelfEmpty"><div class="shelfEmptyTitle">当前分组下暂无作品</div><p>${emptyDesc}</p><button type="button" class="dGhostBtn" data-sf="${stateFilter === 'want' ? 'done' : 'want'}">${stateFilter === 'want' ? '查看已看分组' : '回到待看'}</button></div>`,
+      html: oldTipHtml + headRowHtml + filterBar + readyBannerHtml
+        + '<div class="shelfEmpty"><div class="shelfEmptyTitle">暂无养肥中作品</div><p>可在已收藏作品下方或作品详情页点击「🌱 养肥」设定字数、完结或日期目标。</p><button type="button" class="dGhostBtn" data-sf="all">回到全部书篓</button></div>',
       counts: { items: items.length, ready: unackedReadyCount },
     };
   }
@@ -167,32 +159,31 @@ export function renderShelfViewMarkup(ctx) {
     const author = live?.author || snap.author || '';
     const prims = (live?.primary?.length ? live.primary : snap.primary) || [];
     const words = Number.isFinite(live?.words) ? live.words : snap.words;
-    const statusStr = live?.status || snap.status || '';
+    const statusStr = isLostCatalog ? '' : (live?.status || snap.status || '');
     const readersVal = Number.isFinite(live?.readers) ? live.readers : snap.readers;
     const scoreVal = (Number.isFinite(live?.score) && live.score > 0) ? live.score : (Number.isFinite(snap.score) && snap.score > 0 ? snap.score : null);
     const cover = live ? coverSource(live) : (snap.coverUrl && snap.coverUrl.startsWith('https://') ? snap.coverUrl : '');
     const obsDate = live ? (latestObsDate || snap.obsDate || '') : (snap.obsDate || '');
     const readAct = resolveReadAction({ id: it.id, title });
     const metaParts = [prims[0], author, fmtWords(words), statusStr, scoreVal !== null ? `★ ${scoreVal.toFixed(1)}` : ''].filter(Boolean);
-    const isDoneItem = it.state === 'done';
 
-    const controlsLineHtml = isDoneItem
-      ? ''
-      : `<div class="shelfControlsLine">
-          <button type="button" class="shelfFattenBtn${it.fatten ? ' active' : ''}" data-open-fatten-modal="${esc(it.id)}" aria-pressed="${it.fatten}">${it.fatten ? '🌱 养肥中' : '🌱 养肥'}</button>
-          <button type="button" class="shelfDoneBtn" data-mark-done-id="${esc(it.id)}">✓ 标为已看</button>
-        </div>`;
+    const blkTarget = live || { ...snap, id: it.id };
+    const blkMatch = matchBookBlock(blkTarget, live && tagsForBook ? tagsForBook(live) : null);
+    const hiddenHintHtml = blkMatch.blocked
+      ? `<div class="shelfHiddenHint">已在找书列表隐藏（${esc(blkMatch.label)}）</div>`
+      : '';
 
     let fattenRowHtml = '';
-    if (!isDoneItem && it.fatten) {
+    if (it.fatten) {
       const readyPills = fattenEval.alerts.map((a) => `<span class="fAlertPill ${esc(a.tone)}">${esc(a.label)}</span>`).join('');
       const warnPills = fattenEval.warnBadges.map((w) => `<span class="fAlertPill ${esc(w.tone)}">${esc(w.label)}</span>`).join('');
       let progText = '';
       if (!fattenEval.isReady) {
         if (fattenEval.mode === 'completed') {
-          progText = `<span class="fProgText">🌱 等完结 · 当前 ${esc(statusStr || '连载状态待核')}</span>`;
+          progText = `<span class="fProgText">🌱 等完结 · 当前 ${esc(statusStr || '状态待核')}</span>`;
         } else if (fattenEval.mode === 'date') {
-          progText = `<span class="fProgText">🌱 ${esc(fattenEval.targetDesc)}</span>`;
+          const doneSuffix = statusStr === '已完结' ? ' · 已完结，到期提醒' : '';
+          progText = `<span class="fProgText">🌱 ${esc(fattenEval.targetDesc + doneSuffix)}</span>`;
         } else {
           progText = `<span class="fProgText">🌱 ${fmtWords(fattenEval.currentWords) || '待测'} / ${fmtWanTarget(fattenEval.targetWords)} (${fattenEval.progressPct}%)</span>`;
         }
@@ -202,13 +193,10 @@ export function renderShelfViewMarkup(ctx) {
       </div>`;
     }
 
-    const opsHtml = isDoneItem
-      ? `<button type="button" class="shelfDetailBtn" data-shelf-state-id="${esc(it.id)}" data-shelf-state="want">移回待看</button>
-         <button type="button" class="shelfDetailBtn" data-open-book="${esc(it.id)}">详情</button>
-         <button type="button" class="shelfRemoveBtn" data-shelf-remove="${esc(it.id)}">移出</button>`
-      : `<a class="readApp" data-book-id="${esc(it.id)}" data-book-title="${esc(title)}" data-kind="${esc(readAct.primary.kind)}" href="${esc(readAct.primary.href)}"${readAct.primary.kind === 'web' ? ' target="_blank" rel="noopener"' : ''}>${esc(readAct.primary.kind === 'app' ? '番茄读 ↗' : '网页读 ↗')}</a>
-         <button type="button" class="shelfDetailBtn" data-open-book="${esc(it.id)}">详情</button>
-         <button type="button" class="shelfRemoveBtn" data-shelf-remove="${esc(it.id)}">移出</button>`;
+    const opsHtml = `<a class="readApp" data-book-id="${esc(it.id)}" data-book-title="${esc(title)}" data-kind="${esc(readAct.primary.kind)}" href="${esc(readAct.primary.href)}"${readAct.primary.kind === 'web' ? ' target="_blank" rel="noopener"' : ''}>${esc(readAct.primary.kind === 'app' ? '番茄读 ↗' : '网页读 ↗')}</a>
+      ${it.fatten ? '' : `<button type="button" class="shelfDetailBtn" data-open-fatten-modal="${esc(it.id)}">🌱 养肥</button>`}
+      <button type="button" class="shelfDetailBtn" data-open-book="${esc(it.id)}">详情</button>
+      <button type="button" class="shelfRemoveBtn" data-shelf-remove="${esc(it.id)}">移出</button>`;
 
     return `<article class="shelfItem${isLostCatalog ? ' isLost' : ''}" data-id="${esc(it.id)}">
       ${coverMarkup(it.id, title, prims, cover)}
@@ -218,8 +206,8 @@ export function renderShelfViewMarkup(ctx) {
           ${isLostCatalog ? '<span class="shelfLostPill" title="该作品暂时未出现在最新全库快照中，已为你保留本机档案">当前未收录 · 保留原档案</span>' : ''}
         </div>
         <div class="shelfMeta">${metaParts.map(esc).join(' · ')}</div>
-        ${controlsLineHtml}
         ${fattenRowHtml}
+        ${hiddenHintHtml}
         <div class="shelfObs"><span>在读 <b>${esc(fmtReaders(readersVal))}</b></span>${obsDate ? `<small>${isLostCatalog ? '失收录前实测 ' : '最后实测 '}${esc(obsDate.slice(5))}</small>` : ''}</div>
         <div class="shelfOps">${opsHtml}</div>
       </div>
@@ -227,7 +215,7 @@ export function renderShelfViewMarkup(ctx) {
   }).join('');
 
   return {
-    html: oldTipHtml + headRowHtml + filterBar + readyBannerHtml + doneNoticeHtml + `<div class="shelfGrid">${cards}</div>`,
+    html: oldTipHtml + headRowHtml + filterBar + readyBannerHtml + `<div class="shelfGrid">${cards}</div>`,
     counts: { items: items.length, ready: unackedReadyCount },
   };
 }
@@ -237,7 +225,6 @@ export function renderMyDrawerMarkup(ctx) {
     isLight = false,
     showAppInstall = false,
     appBtnLabel = '下载 App',
-    hideDoneInLists = true,
     coverageHtml = '',
   } = ctx;
   const history = listHistoryItems();
@@ -264,10 +251,6 @@ export function renderMyDrawerMarkup(ctx) {
     <div class="myQuickRow">
       <span>界面外观</span>
       <button type="button" class="drawerPillBtn" id="drawerThemeBtn">${isLight ? '☀️ 浅色（豆沙竹青）' : '🌙 深色（海石板）'}</button>
-    </div>
-    <div class="myQuickRow">
-      <span>逛书隐藏「已看」</span>
-      <button type="button" class="drawerPillBtn${hideDoneInLists ? ' accent' : ''}" id="drawerHideDoneBtn" aria-pressed="${hideDoneInLists}">${hideDoneInLists ? '已开启' : '已关闭'}</button>
     </div>
     ${showAppInstall ? `<div class="myQuickRow">
       <span>安卓客户端</span>
@@ -300,7 +283,6 @@ export function renderMyDrawerMarkup(ctx) {
   </div>
 
   <div class="myDrawerFoot">
-    <div class="myDrawerAccountHint">后续版本将在此直接接入账号登录与跨设备书篓云同步（浏览足迹仍仅存本机）</div>
     <details class="myDrawerCoverage">
       <summary>实际收录范围与更新方式</summary>
       <div class="myDrawerCoverageBody" id="drawerCoverageBody">${coverageHtml}</div>
@@ -343,7 +325,7 @@ function renderHistoryPageBody(ctx) {
         <div class="shelfMeta">${meta.map(esc).join(' · ')}</div>
         <div class="shelfOps">
           <button type="button" class="shelfDetailBtn" data-open-book="${esc(h.id)}">看详情</button>
-          <button type="button" class="shelfFavMiniBtn${saved ? ' active' : ''}" data-hist-fav="${esc(h.id)}">${saved ? '★ 已在书篓' : '☆ 收进书篓'}</button>
+          <button type="button" class="cardSaveBtn${saved ? ' active' : ''}" data-save-btn="${esc(h.id)}" aria-pressed="${saved}"${saved ? ' aria-haspopup="menu"' : ''}>${saved ? '✓ 已加入' : '+ 书篓'}</button>
           <button type="button" class="shelfRemoveBtn" data-hist-remove="${esc(h.id)}">删除</button>
         </div>
       </div>
@@ -360,6 +342,8 @@ function renderBlocksPageBody(ctx) {
     blockBookQuery = '',
     blockBookPage = 1,
     quickTagsPool = [],
+    lookupBook = null,
+    tagsForBook = null,
   } = ctx;
   const blocks = getBlocks();
   const totalBlocks = totalBlockCount();
@@ -367,7 +351,7 @@ function renderBlocksPageBody(ctx) {
   const clearBtnLabel = confirmAction === 'clearBlocks' ? '确认清空全部屏蔽？' : '清空全部';
 
   const topNote = `<div class="blockScopeNote">
-    <div><strong>防误伤说明：</strong>作品屏蔽<strong>仅按单书生效</strong>（不影响作者名下其他书）；命中单书、标签或关键词的作品在搜作品、排行榜、扫榜、首秀中均会自动隐藏。</div>
+    <div>在此集中管理「不再展示的单书」、屏蔽题材标签和关键词，四个找书入口（搜作品、排行榜、扫榜、首秀）统一生效。</div>
     ${totalBlocks ? `<button type="button" class="shelfDangerBtn${confirmAction === 'clearBlocks' ? ' armed' : ''}" id="clearBlocksBtn">${clearBtnLabel}</button>` : ''}
   </div>`;
 
@@ -404,19 +388,25 @@ function renderBlocksPageBody(ctx) {
 
     let listHtml = '';
     if (!blocks.books.length) {
-      listHtml = '<div class="blockEmptyHint">暂无单书屏蔽（可在任意作品详情页点击「屏蔽此书」添加）。</div>';
+      listHtml = '<div class="blockEmptyHint">暂无单书屏蔽（可在找书卡片点「···」或详情页点「不再展示这本」添加）。</div>';
     } else if (!matched.length) {
       listHtml = '<div class="blockEmptyHint">没有找到匹配「' + esc(qClean) + '」的已屏蔽作品。</div>';
     } else {
-      listHtml = `<div class="blockBookList">${slice.map((b) =>
-        `<div class="blockBookRow">
+      listHtml = `<div class="blockBookList">${slice.map((b) => {
+        const live = typeof lookupBook === 'function' ? lookupBook(b.id) : null;
+        const otherMatches = findAllBookBlockMatches(live || b, live && typeof tagsForBook === 'function' ? tagsForBook(live) : null, { includeBook: false });
+        const alsoHitHtml = otherMatches.length
+          ? `<div class="blockAlsoHit">同时命中：${otherMatches.map((m) => esc(m.label)).join('、')}（解除单书后仍会隐藏）</div>`
+          : '';
+        return `<div class="blockBookRow">
           <div class="blockBookInfo">
             <a class="blockBookLink" href="?book=${encodeURIComponent(b.id)}" data-open-book="${esc(b.id)}">${esc(b.title || `作品 ${b.id}`)}</a>
             ${b.author ? `<span class="blockBookAuthor"> · ${esc(b.author)}</span>` : ''}
+            ${alsoHitHtml}
           </div>
-          <button type="button" class="shelfDetailBtn" data-unblock-book="${esc(b.id)}">取消屏蔽</button>
-        </div>`
-      ).join('')}</div>`;
+          <button type="button" class="shelfDetailBtn" data-unblock-book="${esc(b.id)}">恢复展示</button>
+        </div>`;
+      }).join('')}</div>`;
     }
 
     const pagerHtml = totalPages > 1
@@ -521,7 +511,7 @@ function renderBackupPageBody(ctx) {
   return `<div class="backupGrid">
     <section class="blockCard">
       <h3>导出本机备份</h3>
-      <p class="backupDesc">打包当前 <strong>${itemsCount}</strong> 本书篓（保留待看/已看与养肥设定）、<strong>${historyCount}</strong> 条游客足迹与 <strong>${totalBlocks}</strong> 条屏蔽规则。不依赖账号即可手动跨端迁移。</p>
+      <p class="backupDesc">打包当前 <strong>${itemsCount}</strong> 本书篓收藏（含养肥目标）、<strong>${historyCount}</strong> 条本机足迹与 <strong>${totalBlocks}</strong> 条屏蔽规则。不依赖账号即可手动跨端迁移。</p>
       <div class="bpActions">
         <button type="button" class="dPrimaryBtn" id="backupCopyBtn">复制备份内容</button>
         ${isAndroidApp ? '' : '<button type="button" class="dGhostBtn" id="backupDownloadBtn">导出备份文件</button>'}
@@ -579,9 +569,7 @@ export function renderFattenModalMarkup(ctx) {
   const title = book?.title || shelfItem?.snap?.title || '设定养肥目标';
   const words = Number.isFinite(book?.words) ? book.words : shelfItem?.snap?.words;
   const statusStr = book?.status || shelfItem?.snap?.status || '';
-  const stateTagText = shelfItem
-    ? (shelfItem.state === 'done' ? '将转入待看并养肥' : '保留在待看中')
-    : '将自动收入待看并养肥';
+  const stateTagText = shelfItem ? '已在书篓中' : '确认后将加入书篓并开始养肥';
   const curMode = ['words', 'completed', 'date'].includes(draftMode) ? draftMode : 'words';
   const wanVal = Number(((Number(draftWords) || DEFAULT_FATTEN_WORDS) / 10000).toFixed(1));
   const effDate = /^\d{4}-\d{2}-\d{2}$/.test(draftDate || '') ? draftDate : shiftDateLocal(todayStr, 14);
@@ -589,7 +577,7 @@ export function renderFattenModalMarkup(ctx) {
   let panelHtml = '';
   if (curMode === 'completed') {
     panelHtml = `<div class="fModalPane">
-      <p class="fModalDesc">仅当作品在全库状态变为 <strong>「已完结」</strong> 时才提醒你可开宰；连载期间字数增长不会误触发提醒。</p>
+      <p class="fModalDesc">仅当作品确认 <strong>「已完结」</strong> 时提醒一次；连载期间字数增长不触发。</p>
     </div>`;
   } else if (curMode === 'date') {
     const presets = [[7, '7 天后'], [15, '15 天后'], [30, '30 天后'], [60, '60 天后']];
@@ -604,7 +592,7 @@ export function renderFattenModalMarkup(ctx) {
         <label for="fattenDateInput">养肥到期日</label>
         <input type="date" id="fattenDateInput" value="${esc(effDate)}">
       </div>
-      <p class="fModalDesc">到达设定日期（或作品提前完结）时，将在书篓顶部提醒你检查进度。</p>
+      <p class="fModalDesc">到达设定日期时发回访提醒；未到期前若完结仅更新书卡状态，不提前打扰。</p>
     </div>`;
   } else {
     const wordPresets = [30, 50, 80, 100, 150];
@@ -620,7 +608,7 @@ export function renderFattenModalMarkup(ctx) {
         <span>万字</span>
       </div>
       <label class="fModalCheck"><input type="checkbox" id="fattenRememberChk"${rememberDefault ? ' checked' : ''}> 将此字数设为以后默认目标</label>
-      <p class="fModalDesc">当前 <b>${esc(fmtWords(words) || '字数待补充')}</b>${statusStr ? ` · ${esc(statusStr)}` : ''}；达标或提前完结时提醒，保留在「待看」中。</p>
+      <p class="fModalDesc">当前 <b>${esc(fmtWords(words) || '字数待补充')}</b>${statusStr ? ` · ${esc(statusStr)}` : ''}；达到目标字数时提醒，若未达标但已确认完结会单独告知一次。</p>
     </div>`;
   }
 
@@ -639,7 +627,7 @@ export function renderFattenModalMarkup(ctx) {
     ${errorMsg ? `<div class="backupError" role="alert">${esc(errorMsg)}</div>` : ''}
     <div class="fModalFoot">
       <button type="button" class="dPrimaryBtn" id="fattenModalSaveBtn">保存养肥目标</button>
-      ${shelfItem?.fatten ? '<button type="button" class="shelfDangerBtn" id="fattenModalOffBtn">取消养肥（保留在待看）</button>' : ''}
+      ${shelfItem?.fatten ? '<button type="button" class="shelfDangerBtn" id="fattenModalOffBtn">取消养肥（保留收藏）</button>' : ''}
       <button type="button" class="dGhostBtn" id="fattenModalCancelBtn">取消</button>
     </div>
   </div>`;
@@ -688,6 +676,43 @@ export function renderBlockTagModalMarkup(ctx) {
     </div>
     <div class="fModalFoot">
       <button type="button" class="dPrimaryBtn" id="blockTagSaveBtn">确认保存（${selectedList.length} 项）</button>
+      <button type="button" class="dGhostBtn" id="blockTagCancelBtn">取消</button>
+    </div>
+  </div>`;
+}
+
+export function renderBookBlockTagsModalMarkup(ctx) {
+  const {
+    bookTitle = '',
+    categories = [],
+    tags = [],
+    draftSelected = new Set(),
+    alreadyBlocked = new Set(),
+  } = ctx;
+
+  const selectedCount = draftSelected.size;
+  const renderOpt = (name, extraText = '') => {
+    const isAlready = alreadyBlocked.has(name);
+    const on = draftSelected.has(name);
+    if (isAlready) {
+      return `<button type="button" class="btOpt blockedAlready" disabled><span>${esc(name)}</span><small>已屏蔽</small></button>`;
+    }
+    return `<button type="button" class="btOpt${on ? ' active' : ''}" data-bt-pick="${esc(name)}" aria-pressed="${on}"><span>${esc(name)}</span>${on ? '<i>✓</i>' : (extraText ? `<small>${esc(extraText)}</small>` : '')}</button>`;
+  };
+
+  return `<div class="wxCard blockTagModalCard">
+    <div class="fModalHead">
+      <h3>屏蔽题材</h3>
+      <button type="button" class="myDrawerClose" id="blockTagCloseBtn" aria-label="关闭弹窗">✕</button>
+    </div>
+    <p class="btBookSub">《${esc(bookTitle)}》实际标签（默认不勾选，仅屏蔽你明确选中的项）：</p>
+    <div class="btScrollArea">
+      ${categories.length ? `<div class="btSecTitle">作品主分类</div><div class="btGrid">${categories.map((c) => renderOpt(c)).join('')}</div>` : ''}
+      ${tags.length ? `<div class="btSecTitle">作品题材标签</div><div class="btGrid">${tags.map((t) => renderOpt(t)).join('')}</div>` : ''}
+      ${!categories.length && !tags.length ? '<div class="blockEmptyHint">当前作品暂无可供选择的分类或题材标签。</div>' : ''}
+    </div>
+    <div class="fModalFoot">
+      <button type="button" class="dPrimaryBtn" id="blockTagSaveBtn"${selectedCount ? '' : ' disabled'}>确认屏蔽${selectedCount ? `（${selectedCount} 项）` : ''}</button>
       <button type="button" class="dGhostBtn" id="blockTagCancelBtn">取消</button>
     </div>
   </div>`;

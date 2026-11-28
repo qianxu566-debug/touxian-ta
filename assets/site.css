@@ -2767,6 +2767,13 @@ html[data-theme="light"] .syncRetryBtn:hover {
 }
 
 /* Anchored In-Place Popovers (Sort, Weekly Archive, Mini Calendar) */
+.uiPopScrim {
+  position: fixed;
+  inset: 0;
+  z-index: 39;
+  background: var(--scrim);
+  backdrop-filter: blur(3px);
+}
 .uiPop {
   position: fixed;
   z-index: 40;
@@ -2778,6 +2785,66 @@ html[data-theme="light"] .syncRetryBtn:hover {
   box-shadow: 0 14px 38px rgba(0, 0, 0, 0.50);
   padding: 6px;
   color: var(--ink-1);
+}
+.uiPop.uiPopSheet {
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  top: auto !important;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 18px 18px 0 0;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  padding: 12px 14px calc(12px + env(safe-area-inset-bottom));
+  box-shadow: 0 -10px 34px rgba(0, 0, 0, 0.48);
+}
+.popMenuHead {
+  padding: 5px 10px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-1);
+  border-bottom: 1px solid var(--line-1);
+  margin-bottom: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.popMenuItem {
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 2px;
+  padding: 9px 10px;
+}
+.popMenuItem b {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-1);
+}
+.popMenuSub {
+  display: block;
+  font-size: 11.5px;
+  color: var(--ink-3);
+}
+.popMenuItem.danger, .popMenuItem.danger b {
+  color: var(--down);
+}
+.popMenuCancel {
+  display: none;
+  width: 100%;
+  height: 40px;
+  margin-top: 8px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--pill);
+  color: var(--ink-2);
+  font-size: 14px;
+  font-weight: 600;
+}
+.uiPop.uiPopSheet .popMenuCancel {
+  display: block;
 }
 html[data-theme="light"] .uiPop {
   box-shadow: 0 12px 32px rgba(14, 34, 30, 0.18);
@@ -2985,31 +3052,35 @@ html[data-theme="light"] .popCalDay.active { color: #ffffff; }
   }
 }
 
-/* Stage 1A: Card Favorite Button, 5th Tab Shelf View, & Cold-Start Book Detail View */
-.favBtn {
+/* Card Save & More Menu Triggers + Toast Undo */
+.book { -webkit-touch-callout: none; }
+.book .blurbFull { -webkit-touch-callout: default; user-select: text; }
+.cardSaveBtn, .cardMoreBtn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
   height: 24px;
-  padding: 0;
   border-radius: 6px;
   border: 1px solid var(--line-2);
   background: transparent;
-  color: var(--ink-3);
-  font-size: 13px;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  font-weight: 600;
   line-height: 1;
+  white-space: nowrap;
   transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
 }
-.favBtn:hover {
+.cardSaveBtn { padding: 0 7px; }
+.cardMoreBtn { width: 26px; padding: 0; letter-spacing: 0.5px; color: var(--ink-3); }
+.cardSaveBtn:hover, .cardMoreBtn:hover {
   background: var(--bg-2);
   color: var(--ink-1);
   border-color: var(--line-3);
 }
-.favBtn.active {
-  background: var(--amber-tint);
-  border-color: rgba(235, 183, 130, 0.42);
-  color: var(--amber);
+.cardSaveBtn.active {
+  background: var(--accent-tint);
+  border-color: rgba(114, 216, 196, 0.42);
+  color: var(--accent);
 }
 .readApp.readWeb {
   background: var(--pill);
@@ -3026,6 +3097,9 @@ html[data-theme="light"] .popCalDay.active { color: #ffffff; }
   bottom: 24px;
   transform: translateX(-50%);
   z-index: 50;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   padding: 8px 16px;
   border-radius: 999px;
   background: rgba(15, 24, 30, 0.94);
@@ -3036,6 +3110,16 @@ html[data-theme="light"] .popCalDay.active { color: #ffffff; }
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   max-width: calc(100vw - 32px);
   text-align: center;
+}
+.favToastUndo {
+  border: 0;
+  border-radius: 999px;
+  padding: 3px 10px;
+  background: var(--accent-solid);
+  color: #0b1b18;
+  font-size: 12px;
+  font-weight: 700;
+  flex: none;
 }
 .favToast.warn {
   border-color: rgba(235, 154, 146, 0.55);
@@ -3059,42 +3143,11 @@ body.shelfMode .results,
 body.shelfMode .activeBar,
 body.shelfMode #warning,
 body.shelfMode #list,
-body.shelfMode .pager,
-body.shelfMode .coverage {
+body.shelfMode .pager {
   display: none !important;
 }
 .shelfView {
   margin-top: 12px;
-}
-.shelfStatusBar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 8px;
-  margin-bottom: 12px;
-  padding: 9px 12px;
-  border-radius: 10px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  color: var(--ink-2);
-  font-size: 12px;
-  line-height: 1.45;
-}
-.shelfStatusBar.native {
-  background: var(--accent-tint);
-  border-color: rgba(114, 216, 196, 0.35);
-  color: var(--ink-1);
-}
-.shelfStatusDot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex: none;
-}
-.shelfStatusMeta {
-  color: var(--ink-2);
-  font-size: 11.5px;
 }
 .shelfNotice {
   margin-bottom: 12px;
@@ -3168,42 +3221,6 @@ body.shelfMode .coverage {
 .shelfItem .cover {
   width: 68px;
 }
-.shelfSubTabs {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-.sstBtn {
-  height: 33px;
-  padding: 0 13px;
-  border-radius: 9px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-1);
-  color: var(--ink-2);
-  font-size: 13px;
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.sstBtn em {
-  font-style: normal;
-  font-size: 11px;
-  padding: 0 6px;
-  border-radius: 999px;
-  background: var(--pill);
-  color: var(--ink-3);
-}
-.sstBtn.active {
-  background: var(--accent-tint);
-  border-color: rgba(114, 216, 196, 0.45);
-  color: var(--accent);
-}
-.sstBtn.active em {
-  background: rgba(114, 216, 196, 0.18);
-  color: var(--accent);
-}
 .shelfFilterBar {
   display: flex;
   flex-wrap: wrap;
@@ -3247,41 +3264,6 @@ body.shelfMode .coverage {
   font-size: 10.5px;
   font-weight: 700;
 }
-.fattenControlBar {
-  margin-bottom: 12px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-.fattenSummary {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
-}
-.fSumTag {
-  padding: 2px 8px;
-  border-radius: 6px;
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.fSumTag.up { background: var(--up-tint); color: var(--up); }
-.fSumTag.accent { background: var(--accent-tint); color: var(--accent); }
-.fSumTag.warn { background: var(--warn-tint); color: var(--warn); }
-.fSumMuted { font-size: 12px; color: var(--ink-3); }
-.fattenTargetRow {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 7px 10px;
-  font-size: 12px;
-  color: var(--ink-2);
-}
-.fTargetLbl b { color: var(--ink-1); }
 .fTargetPresets {
   display: flex;
   flex-wrap: wrap;
@@ -3301,74 +3283,6 @@ body.shelfMode .coverage {
   background: var(--accent-tint);
   border-color: rgba(114, 216, 196, 0.45);
   color: var(--accent);
-}
-.fTargetCustomForm {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.fTargetCustomForm input, .fBookTargetInput {
-  width: 62px;
-  height: 25px;
-  padding: 0 6px;
-  border-radius: 6px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-sunken);
-  color: var(--ink-1);
-  font-size: 12px;
-}
-.fTargetCustomForm button, .fMiniSaveBtn, .fMiniResetBtn {
-  height: 25px;
-  padding: 0 8px;
-  border-radius: 6px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-2);
-  color: var(--ink-1);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.shelfControlsLine {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin: 2px 0;
-}
-.shelfStateSeg {
-  display: inline-flex;
-  border-radius: 7px;
-  overflow: hidden;
-  border: 1px solid var(--line-2);
-  background: var(--bg-sunken);
-}
-.ssBtn {
-  height: 24px;
-  padding: 0 8px;
-  border: 0;
-  background: transparent;
-  color: var(--ink-3);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.ssBtn + .ssBtn { border-left: 1px solid var(--line-1); }
-.ssBtn.active {
-  background: var(--accent-tint);
-  color: var(--accent);
-}
-.shelfFattenBtn {
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 7px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-sunken);
-  color: var(--ink-3);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.shelfFattenBtn.active {
-  background: var(--up-tint);
-  border-color: rgba(136, 214, 163, 0.4);
-  color: var(--up);
 }
 .shelfFattenRow {
   display: flex;
@@ -3407,13 +3321,13 @@ body.shelfMode .coverage {
   font-weight: 600;
   padding: 0 2px;
 }
-.fBookTargetEdit {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
+.shelfHiddenHint {
   font-size: 11.5px;
   color: var(--ink-3);
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--bg-sunken);
+  border: 1px dashed var(--line-2);
 }
 .shelfItem.isLost { border-color: rgba(223, 185, 114, 0.32); }
 .shelfLostPill, .dLostPill {
@@ -3456,21 +3370,6 @@ body.shelfMode .coverage {
   flex: none;
   font-size: 11px;
   color: var(--ink-4);
-}
-.shelfFavMiniBtn {
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-sunken);
-  color: var(--ink-2);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.shelfFavMiniBtn.active {
-  background: var(--amber-tint);
-  border-color: rgba(235, 183, 130, 0.4);
-  color: var(--amber);
 }
 .blockScopeNote {
   display: flex;
@@ -3684,18 +3583,11 @@ body.shelfMode .coverage {
   flex-wrap: wrap;
   gap: 8px;
 }
-.blockedCountChip {
-  margin-left: 8px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-1);
-  color: var(--ink-3);
+.blockAlsoHit {
+  margin-top: 3px;
   font-size: 11px;
-  font-weight: 600;
+  color: var(--warn);
 }
-.blockedCountChip:hover { color: var(--accent); border-color: var(--accent); }
 .shelfBody {
   min-width: 0;
   display: flex;
@@ -3717,15 +3609,6 @@ body.shelfMode .coverage {
   overflow-wrap: anywhere;
 }
 .shelfTitle:hover { color: var(--accent); }
-.shelfStatePill {
-  flex: none;
-  padding: 1px 7px;
-  border-radius: 5px;
-  background: var(--accent-tint);
-  color: var(--accent);
-  font-size: 11px;
-  font-weight: 600;
-}
 .shelfMeta {
   font-size: 12px;
   color: var(--ink-3);
@@ -4402,27 +4285,10 @@ body.shelfMode .shelfView {
   font-weight: 700;
   color: var(--ink-1);
 }
-.shelfHeadMyBtn {
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-1);
-  color: var(--ink-2);
-  font-size: 12px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-.shelfHeadMyBtn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
 .fattenReadyBanner {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 12px;
+  flex-direction: column;
+  gap: 8px;
   margin-bottom: 12px;
   padding: 9px 12px;
   border-radius: 10px;
@@ -4430,6 +4296,34 @@ body.shelfMode .shelfView {
   border: 1px solid rgba(136, 214, 163, 0.35);
   font-size: 12.5px;
   color: var(--ink-1);
+}
+.fBannerHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.fBannerList {
+  margin: 0;
+  padding: 6px 0 0 18px;
+  border-top: 1px dashed rgba(136, 214, 163, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fBannerItem {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fBannerItem a {
+  color: var(--ink-1);
+  text-decoration: none;
+  font-weight: 600;
+}
+.fBannerItem a:hover {
+  color: var(--accent);
+  text-decoration: underline;
 }
 .fattenReadyTxt b {
   color: var(--up);
@@ -4657,13 +4551,6 @@ html[data-theme="light"] .fBannerGoBtn {
   line-height: 1.55;
   color: var(--ink-3);
 }
-.myDrawerAccountHint {
-  padding: 9px 11px;
-  border-radius: 9px;
-  background: var(--bg-sunken);
-  border: 1px dashed var(--line-2);
-  margin-bottom: 10px;
-}
 .myDrawerCoverage {
   margin-bottom: 10px;
   padding: 8px 10px;
@@ -4683,59 +4570,29 @@ html[data-theme="light"] .fBannerGoBtn {
   line-height: 1.55;
   color: var(--ink-3);
 }
-.doneCardTag {
-  flex: none;
-  margin-top: 2px;
-  padding: 1px 6px;
-  border-radius: 5px;
-  font-size: 11px;
-  font-weight: 600;
-  line-height: 1.4;
-  background: var(--pill);
-  color: var(--ink-3);
-}
-.shelfDoneBtn {
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 7px;
-  border: 1px solid var(--line-2);
-  background: var(--bg-sunken);
-  color: var(--ink-2);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-.shelfDoneBtn:hover {
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.doneFilterNotice {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px 10px;
-  margin-bottom: 12px;
-  padding: 8px 11px;
-  border-radius: 10px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  font-size: 12px;
-  color: var(--ink-2);
-}
-.dDoneActBtn {
+.dBlockTagsBtn {
   height: 38px;
   padding: 0 13px;
   border-radius: 10px;
   border: 1px solid var(--line-2);
   background: var(--bg-sunken);
-  color: var(--ink-1);
+  color: var(--ink-2);
   font-size: 13px;
   font-weight: 600;
 }
-.dDoneActBtn.active {
-  background: var(--accent-tint);
-  border-color: rgba(114, 216, 196, 0.45);
-  color: var(--accent);
+.dBlockTagsBtn:hover {
+  border-color: var(--down);
+  color: var(--down);
+}
+.btBookSub {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  color: var(--ink-2);
+  line-height: 1.45;
+}
+.btOpt.blockedAlready {
+  opacity: 0.52;
+  cursor: default;
 }
 .myDrawerEnvLine {
   display: flex;
@@ -5144,7 +5001,7 @@ html[data-theme="light"] .blockCard {
   .dCoverBox { width: 78px; }
   .dTitle { font-size: 17.5px; }
   .dPrimaryBtn { flex: 1 1 100%; }
-  .dSecBtn, .dFavBtn, .dFattenActBtn, .dDoneActBtn { flex: 1 1 auto; }
+  .dSecBtn, .dFavBtn, .dFattenActBtn, .dBlockTagsBtn { flex: 1 1 auto; }
   .dStatItem b { font-size: 17px; }
   .shelfItem { grid-template-columns: 60px minmax(0, 1fr); gap: 10px; padding: 12px; }
   .shelfItem .cover { width: 60px; }

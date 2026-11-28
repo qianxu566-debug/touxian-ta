@@ -1,4 +1,4 @@
-import { isAndroidAppShell } from './reader.js?v=30';
+import { isAndroidAppShell } from './reader.js?v=31';
 
 const SHELF_KEY = 'touxian-shelf-v1';
 const NATIVE_MIGRATED_KEY = 'touxian-shelf-native-migrated-v1';
@@ -34,7 +34,7 @@ function emptyShelf() {
     v: 1,
     updatedAt: '',
     items: {},
-    prefs: { defaultFattenWords: DEFAULT_FATTEN_WORDS, hideDoneInLists: true },
+    prefs: { defaultFattenWords: DEFAULT_FATTEN_WORDS },
     history: [],
     histories: { guest: [] },
     blocks: { books: {}, tags: [], keywords: [] },
@@ -191,7 +191,6 @@ function normalizeShelf(raw) {
     const customTarget = item.fattenTargetWords != null ? normalizeFattenWords(item.fattenTargetWords, null) : null;
     cleanItems[bid] = {
       id: bid,
-      state: item.state === 'done' ? 'done' : 'want',
       fatten: Boolean(item.fatten),
       fattenMode: normalizeFattenMode(item.fattenMode),
       fattenTargetWords: customTarget,
@@ -204,7 +203,6 @@ function normalizeShelf(raw) {
   }
 
   const defaultFattenWords = normalizeFattenWords(raw.prefs?.defaultFattenWords, DEFAULT_FATTEN_WORDS);
-  const hideDoneInLists = raw.prefs?.hideDoneInLists === false ? false : true;
 
   const histories = {};
   if (raw.histories && typeof raw.histories === 'object' && !Array.isArray(raw.histories)) {
@@ -240,7 +238,7 @@ function normalizeShelf(raw) {
     v: 1,
     updatedAt: String(raw.updatedAt || ''),
     items: cleanItems,
-    prefs: { defaultFattenWords, hideDoneInLists },
+    prefs: { defaultFattenWords },
     history: histories.guest,
     histories,
     blocks: {
@@ -284,7 +282,6 @@ export function mergeShelfStates(nativeRaw, legacyRaw, { historyTargetIdentity =
     if (legNewer) {
       items[bid] = {
         id: bid,
-        state: leg.state,
         fatten: leg.fatten,
         fattenMode: leg.fattenMode,
         fattenTargetWords: leg.fattenTargetWords ?? cur.fattenTargetWords ?? null,
@@ -378,14 +375,9 @@ export function mergeShelfStates(nativeRaw, legacyRaw, { historyTargetIdentity =
 
   // Merge prefs
   let defaultFattenWords = nat.prefs.defaultFattenWords;
-  let hideDoneInLists = nat.prefs.hideDoneInLists;
   let prefsChanged = false;
   if (defaultFattenWords === DEFAULT_FATTEN_WORDS && legState.prefs.defaultFattenWords !== DEFAULT_FATTEN_WORDS) {
     defaultFattenWords = legState.prefs.defaultFattenWords;
-    prefsChanged = true;
-  }
-  if (!nat.updatedAt && legState.prefs.hideDoneInLists === false) {
-    hideDoneInLists = false;
     prefsChanged = true;
   }
 
@@ -404,7 +396,7 @@ export function mergeShelfStates(nativeRaw, legacyRaw, { historyTargetIdentity =
       v: 1,
       updatedAt,
       items,
-      prefs: { defaultFattenWords, hideDoneInLists },
+      prefs: { defaultFattenWords },
       history: mergedHistories.guest,
       histories: mergedHistories,
       blocks: {
@@ -593,28 +585,6 @@ export function getDefaultFattenWords() {
   return loadShelf().prefs?.defaultFattenWords || DEFAULT_FATTEN_WORDS;
 }
 
-export function getHideDoneInLists() {
-  return loadShelf().prefs?.hideDoneInLists !== false;
-}
-
-export function setHideDoneInLists(enabled) {
-  const current = loadShelf({ forceReload: true });
-  const nextVal = Boolean(enabled);
-  const nextState = {
-    ...current,
-    updatedAt: new Date().toISOString(),
-    prefs: { ...current.prefs, hideDoneInLists: nextVal },
-  };
-  const writeRes = writeShelfState(nextState);
-  return writeRes.ok ? { ok: true, hideDoneInLists: nextVal } : writeRes;
-}
-
-export function isBookDone(id) {
-  const bid = String(id || '').trim();
-  if (!bid) return false;
-  return loadShelf().items[bid]?.state === 'done';
-}
-
 export function setDefaultFattenWords(words) {
   const clean = normalizeFattenWords(words, null);
   if (!clean) return { ok: false, error: '目标字数须在 5 万～1000 万字之间' };
@@ -659,7 +629,6 @@ export function saveBookToShelf(book, obsDate = '') {
   const nowIso = new Date().toISOString();
   const nextItem = {
     id: bid,
-    state: existing?.state || 'want',
     fatten: Boolean(existing?.fatten),
     fattenMode: normalizeFattenMode(existing?.fattenMode),
     fattenTargetWords: existing?.fattenTargetWords ?? null,
@@ -711,57 +680,6 @@ export function toggleShelfBook(book, obsDate = '') {
   }
   const res = saveBookToShelf(book, obsDate);
   return { ...res, saved: res.ok };
-}
-
-export function setShelfItemState(id, nextStateVal) {
-  const bid = String(id || '').trim();
-  if (!bid) return { ok: false, error: '无效书号' };
-  const valid = nextStateVal === 'done' ? 'done' : (nextStateVal === 'want' || nextStateVal === 'reading' ? 'want' : '');
-  if (!valid) return { ok: false, error: '无效书篓状态' };
-  const current = loadShelf({ forceReload: true });
-  const existing = current.items[bid];
-  if (!existing) return { ok: false, error: '该作品尚未加入书篓' };
-  const nowIso = new Date().toISOString();
-  const nextItem = {
-    ...existing,
-    state: valid,
-    fatten: valid === 'done' ? false : existing.fatten,
-    fattenAckKey: valid === 'done' ? '' : existing.fattenAckKey,
-    updatedAt: nowIso,
-  };
-  const writeRes = writeShelfState({
-    ...current,
-    updatedAt: nowIso,
-    items: { ...current.items, [bid]: nextItem },
-  });
-  return writeRes.ok ? { ok: true, item: nextItem } : writeRes;
-}
-
-export function markBookDone(bookOrId, obsDate = '') {
-  const isObj = bookOrId && typeof bookOrId === 'object';
-  const bid = String(isObj ? bookOrId.id : bookOrId || '').trim();
-  if (!bid) return { ok: false, error: '无效书号' };
-  const current = loadShelf({ forceReload: true });
-  const existing = current.items[bid];
-  const nowIso = new Date().toISOString();
-  const nextItem = {
-    id: bid,
-    state: 'done',
-    fatten: false,
-    fattenMode: normalizeFattenMode(existing?.fattenMode),
-    fattenTargetWords: existing?.fattenTargetWords ?? null,
-    fattenTargetDate: existing?.fattenTargetDate || '',
-    fattenAckKey: '',
-    addedAt: existing?.addedAt || nowIso,
-    updatedAt: nowIso,
-    snap: isObj ? buildSnapshot(bookOrId, obsDate, existing?.snap) : cleanSnap(existing?.snap),
-  };
-  const writeRes = writeShelfState({
-    ...current,
-    updatedAt: nowIso,
-    items: { ...current.items, [bid]: nextItem },
-  });
-  return writeRes.ok ? { ok: true, added: !existing, item: nextItem } : writeRes;
 }
 
 export function setShelfItemFatten(id, enabled, targetWords = undefined) {
@@ -824,7 +742,6 @@ export function configureBookFatten(bookOrId, opts = {}, obsDate = '') {
   const nowIso = new Date().toISOString();
   const nextItem = {
     id: bid,
-    state: 'want', // Fattening books belong to active 待看 + 🌱 养肥
     fatten: true,
     fattenMode,
     fattenTargetWords: nextWords,
@@ -905,7 +822,8 @@ export function evaluateFattenAlerts(
   liveBook = null,
   refNowSec = Math.floor(Date.now() / 1000),
   defaultTarget = getDefaultFattenWords(),
-  todayStr = ''
+  todayStr = '',
+  { isLostCatalog = false } = {}
 ) {
   if (!item?.fatten) {
     return {
@@ -913,6 +831,8 @@ export function evaluateFattenAlerts(
       mode: 'words',
       isReady: false,
       isUnackedReady: false,
+      readyKind: '',
+      bannerText: '',
       eventKey: '',
       alerts: [],
       warnBadges: [],
@@ -925,11 +845,14 @@ export function evaluateFattenAlerts(
     };
   }
   const snap = item.snap || {};
+  const title = liveBook?.title || snap.title || `作品 ${item.id}`;
+  const hasLive = Boolean(liveBook && !isLostCatalog);
   const words = Number.isFinite(liveBook?.words) ? liveBook.words : (Number.isFinite(snap.words) ? snap.words : null);
-  const status = liveBook?.status || snap.status || '';
-  const lastUpdate = Number.isFinite(liveBook?.lastUpdate) && liveBook.lastUpdate > 946684800
+  const status = hasLive ? (liveBook.status || '') : (isLostCatalog ? '' : (snap.status || ''));
+  const effectiveCompleted = status === '已完结';
+  const lastUpdate = hasLive && Number.isFinite(liveBook.lastUpdate) && liveBook.lastUpdate > 946684800
     ? liveBook.lastUpdate
-    : (Number.isFinite(snap.lastUpdate) && snap.lastUpdate > 946684800 ? snap.lastUpdate : null);
+    : null;
 
   const mode = normalizeFattenMode(item.fattenMode);
   const targetWords = item.fattenTargetWords || defaultTarget || DEFAULT_FATTEN_WORDS;
@@ -939,44 +862,50 @@ export function evaluateFattenAlerts(
   const alerts = [];
   const warnBadges = [];
   let isReady = false;
+  let readyKind = '';
+  let bannerText = '';
   let eventKey = '';
   let targetDesc = '';
 
   if (mode === 'completed') {
     targetDesc = '等完结';
-    if (status === '已完结') {
+    if (effectiveCompleted) {
       isReady = true;
+      readyKind = 'completed';
       eventKey = 'completed:done';
-      alerts.push({ kind: 'completed', tone: 'accent', label: '已完结 · 可开宰' });
+      alerts.push({ kind: 'completed', tone: 'accent', label: '已完结 · 可开看' });
+      bannerText = `《${title}》已确认完结，可以开看`;
     }
   } else if (mode === 'date') {
-    targetDesc = targetDate ? `养至 ${targetDate.slice(5)}` : '按日期养肥';
+    targetDesc = targetDate ? `养至 ${targetDate.slice(5)}` : '按日期提醒';
+    // Date-based fatten strictly waits until targetDate; completed early only reflects in card status
     if (targetDate && todayStr && todayStr >= targetDate) {
       isReady = true;
+      readyKind = 'date_reached';
       eventKey = `date:${targetDate}`;
-      alerts.push({ kind: 'date_ready', tone: 'up', label: `已到期（${targetDate.slice(5)}）` });
-    } else if (status === '已完结') {
-      // User confirmed: completed triggers ready alert even before target date
-      isReady = true;
-      eventKey = `date_done:${targetDate}`;
-      alerts.push({ kind: 'completed', tone: 'accent', label: '已完结 · 可开宰' });
+      alerts.push({ kind: 'date_ready', tone: 'up', label: `已到回访日（${targetDate.slice(5)}）` });
+      bannerText = `《${title}》已到设定日期 ${targetDate.slice(5)}${effectiveCompleted ? '（已完结）' : ''}`;
     }
   } else {
     targetDesc = `目标 ${fmtWanWords(targetWords)}`;
     if (Number.isFinite(words) && words >= targetWords) {
       isReady = true;
+      readyKind = 'words_reached';
       eventKey = `words:${targetWords}`;
       alerts.push({ kind: 'words_ready', tone: 'up', label: `已达 ${fmtWanWords(words)}（目标 ${fmtWanWords(targetWords)}）` });
-    } else if (status === '已完结') {
-      // User confirmed: completed triggers ready alert even before target words
+      bannerText = `《${title}》已达 ${fmtWanWords(words)}（原目标 ${fmtWanWords(targetWords)}）`;
+    } else if (effectiveCompleted) {
       isReady = true;
-      eventKey = `words_done:${targetWords}`;
-      alerts.push({ kind: 'completed', tone: 'accent', label: `已完结 · 可开宰（${fmtWanWords(words) || '完本'}）` });
+      readyKind = 'early_completed';
+      eventKey = `words_early_done:${targetWords}`;
+      const wTxt = fmtWanWords(words) || '字数待补';
+      alerts.push({ kind: 'early_completed', tone: 'accent', label: `已完结，共 ${wTxt}（原目标 ${fmtWanWords(targetWords)}）` });
+      bannerText = `《${title}》已完结，共 ${wTxt}，原目标 ${fmtWanWords(targetWords)}`;
     }
   }
 
-  // Only mark stalled when known to be serializing and valid lastUpdate timestamp > 10d old; missing obs never triggers stall
-  if (status === '连载中' && Number.isFinite(lastUpdate) && lastUpdate > 946684800) {
+  // Missing-obs / lost-catalog never fabricates stalled status
+  if (hasLive && liveBook.status === '连载中' && Number.isFinite(lastUpdate) && lastUpdate > 946684800) {
     const idleDays = Math.floor((refNowSec - lastUpdate) / 86400);
     if (idleDays > 10) {
       warnBadges.push({ kind: 'stalled', tone: 'warn', label: `停更 ${idleDays} 天` });
@@ -990,6 +919,8 @@ export function evaluateFattenAlerts(
     mode,
     isReady,
     isUnackedReady,
+    readyKind,
+    bannerText,
     eventKey,
     alerts,
     warnBadges,
@@ -1194,6 +1125,30 @@ export function setBlockedTagsBatch(tagsArray) {
   return writeRes.ok ? { ok: true, tags: cleanTags } : writeRes;
 }
 
+export function addBlockedTags(tagsArray) {
+  const cleanIncoming = normalizeStrList(tagsArray, MAX_BLOCK_LIST);
+  if (!cleanIncoming.length) return { ok: true, added: 0, tags: loadShelf().blocks?.tags || [] };
+  const current = loadShelf({ forceReload: true });
+  const existing = current.blocks?.tags || [];
+  const next = [...existing];
+  let added = 0;
+  for (const t of cleanIncoming) {
+    if (next.includes(t)) continue;
+    if (next.length >= MAX_BLOCK_LIST) {
+      return { ok: false, error: `最多屏蔽 ${MAX_BLOCK_LIST} 个标签` };
+    }
+    next.unshift(t);
+    added++;
+  }
+  if (!added) return { ok: true, added: 0, tags: existing };
+  const writeRes = writeShelfState({
+    ...current,
+    updatedAt: new Date().toISOString(),
+    blocks: { ...current.blocks, tags: next },
+  });
+  return writeRes.ok ? { ok: true, added, tags: next } : writeRes;
+}
+
 export function removeBlockedTag(tag) {
   const clean = String(tag || '').trim();
   const current = loadShelf({ forceReload: true });
@@ -1241,17 +1196,19 @@ export function clearAllBlocks() {
   });
 }
 
-export function matchBookBlock(book, tagsList = null) {
-  if (!book) return { blocked: false };
+export function findAllBookBlockMatches(book, tagsList = null, { includeBook = true, firstOnly = false } = {}) {
+  if (!book) return [];
   const bid = String(book.id || '').trim();
   const blocks = loadShelf().blocks;
-  if (!blocks) return { blocked: false };
-  if (bid && blocks.books?.[bid]) {
-    return { blocked: true, kind: 'book', value: bid, label: '已屏蔽此书' };
+  if (!blocks) return [];
+  const matches = [];
+  if (includeBook && bid && blocks.books?.[bid]) {
+    matches.push({ kind: 'book', value: bid, label: '不再展示这本' });
+    if (firstOnly) return matches;
   }
   const blockedTags = blocks.tags || [];
   const blockedKws = blocks.keywords || [];
-  if (!blockedTags.length && !blockedKws.length) return { blocked: false };
+  if (!blockedTags.length && !blockedKws.length) return matches;
 
   const allTags = Array.isArray(tagsList)
     ? tagsList
@@ -1265,7 +1222,8 @@ export function matchBookBlock(book, tagsList = null) {
     const tagSet = new Set(allTags);
     for (const bt of blockedTags) {
       if (tagSet.has(bt)) {
-        return { blocked: true, kind: 'tag', value: bt, label: `屏蔽标签：${bt}` };
+        matches.push({ kind: 'tag', value: bt, label: `屏蔽标签：${bt}` });
+        if (firstOnly) return matches;
       }
     }
   }
@@ -1275,12 +1233,18 @@ export function matchBookBlock(book, tagsList = null) {
     for (const kw of blockedKws) {
       const nkw = normMatch(kw);
       if (nkw && hay.includes(nkw)) {
-        return { blocked: true, kind: 'keyword', value: kw, label: `屏蔽词：${kw}` };
+        matches.push({ kind: 'keyword', value: kw, label: `屏蔽词：${kw}` });
+        if (firstOnly) return matches;
       }
     }
   }
 
-  return { blocked: false };
+  return matches;
+}
+
+export function matchBookBlock(book, tagsList = null) {
+  const hit = findAllBookBlockMatches(book, tagsList, { includeBook: true, firstOnly: true })[0];
+  return hit ? { blocked: true, kind: hit.kind, value: hit.value, label: hit.label } : { blocked: false };
 }
 
 // --- Backup Export / Validation / Merge Preview / Restore ---
