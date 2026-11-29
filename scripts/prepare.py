@@ -140,6 +140,7 @@ for d_str in all_rank_dates:
 kept_rank_dates = sorted(week_latest.values())
 rank_dates_desc = list(reversed(kept_rank_dates))
 (out / 'history' / 'index.json').write_text(json.dumps(rank_dates_desc), encoding='utf-8')
+latest_rank_preview = None
 
 # Write full Top-100 compact snapshots for last 90 rank dates (deduplicating rows already in catalog.gz)
 for day_str in kept_rank_dates:
@@ -220,6 +221,12 @@ for day_str in kept_rank_dates:
         compact_boards[mk] = {'observed': bdata.get('observed'), 'rows': b_rows}
 
     trimmed = {'date': day_str, 'scopes': compact_scopes, 'boards': compact_boards}
+    if day_str == rank_dates_desc[0]:
+        latest_rank_preview = {
+            'date': day_str,
+            'scopes': [{**scope, 'rows': scope['rows'][:3]} for scope in compact_scopes],
+            'boards': {key: {**board, 'rows': board['rows'][:30]} for key, board in compact_boards.items()},
+        }
     target = out / 'history' / f'{day_str}.json.gz'
     if target.resolve() != (Path('history') / f'{day_str}.json.gz').resolve():
         target.write_bytes(
@@ -1089,11 +1096,18 @@ ordered_slim = sorted(
     slim_books,
     key=lambda b: (hot_idx.get(b['id'], 10**9), -(eff_readers(b) or 0), b['id']),
 )
-core_books = [{k: v for k, v in b.items() if k != 'intro'} for b in ordered_slim]
+core_books = [{k: v for k, v in b.items() if k not in ('intro', 'coverUrl')} for b in ordered_slim]
+cover_index = {b['id']: b['coverUrl'] for b in ordered_slim if b.get('coverUrl')}
+(out / 'data' / 'catalog-covers.json.gz').write_bytes(gzip.compress(
+    json.dumps(cover_index, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
+))
 core_payload = {
     'dataVer': data_ver,
     'introChunks': INTRO_CHUNKS,
     'bookBuckets': BOOK_BUCKETS,
+    'separateCovers': True,
     'updated': cat.get('updated'),
     'coverage': cat.get('coverage'),
     'refresh': cat.get('refresh'),
@@ -1229,6 +1243,45 @@ for b in ge8k_books[:240]:
         item['_badges'] = bg
     boot_books.append(item)
 
+def build_discovery_preview():
+    by_id = {b['id']: b for b in slim_books}
+    by_id.update(extra_books)
+
+    def preview_order(bid, gain):
+        book = by_id[bid]
+        return (-(gain if gain is not None else float('-inf')), -(eff_readers(book) or 0), bid)
+
+    sweep_preview, debut_preview = {}, {}
+    if win_dates and latest_rank_date:
+        cutoff = str(date.fromisoformat(latest_rank_date) - timedelta(days=6))
+        mask = sum(1 << i for i, day in enumerate(win_dates) if day >= cutoff)
+        sweep_ids = [bid for bid, row in sweep_books.items()
+                     if bid in by_id and any(lane[3] & mask for lane in row[0])]
+        sweep_ids.sort(key=lambda bid: preview_order(bid, sweep_books[bid][4]
+                                                    if sweep_books[bid][4] is not None else sweep_books[bid][3]))
+        debut_ids = [bid for bid, row in debut_books.items() if bid in by_id and row[0] >= cutoff]
+        debut_ids.sort(key=lambda bid: preview_order(bid, debut_books[bid][4]))
+        sweep_preview = {bid: sweep_books[bid] for bid in sweep_ids[:90]}
+        debut_preview = {bid: debut_books[bid] for bid in debut_ids[:90]}
+
+    rank_rows = []
+    if latest_rank_preview:
+        rank_rows = [row for group in [*latest_rank_preview['scopes'], *latest_rank_preview['boards'].values()]
+                     for row in group['rows']]
+    preview_ids = sorted(set(sweep_preview) | set(debut_preview) | {row['id'] for row in rank_rows})
+    preview_books = {}
+    preview_fields = ('title', 'author', 'status', 'words', 'readers', 'readersText', 'tags', 'primary',
+                      'channel', 'coverUrl', 'lastUpdate', 'score', 'scoreCount', 'officialTags', 'sharedOfficial')
+    for bid in preview_ids:
+        book = by_id.get(bid) or rank_meta.get(bid) or {}
+        if book.get('title'):
+            preview_books[bid] = {field: book[field] for field in preview_fields if book.get(field) is not None}
+    return {
+        'radar': {**radar_payload, 'sweep': sweep_preview, 'debut': debut_preview, 'badges': {}, 'extraBooks': {}},
+        'rank': latest_rank_preview,
+        'books': preview_books,
+    }
+
 category_channels = {}
 main_names = set()
 for r in cat.get('coverage') or []:
@@ -1326,6 +1379,7 @@ boot_payload = {
     'catCounts': cat_counts,
     'tagCounts': tag_counts,
     'books': boot_books,
+    'discovery': build_discovery_preview(),
 }
 
 (out / 'data' / 'boot.json.gz').write_bytes(

@@ -315,13 +315,14 @@ el('count').textContent='正在读取书目…';
 let source={books:[],updated:'',coverage:[]};
 let starts={}, hotOrder=new Map(), trends={latestDate:null,prevDate:null,dates:[],stats:{},books:{}};
 let radar={rankDates:[],latestRankDate:null,top30BaseDate:'',top100BaseDate:'',catalogBaseDate:'',cats:[],sweep:{},debut:{},badges:{},extraBooks:{}};
-let books=[], byBook=new Map(), extraById=new Map(), introTotal=0;
+let books=[], byBook=new Map(), extraById=new Map(), startupBooks=new Map(), introTotal=0;
 let bootData=null, catalogReady=false;
 const categoryChannels=new Map(),mainNames=new Set();
-const introStore=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
+const introStore=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
+const activeTaskPromises=new Map();
 let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false;
 let introChunkTotal=0, introsLoaded=0, activeDataVer='', syncingCount=0, introLoadStartedVer='';
-let initialBootPromise=null, warmIntroPromise=Promise.resolve();
+let activeIntroStream=null, dataSyncStarted=false;
 let activeBookId='', detailStack=[], listReturnState=null, detailIntroExpanded=false, detailSimilarRelaxed=false, detailToastMsg='', detailTrendRange=7, detailRenderTimer=0, lastAutoCoreRetryMs=0;
 let shelfStateFilter='all', shelfConfirmAction='', fattenBannerExpanded=false, backupDraftText='', backupPreviewState=null, backupImportMode='merge', backupReplaceArmed=false, backupErrorMsg='', backupExportMsg='', lastBlockedHiddenCount=0;
 let activeMyPage='', activeModal='', mySubReturnState=null, subPageReturnState=null, listScrollBeforeDrawer=0;
@@ -361,7 +362,7 @@ function hydrateExtraBooks(){
     extraById.set(bid,hydrated);
   }
 }
-const lookupBook=id=>byBook.get(String(id))||extraById.get(String(id));
+const lookupBook=id=>byBook.get(String(id))||extraById.get(String(id))||((!coreReady||!radarReady)&&startupBooks.get(String(id)))||null;
 
 const initParams=new URLSearchParams(location.search);
 const initialBookParam=(initParams.get('book')||'').trim();
@@ -372,7 +373,7 @@ if(isColdDetailStart){
   el('bookDetailView').hidden=false;
   initialShardPromise=loadBookShard(initialBookParam,'',{timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2}).catch(e=>({_err:e}));
 }
-initialBootPromise=fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:2,noCache:true}).then(r=>r.data).catch(()=>null);
+const initialBootPromise=fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true}).then(r=>r.data).catch(()=>null);
 const warmCacheRows=await Promise.all([
   readCachedData('./data/catalog-core.json.gz',{gz:true}),
   readCachedData('./data/trends.json.gz',{gz:true}),
@@ -394,24 +395,6 @@ if(warmCore?.data?.books?.length){
   refreshCategoryIndex();
   hydrateBooks(source.books||[]);
   hydrateExtraBooks();
-}else if(!isColdDetailStart){
-  bootData=await initialBootPromise;
-  if(bootData?.books?.length){
-    const bootStarts={}, bootTrendsBooks={};
-    for(const b of bootData.books){
-      const bid=String(b.id);
-      if(b.start)bootStarts[bid]={start:b.start};
-      if(Array.isArray(b._tRaw))bootTrendsBooks[bid]=b._tRaw;
-    }
-    starts=bootStarts;
-    trends={latestDate:bootData.latestDate||null,prevDate:bootData.prevDate||null,dates:bootData.dates||[],stats:bootData.stats||{},books:bootTrendsBooks};
-    hotOrder=new Map(bootData.books.map((b,i)=>[String(b.id),i]));
-    source={updated:bootData.updated,coverage:bootData.coverage||[],books:bootData.books};
-    activeDataVer=bootData.dataVer||'';
-    introChunkTotal=Number(bootData.introChunks||0);
-    refreshCategoryIndex();
-    hydrateBooks(source.books);
-  }
 }
 const modes={
   search:['搜作品','按题材、字数、开书时长和近期涨幅自由找书，收录全部 ≥8,000 在读作品。'],
@@ -493,7 +476,7 @@ function getTexts(b){
   }
   return textIndex.get(b);
 }
-let mold=2,surgeWin=7,surgeMode='pct',userDense=false,rankStateBase='',rankDay=null,rankDates=[],rankBooks=[],rankLookup=new Map(),rankBusy=false,rankError='',loadSequence=0;
+let mold=2,surgeWin=7,surgeMode='pct',userDense=false,rankStateBase='',rankDay=null,rankDates=[],rankBooks=[],rankLookup=new Map(),rankBusy=false,rankError='',loadSequence=0,requestedRankDate='';
 const boards=[[2,'阅读榜'],[1,'新书榜'],[4,'黑马榜'],[8,'暴涨榜'],[9,'口碑榜'],[10,'完结榜']];
 const isLiveBoard=(m=mold)=>m===8||m===9||m===10;
 const isSimpleRank=(m=mold)=>mode==='rank'&&m>=4;
@@ -627,6 +610,7 @@ function rebuildRank(){
         if(ad!==null&&ad>180)continue;
       }
       keptPos++;
+      if(!row.title&&!base.title)continue;
       let b=rankLookup.get(row.id);
       if(!b){
         b={...base,...row,lastUpdate:effLastUpdate,score:row.score??base.score,scoreCount:row.scoreCount??base.scoreCount,observed:scope.observed,readersText:'',channel,primary:[],positions:{},intro:row.intro||base.intro,coverUrl:row.coverUrl||base.coverUrl};
@@ -648,7 +632,7 @@ function rebuildRank(){
       const effCh=row.ch||base.channel||'';
       return {...base,...row,lastUpdate:row.lastUpdate??base.lastUpdate,score:row.score??base.score,scoreCount:row.scoreCount??base.scoreCount,primary:row.primary?.length?row.primary:base.primary||[],tags:row.tags?.length?row.tags:base.tags||[],intro:row.intro||base.intro,channel:effCh,_ch:effCh,
         coverUrl:row.coverUrl||base.coverUrl,readers:row.readers??fallback?.readers??null,observed:row.readers!=null?snapshot.observed:fallback?.observed,readersText:'',positions:{[boardName()]:row.pos}};
-    });
+    }).filter(book=>book.title);
     if(mold===4){
       const hasSplitCh=mapped.some(r=>r.ch);
       if(channel){
@@ -680,7 +664,11 @@ function rebuildRank(){
 }
 async function loadRank(date){
   const sequence=++loadSequence;
-  rankBusy=true;rankError='';rankDay=null;rebuildRank();applyFilters();
+  requestedRankDate=date||'';
+  const preview=bootData?.discovery?.rank;
+  rankBusy=true;rankError='';
+  rankDay=preview&&(!date||preview.date===date)?preview:null;
+  rebuildRank();applyFilters();
   try{
     if(!rankDates.length){
       const idxRes=await fetchWithRetry('./history/index.json',{gz:false,timeoutMs:10000,retries:2,noCache:true});
@@ -1012,11 +1000,13 @@ function applyFilters(opts={}){
   results=queryBooks(f);pages=Math.max(1,Math.ceil(results.length/PAGE_SIZE));
   if(!opts.keepPage)page=1;
   renderPage(opts);
+  const introVer=activeDataVer||cachedVers.core;
+  if(f.raw&&coreReady&&introChunkTotal>0&&introLoadStartedVer!==introVer)streamIntros(introVer);
 }
 function coverSource(b){
   const now=Date.now();
   let bestUrl='', bestExp=0;
-  for(const candidate of [b.longCoverUrl,b.freshCoverUrl,b.coverUrl]){
+  for(const candidate of [b.longCoverUrl,b.freshCoverUrl,b.coverUrl,startupBooks.get(String(b.id))?.coverUrl]){
     if(!candidate)continue;
     try{
       const url=new URL(candidate),expiry=url.searchParams.get('x-expires');
@@ -1492,20 +1482,22 @@ function renderPage(opts={}){
   const hasIntroFail=[...failedTasks].some(k=>k.startsWith('intro:'));
   const introSyncing=coreReady&&introChunkTotal>0&&introsLoaded<introChunkTotal&&Boolean(fNow.raw);
   const retryHtml='<button type="button" class="syncRetryBtn" data-retry-sync="1">点击重试</button>';
-  const hasSyncUi=(!coreReady&&mode==='search')||hasModeFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
+  const discoveryLoading=(mode==='sweep'||mode==='debut')&&(!coreReady||!radarReady);
+  const rankLoading=mode==='rank'&&!live&&(rankBusy||!coreReady);
+  const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||rankLoading||hasModeFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
   el('resultsBar').classList.toggle('hasSyncAlert',hasSyncUi);
 
   const fmtTotal=n=>'共 <b class="cntNum">'+number.format(n)+'</b> 本';
 
-  if(mode==='rank'&&rankBusy&&!live){
-    el('count').textContent='正在读取当日榜单…';
+  if(rankLoading&&!rankError&&!hasModeFail){
+    el('count').innerHTML=results.length?fmtTotal(results.length)+'<span class="syncBadge">榜单先显 · 同步中</span>':'正在读取当日榜单…';
   }else if(mode==='rank'&&rankError&&!live){
     el('count').textContent='当日榜单未能加载';
-  }else if(mode==='rank'&&!live&&!coreReady&&!hasCoreFail){
-    el('count').textContent='正在同步榜单书目…';
   }else if(!coreReady&&mode==='search'){
     if(hasCoreFail){
       el('count').innerHTML='仅显 <b class="cntNum">'+number.format(books.length)+'</b> 本<span class="syncBadge warn">同步超时</span>'+retryHtml;
+    }else if(!bootData&&!books.length){
+      el('count').textContent='正在读取首批书目…';
     }else if(isDefaultUnfilteredSearch()){
       el('count').innerHTML=fmtTotal(bootData?.stats?.totalBooks||results.length)+'<span class="syncBadge">热门先显 · 同步中</span>';
     }else{
@@ -1513,6 +1505,8 @@ function renderPage(opts={}){
     }
   }else if(hasModeFail){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分同步超时</span>'+retryHtml;
+  }else if(discoveryLoading){
+    el('count').innerHTML=results.length?fmtTotal(results.length)+'<span class="syncBadge">书目先显 · 同步中</span>':'正在读取书目…';
   }else if(hasIntroFail&&fNow.raw){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分简介超时</span>'+retryHtml;
   }else if(introSyncing){
@@ -1530,7 +1524,7 @@ function renderPage(opts={}){
   const nextSigs=slice.map(bookSig).join('\n');
   const curSigs=[...listing.querySelectorAll('article.book:not(.skelCard)')].map(a=>a.dataset.sig||'').join('\n');
   if(opts.preserveIfSame&&nextSigs&&nextSigs===curSigs)return;
-  if(mode==='rank'&&!live&&(rankBusy||(!coreReady&&!hasCoreFail&&rankDay))&&!rankError){
+  if(!slice.length&&rankLoading&&!rankError&&!hasCoreFail){
     listing.innerHTML=skeletonCards();
     return;
   }
@@ -1539,10 +1533,10 @@ function renderPage(opts={}){
     ?'当日榜单未能加载，请点击上方「重新加载」重试。'
     :hasModeFail
     ?'部分数据同步超时或网络波动，未能加载完整列表。<br><button type="button" class="syncRetryBtn" data-retry-sync="1">点击重试加载</button>'
-    :modeLoading&&(mode==='sweep'||mode==='debut'||(mode==='rank'&&live))
-    ?'正在同步全库与榜单数据，马上呈现…'
     :fNow.bad
     ?'区间输入有误：请输入非负数字，且下限不大于上限。'
+    :modeLoading&&(mode==='search'||mode==='sweep'||mode==='debut'||(mode==='rank'&&live))
+    ?'正在加载更多书目…'
     :lastBlockedHiddenCount>0
     ?'当前结果被你的屏蔽规则隐藏了。<br><button type="button" class="syncRetryBtn" data-open-blocks="1">管理屏蔽</button>'
     :(source?'没有符合条件的作品，可移除部分筛选条件。':'未能打开本地书库。');
@@ -1651,9 +1645,9 @@ function changeMode(next,opts={}){
   if(!opts.skipUrl){
     try{const u=new URL(location.href);u.searchParams.delete('book');u.searchParams.delete('mypage');if(mode==='search')u.searchParams.delete('view');else u.searchParams.set('view',mode);history.replaceState(null,'',u.pathname+u.search);}catch{}
   }
-  if((next==='sweep'||next==='debut')&&!radarReady&&!activeTaskPromises.has('radar')){
+  if(dataSyncStarted&&(next==='sweep'||next==='debut')&&!radarReady&&!activeTaskPromises.has('radar')){
     syncDatasets(activeDataVer,{priorityMode:'radar'});
-  }else if(next==='rank'&&!trendsReady&&!activeTaskPromises.has('trends')){
+  }else if(dataSyncStarted&&next==='rank'&&!trendsReady&&!activeTaskPromises.has('trends')){
     syncDatasets(activeDataVer,{priorityMode:'trends'});
   }
   resetFilters('all');if(mode==='rank'&&!rankDay)loadRank(el('rankDate').value);syncRankDateBtn();
@@ -3220,16 +3214,13 @@ function applyIntroMap(chunkObj){
   return touched;
 }
 
-const activeTaskPromises=new Map();
-let activeIntroStream=null;
-
 function runSyncTask(key,fn){
   if(activeTaskPromises.has(key))return activeTaskPromises.get(key);
   syncingCount++;
+  failedTasks.delete(key);
   const p=(async()=>{
     try{
       await fn();
-      failedTasks.delete(key);
     }catch{
       failedTasks.add(key);
       applyFilters({keepPage:true,preserveIfSame:true});
@@ -3251,7 +3242,6 @@ async function streamIntros(targetVer,{onlyFailed=false}={}){
   }
   introLoadStartedVer=targetVer;
   activeIntroStream=(async()=>{
-    await warmIntroPromise;
     const verKey=targetVer||'';
     for(let i=0;i<introChunkTotal;i++){
       const key='intro:'+i;
@@ -3278,27 +3268,64 @@ async function streamIntros(targetVer,{onlyFailed=false}={}){
   return activeIntroStream;
 }
 
+function refreshViewAfter(rebuildMode){
+  facetIndex.clear();
+  refreshCoverageUi();
+  refreshShelfSnapshots(lookupBook,trends?.latestDate||radar?.latestRankDate||'');
+  if((rebuildMode==='all'||rebuildMode==='rank')&&mode==='rank'&&(rankDay||isLiveBoard()))rebuildRank();
+  if((rebuildMode==='all'||rebuildMode==='sweep')&&mode==='sweep')rebuildSweep();
+  if((rebuildMode==='all'||rebuildMode==='debut')&&mode==='debut')rebuildDebut();
+  if(mode==='shelf')renderShelfView();
+  else{paintControls();renderTags();applyFilters({keepPage:true,preserveIfSame:true});}
+  if(activeMyPage&&document.body.classList.contains('subPageMode'))renderMySubPage();
+  if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
+}
+
+function setHotOrder(ids){
+  const select=el('sort');
+  const useDefault=mode==='search'&&!hotOrder.size&&isDefaultUnfilteredSearch();
+  hotOrder=new Map(ids.map((id,index)=>[String(id),index]));
+  if(mode==='search'&&hotOrder.size&&!select.querySelector('option[value="hot"]')){
+    select.insertAdjacentHTML('afterbegin',option('hot','书库热度'));
+    if(useDefault)select.value='hot';
+  }
+}
+
+function applyStartupData(data){
+  if(!data)return;
+  bootData=data;
+  if(!coreReady&&data.books?.length){
+    const bootStarts={}, bootTrendsBooks={};
+    for(const b of data.books){
+      const bid=String(b.id);
+      if(b.start)bootStarts[bid]={start:b.start};
+      if(Array.isArray(b._tRaw))bootTrendsBooks[bid]=b._tRaw;
+    }
+    if(!datesReady)starts=bootStarts;
+    if(!trendsReady)trends={latestDate:data.latestDate||null,prevDate:data.prevDate||null,dates:data.dates||[],stats:data.stats||{},books:bootTrendsBooks};
+    if(!hotReady)setHotOrder(data.books.map(b=>b.id));
+    source={updated:data.updated,coverage:data.coverage||[],books:data.books};
+    refreshCategoryIndex();
+    hydrateBooks(source.books);
+    setMetaUpdated(source.updated);
+    el('size').textContent=number.format(data.stats?.totalBooks||books.length);
+  }
+  if(data.discovery){
+    startupBooks=new Map(Object.entries(data.discovery.books||{}).map(([id,book])=>[id,{...book,id}]));
+    for(const book of data.books||[]){
+      if(!startupBooks.has(String(book.id)))startupBooks.set(String(book.id),book);
+    }
+    if(!radarReady&&data.discovery.radar)radar=data.discovery.radar;
+    const preview=data.discovery.rank;
+    if(mode==='rank'&&rankBusy&&!rankDay&&preview&&(!requestedRankDate||requestedRankDate===preview.date))rankDay=preview;
+    initDebutDays();
+  }
+  refreshViewAfter('all');
+}
+
 async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   const ver=targetVer||'';
-  const wasCoreReady=coreReady;
   const need=key=>onlyFailed?failedTasks.has(key):!(ver&&cachedVers[key]===ver);
-  const refreshViewAfter=(rebuildMode)=>{
-    facetIndex.clear();
-    refreshCoverageUi();
-    refreshShelfSnapshots(lookupBook,trends?.latestDate||radar?.latestRankDate||'');
-    if(rebuildMode==='rank'&&mode==='rank'&&(rankDay||isLiveBoard()))rebuildRank();
-    else if(rebuildMode==='sweep'&&mode==='sweep')rebuildSweep();
-    else if(rebuildMode==='debut'&&mode==='debut')rebuildDebut();
-    else if(rebuildMode==='all'){
-      if(mode==='rank'&&(rankDay||isLiveBoard()))rebuildRank();
-      if(mode==='sweep')rebuildSweep();
-      if(mode==='debut')rebuildDebut();
-    }
-    if(mode==='shelf')renderShelfView();
-    else{paintControls();renderTags();applyFilters({keepPage:true,preserveIfSame:true});}
-    if(activeMyPage&&document.body.classList.contains('subPageMode'))renderMySubPage();
-    if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
-  };
 
   const startCore=()=>runSyncTask('core',async()=>{
     let data, usedVer=ver;
@@ -3352,16 +3379,16 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   });
   const startHot=()=>runSyncTask('hot',async()=>{
     const res=await fetchCached('./data/hot.json',{gz:false,timeoutMs:12000,stallMs:12000,maxTotalMs:25000,retries:2,ver,forceNetwork:onlyFailed});
-    hotOrder=new Map((res.data?.ids||[]).map((id,index)=>[String(id),index]));
+    setHotOrder(res.data?.ids||[]);
     hotReady=true;cachedVers.hot=ver;
     if(mode==='search'&&el('sort').value==='hot')applyFilters({keepPage:true,preserveIfSame:true});
   });
 
   const wave1=[], queued=new Set();
+  if((mode==='sweep'||mode==='debut'||priorityMode==='radar')&&need('radar')){wave1.push(startRadar());queued.add('radar');}
   if(need('core')){wave1.push(startCore());queued.add('core');}
   if(need('hot')){wave1.push(startHot());queued.add('hot');}
   if(need('dates')){wave1.push(startDates());queued.add('dates');}
-  if((mode==='sweep'||mode==='debut'||priorityMode==='radar')&&need('radar')){wave1.push(startRadar());queued.add('radar');}
   if(((mode==='rank'&&mold===8)||priorityMode==='trends')&&need('trends')){wave1.push(startTrends());queued.add('trends');}
   if(wave1.length)await Promise.allSettled(wave1);
 
@@ -3370,52 +3397,40 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   if(!queued.has('radar')&&need('radar'))wave2.push(startRadar());
   if(wave2.length)await Promise.allSettled(wave2);
 
-  if(coreReady&&introChunkTotal>0&&(!onlyFailed||!wasCoreReady)){
-    streamIntros(activeDataVer||cachedVers.core);
+  const coverVer=cachedVers.core;
+  if(coreReady&&source.separateCovers&&cachedVers.covers!==coverVer&&(!onlyFailed||failedTasks.has('covers'))){
+    runSyncTask('covers',async()=>{
+      const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,retries:1,ver:coverVer,forceNetwork:onlyFailed});
+      if(cachedVers.core!==coverVer)return;
+      for(const book of source.books){
+        if(res.data[book.id])book.coverUrl=res.data[book.id];
+      }
+      cachedVers.covers=coverVer;
+      refreshViewAfter('all');
+    });
   }
 }
 
 async function initBackgroundSync(bootP){
-  if(coreReady){
-    if(introChunkTotal>0){
-      warmIntroPromise=Promise.all(Array.from({length:introChunkTotal},(_,i)=>
-        readCachedData('./data/intros-'+i+'.json.gz',{gz:true}).then(hit=>{
-          if(!hit?.data)return;
-          const touched=applyIntroMap(hit.data);
-          const hv=hit.ver||cachedVers.core||'';
-          if(hv){loadedIntroChunks.set(i,hv);introsLoaded=loadedIntroChunks.size;}
-          return touched;
-        }).catch(()=>false)
-      )).then(flags=>{
-        if(flags.some(Boolean)){
-          refreshCoverageUi();
-          applyFilters({keepPage:true,preserveIfSame:true});
-          if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
-        }
-      });
+  if(isColdDetailStart&&!coreReady)await initialShardPromise;
+  const cachedCatalog=coreReady;
+  const renderStartup=bootP.then(data=>{
+    if(data&&(cachedCatalog||!coreReady)){
+      if(data.dataVer)activeDataVer=data.dataVer;
+      if(data.introChunks)introChunkTotal=Number(data.introChunks);
     }
-    const bData=await bootP;
-    if(bData){
-      bootData=bData;
-      if(bData.dataVer)activeDataVer=bData.dataVer;
-      if(bData.introChunks)introChunkTotal=Number(bData.introChunks);
-    }
-    await syncDatasets(activeDataVer);
-    return;
+    applyStartupData(data);
+  });
+  if(cachedCatalog){
+    await renderStartup;
+  }else{
+    let startupTimer;
+    const startupBudget=new Promise(resolve=>{startupTimer=setTimeout(resolve,2500);});
+    await Promise.race([renderStartup,startupBudget]);
+    clearTimeout(startupTimer);
   }
-  if(isColdDetailStart){
-    await initialShardPromise;
-    bootP.then(bData=>{
-      if(bData){
-        bootData=bData;
-        if(bData.dataVer)activeDataVer=bData.dataVer;
-        if(bData.introChunks)introChunkTotal=Number(bData.introChunks);
-      }
-      setTimeout(()=>syncDatasets(activeDataVer),60);
-    });
-    return;
-  }
-  setTimeout(()=>syncDatasets(activeDataVer),20);
+  dataSyncStarted=true;
+  await syncDatasets(activeDataVer);
 }
 
 initBackgroundSync(initialBootPromise);
