@@ -223,8 +223,6 @@ export function renderShelfViewMarkup(ctx) {
 export function renderMyDrawerMarkup(ctx) {
   const {
     isLight = false,
-    showAppInstall = false,
-    appBtnLabel = '下载 App',
     coverageHtml = '',
   } = ctx;
   const history = listHistoryItems();
@@ -252,10 +250,6 @@ export function renderMyDrawerMarkup(ctx) {
       <span>界面外观</span>
       <button type="button" class="drawerPillBtn" id="drawerThemeBtn">${isLight ? '☀️ 浅色（豆沙竹青）' : '🌙 深色（海石板）'}</button>
     </div>
-    ${showAppInstall ? `<div class="myQuickRow">
-      <span>安卓客户端</span>
-      <button type="button" class="drawerPillBtn accent" id="drawerAppBtn">${esc(appBtnLabel)}</button>
-    </div>` : ''}
   </div>
 
   <div class="myMenuList" role="menu" aria-label="功能入口">

@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=32">
+<link rel="stylesheet" href="./assets/site.css?v=34">
 </head>
 <body>
 <header>
@@ -269,7 +269,7 @@ import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,f
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=32';
 import {loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=32';
 import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
-import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=33';
+import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=34';
 let age='', submitted='', trendFilter='', scoreFilter='', urlNotice='';
 const ageChoices=[['','不限'],['3','近3个月'],['6','近半年'],['12','近一年']];
 const trendChoices=[['','全部'],['rising','一路在涨'],['rebound','回升中'],['flat','走平'],['falling','回落中']];
@@ -1279,9 +1279,11 @@ el('appModalClose').onclick=()=>{el('appModal').hidden=true;};
 el('appModal').onclick=e=>{if(e.target===el('appModal'))el('appModal').hidden=true;};
 if(!isStandaloneApp()){
   const isIos=!isWeChat()&&mobilePlatform()==='ios';
+  const appButton=el('appDlBtn');
   el('appDlLbl').textContent=isIos?'装到桌面':'下载 App';
-  el('appDlBtn').hidden=false;
-  el('appDlBtn').onclick=openAppModal;
+  appButton.parentElement.classList.add('hasAppDownload');
+  appButton.hidden=false;
+  appButton.onclick=openAppModal;
 }
 function syncThemeUi(){
   const isLight=document.documentElement.dataset.theme==='light';
@@ -2233,12 +2235,8 @@ function renderMyDrawer(){
   const wrap=el('myDrawer'), host=el('myDrawerWrap');
   if(!wrap||!host)return;
   const isLight=document.documentElement.dataset.theme==='light';
-  const showApp=!isStandaloneApp();
-  const appBtnLabel=el('appDlLbl')?.textContent||'下载 App';
   wrap.innerHTML=renderMyDrawerMarkup({
     isLight,
-    showAppInstall:showApp,
-    appBtnLabel,
     coverageHtml:coverageSummary(),
   });
 }
@@ -2823,11 +2821,6 @@ el('myDrawerWrap').addEventListener('click',e=>{
   if(e.target.closest('#drawerThemeBtn')){
     el('themeBtn')?.click();
     renderMyDrawer();
-    return;
-  }
-  if(e.target.closest('#drawerAppBtn')){
-    closeModalViaHistory('myDrawer');
-    openAppModal();
     return;
   }
   const openPg=e.target.closest('[data-open-mypage]');

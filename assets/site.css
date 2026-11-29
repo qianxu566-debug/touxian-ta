@@ -2153,7 +2153,7 @@ body.rankSimple .activeBar { display: none !important; }
   .brand img { width: 26px; height: 26px; border-radius: 7px; }
   .deskOnly { display: none; }
   .headStats { font-size: 11.5px; gap: 5px; }
-  .appDlBtn { height: 27px; padding: 0 9px; font-size: 11.5px; gap: 4px; }
+  .appDlBtn { height: 36px; padding: 0 9px; font-size: 12px; gap: 4px; }
   .appDlBtn svg { width: 12px; height: 12px; }
   .themeBtn { width: 27px; height: 27px; padding: 0; }
   .themeBtn .themeLbl { display: none; }
@@ -2617,6 +2617,10 @@ body.rankSimple .activeBar { display: none !important; }
   }
 }
 
+@media (max-width: 400px) {
+  .hasAppDownload .headStats .statSep,
+  .hasAppDownload .headStats .meta { display: none; }
+}
 @media (max-width: 375px) {
   .bar { gap: 6px; padding-inline: 10px; }
   .appDlBtn { padding: 0 8px; }
@@ -4589,11 +4593,6 @@ html[data-theme="light"] .fBannerGoBtn {
   font-size: 12px;
   font-weight: 600;
 }
-.drawerPillBtn.accent {
-  background: var(--accent-tint);
-  border-color: rgba(114, 216, 196, 0.4);
-  color: var(--accent);
-}
 .myMenuList {
   margin-top: 12px;
   display: flex;
@@ -5097,8 +5096,7 @@ html[data-theme="light"] .blockCard {
   .blockPanels, .backupGrid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 680px) {
-  header .bar #themeBtn,
-  header .bar #appDlBtn { display: none !important; }
+  header .bar #themeBtn { display: none !important; }
   .myBtn { height: 27px; padding: 0 10px; font-size: 12px; }
   body.detailMode .favToast,
   body.subPageMode .favToast { bottom: calc(64px + env(safe-area-inset-bottom)); }
