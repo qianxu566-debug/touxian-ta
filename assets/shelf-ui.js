@@ -15,7 +15,7 @@ import {
   getActiveIdentity,
   matchBookBlock,
   findAllBookBlockMatches,
-} from './shelf.js?v=32';
+} from './shelf.js?v=35';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -224,16 +224,18 @@ export function renderMyDrawerMarkup(ctx) {
   const {
     isLight = false,
     coverageHtml = '',
+    accountLabel = '',
+    accountName = '',
   } = ctx;
   const history = listHistoryItems();
   const totalBlocks = totalBlockCount();
   const ident = getActiveIdentity();
-  const identLabel = ident === 'guest' ? '本机游客' : ident;
+  const identLabel = ident === 'guest' ? '本机游客' : (accountName || '已登录');
   const useNative = hasNativeShelfBridge();
   const host = (typeof location !== 'undefined' ? location.hostname : '').toLowerCase();
-  const routeTag = host.includes('pages.dev') ? 'CF 主线' : (host === 'touxianta.top' || host.includes('github.io')) ? 'GH 备线' : '本地环境';
+  const routeTag = host === 'touxianta.top' ? '主站' : (host.includes('pages.dev') || host.includes('github.io')) ? '备站' : '本地环境';
   const appVer = useNative ? (getNativeAppVersion() || '2.1.1') : '';
-  const storageMeta = useNative
+  const storageMeta = ident !== 'guest' ? `${routeTag} · 账号云同步` : useNative
     ? `App v${appVer} · ${routeTag} · 双线路共享存储`
     : `${routeTag} · 当前浏览器本机存储`;
 
@@ -253,6 +255,10 @@ export function renderMyDrawerMarkup(ctx) {
   </div>
 
   <div class="myMenuList" role="menu" aria-label="功能入口">
+    ${accountLabel ? `<button type="button" class="myMenuItem" data-open-mypage="account" role="menuitem">
+      <div class="myMenuText"><b>${esc(accountLabel)}</b></div>
+      <span class="myMenuRight"><i>›</i></span>
+    </button>` : ''}
     <button type="button" class="myMenuItem" data-open-mypage="history" role="menuitem">
       <div class="myMenuText">
         <b>浏览足迹</b>

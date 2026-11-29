@@ -4593,6 +4593,37 @@ html[data-theme="light"] .fBannerGoBtn {
   font-size: 12px;
   font-weight: 600;
 }
+.accountPanel {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 16px;
+  background: var(--bg-1);
+  border: 1px solid var(--line-2);
+  border-radius: 12px;
+}
+.accountPanel h1 { margin: 12px 0; font-size: 20px; }
+.accountPanel p { margin: 10px 0; color: var(--ink-2); }
+.accountPanel form { display: grid; gap: 10px; margin: 12px 0; }
+.accountPanel label { display: grid; gap: 4px; }
+.accountPanel input:not([type="checkbox"]),
+.accountPanel button {
+  min-height: 38px;
+  padding: 6px 10px;
+  background: var(--bg-2);
+  color: var(--ink-1);
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  font: inherit;
+}
+.accountPanel button { cursor: pointer; margin: 0 5px 5px 0; }
+.accountPanel button[type="submit"] { color: var(--accent); justify-self: start; }
+.accountPanel input:not([type="checkbox"]) { min-width: 0; width: 100%; }
+.accountPanel details { margin: 10px 0; padding: 10px; border: 1px solid var(--line-2); border-radius: 7px; }
+.accountPanel summary { cursor: pointer; color: var(--ink-1); }
+.accountPanel .accountChoice { display: flex; align-items: center; gap: 8px; }
+.accountChoices { display: grid; gap: 5px; max-height: 48vh; overflow: auto; }
+.accountPanel .accountError { color: var(--red, #d65f55); }
+
 .myMenuList {
   margin-top: 12px;
   display: flex;

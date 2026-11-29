@@ -1,4 +1,6 @@
 import { isAndroidAppShell } from './reader.js?v=32';
+import { mutateAccountShelf } from './account-store.js';
+import { queueShelfEdits } from './shelf-sync.js';
 
 const SHELF_KEY = 'touxian-shelf-v1';
 const NATIVE_MIGRATED_KEY = 'touxian-shelf-native-migrated-v1';
@@ -14,6 +16,8 @@ export const MAX_BACKUP_BYTES = 3900000;
 let memoryCache = null;
 let pendingMigrationNotice = null;
 let activeIdentity = 'guest';
+let accountCache = null;
+let stagedShelf = null;
 
 function cleanIdentity(id) {
   const s = String(id || '').trim();
@@ -27,6 +31,49 @@ export function getActiveIdentity() {
 export function setActiveIdentity(id) {
   activeIdentity = cleanIdentity(id);
   return activeIdentity;
+}
+
+export function activateAccountShelf(accountId, shelf = null) {
+  activeIdentity = cleanIdentity(accountId);
+  accountCache = shelf ? normalizeShelf(shelf) : null;
+}
+
+export async function runShelfOperation(operation, ...args) {
+  const identity = activeIdentity;
+  if (identity === 'guest') return operation(...args);
+  let result;
+  try {
+    const record = await mutateAccountShelf(identity, current => {
+      if (!current.shelf) throw Error('account_storage_unavailable');
+      const before = normalizeShelf(current.shelf);
+      stagedShelf = before;
+      try {
+        result = operation(...args);
+        if (stagedShelf !== before) {
+          queueShelfEdits(current, before, stagedShelf);
+          current.shelf = stagedShelf;
+        }
+      } finally {
+        stagedShelf = null;
+      }
+      return current;
+    });
+    if (activeIdentity === identity) {
+      accountCache = record.shelf;
+      if (record.pending.length) window.dispatchEvent(new Event('touxian-shelf-change'));
+    }
+    return result;
+  } catch {
+    return { ok: false, error: '账号书篓本机保存失败，请重试' };
+  }
+}
+
+export function createAccountShelf() {
+  return emptyShelf();
+}
+
+export function readGuestShelf() {
+  return readAndHydrateShelf();
 }
 
 function emptyShelf() {
@@ -523,6 +570,11 @@ function readAndHydrateShelf() {
 
 function writeShelfState(nextState) {
   const normalized = normalizeShelf(nextState);
+  if (stagedShelf) {
+    stagedShelf = normalized;
+    return { ok: true };
+  }
+  if (activeIdentity !== 'guest') return { ok: false, error: '账号书篓暂无法保存，请重试' };
   const json = JSON.stringify(normalized);
   if (utf8ByteLength(json) > MAX_BACKUP_BYTES) {
     return { ok: false, error: '本机存储体积超出安全上限，未能写入（原数据已完整保留）' };
@@ -554,6 +606,8 @@ function writeShelfState(nextState) {
 }
 
 export function loadShelf({ forceReload = false } = {}) {
+  if (stagedShelf) return stagedShelf;
+  if (activeIdentity !== 'guest') return accountCache ?? emptyShelf();
   if (!memoryCache || forceReload) {
     memoryCache = readAndHydrateShelf();
   }

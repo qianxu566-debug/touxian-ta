@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=34">
+<link rel="stylesheet" href="./assets/site.css?v=35">
 </head>
 <body>
 <header>
@@ -267,9 +267,31 @@
 'use strict';
 import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=32';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=32';
-import {loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=32';
+import {runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=35';
 import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
-import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=34';
+import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=35';
+import {accountHost} from './assets/account-client.js';
+import {createAccountController} from './assets/account-controller.js';
+import {renderAccountPanel,bindAccountPanel} from './assets/account-ui.js';
+const accountController=createAccountController((shelfChanged,conflict)=>{
+  if(shelfChanged){
+    syncNavShelfBadge();
+    if(mode==='shelf')renderShelfView();
+    else applyFilters({keepPage:true,preserveIfSame:true});
+    if(activeBookId&&document.body.classList.contains('detailMode'))renderActiveDetail({preserveScroll:true});
+  }
+  if(activeMyPage==='account'){
+    const focused=el('mySubView').contains(document.activeElement)&&document.activeElement.matches('input');
+    if(!shelfChanged||!focused)renderMySubPage();
+  }else if(shelfChanged&&activeMyPage)renderMySubPage();
+  if(!el('myDrawerWrap').hidden)renderMyDrawer();
+  if(conflict){
+    const bid=conflict.key.startsWith('shelf:')?conflict.key.slice(6):'';
+    const title=bid?lookupBook(bid)?.title:'';
+    const subject=title?'《'+title+'》':'这条记录';
+    showFavToast(conflict.deleted?subject+'已在另一台设备删除':subject+'的离线改动与云端冲突');
+  }
+});
 let age='', submitted='', trendFilter='', scoreFilter='', urlNotice='';
 const ageChoices=[['','不限'],['3','近3个月'],['6','近半年'],['12','近一年']];
 const trendChoices=[['','全部'],['rising','一路在涨'],['rebound','回升中'],['flat','走平'],['falling','回落中']];
@@ -1314,7 +1336,7 @@ function clearCardLongPress(){
     longPressSuppressClickUntil=Date.now()+350;
   }
 }
-function handleSaveBtnClick(bid,btnEl){
+async function handleSaveBtnClick(bid,btnEl){
   if(!bid)return;
   if(hasBook(bid)){
     openPop('savedMenu',btnEl,true,{bookId:bid});
@@ -1324,17 +1346,17 @@ function handleSaveBtnClick(bid,btnEl){
   const b=resolveDetailBook(bid)||lookupBook(bid)||(snap?{...snap,id:bid}:null);
   if(!b)return;
   const obsD=trends.latestDate||radar.latestRankDate||shardMeta.latestDate||'';
-  const res=saveBookToShelf(b,obsD);
+  const res=await runShelfOperation(saveBookToShelf,b,obsD);
   if(!res.ok){showFavToast(res.error||'保存失败，请重试',true);return;}
   syncNavShelfBadge();refreshVisibleCardFavs();
   if(activeMyPage==='history')renderMySubPage();
   if(mode==='shelf')renderShelfView();
   showFavToast('已加入书篓');
 }
-function hideSingleBookWithUndo(book){
+async function hideSingleBookWithUndo(book){
   const bid=String(book?.id||'').trim();
   if(!bid)return;
-  const res=blockBook(book);
+  const res=await runShelfOperation(blockBook,book);
   if(!res.ok){showFavToast(res.error||'隐藏失败',true);return;}
   applyFilters({keepPage:true});
   if(mode==='shelf')renderShelfView();
@@ -1346,8 +1368,9 @@ function hideSingleBookWithUndo(book){
   showFavToast('已隐藏这本书',{
     undoLabel:'撤销',
     durationMs:5000,
-    onUndo:()=>{
-      unblockBook(bid);
+    onUndo:async()=>{
+      const restored=await runShelfOperation(unblockBook,bid);
+      if(!restored.ok){showFavToast(restored.error||'恢复失败',true);return;}
       applyFilters({keepPage:true});
       if(mode==='shelf')renderShelfView();
       if(activeMyPage==='blocks')renderMySubPage();
@@ -1914,18 +1937,18 @@ function renderPop(){
     pop.querySelector('[data-sm-act="fatten"]').onclick=()=>{closePop();openFattenModal(bid);};
     const unfatBtn=pop.querySelector('[data-sm-act="unfat"]');
     if(unfatBtn){
-      unfatBtn.onclick=()=>{
+      unfatBtn.onclick=async()=>{
         closePop();
-        const res=cancelBookFatten(bid);
+        const res=await runShelfOperation(cancelBookFatten,bid);
         if(!res.ok){showFavToast(res.error||'操作失败',true);return;}
         if(mode==='shelf')renderShelfView();
         if(document.body.classList.contains('detailMode')&&activeBookId===bid){detailToastMsg='已取消养肥，保留收藏';renderActiveDetail({preserveScroll:true});}
         showFavToast('已取消养肥，保留收藏');
       };
     }
-    pop.querySelector('[data-sm-act="remove"]').onclick=()=>{
+    pop.querySelector('[data-sm-act="remove"]').onclick=async()=>{
       closePop();
-      const res=removeBookFromShelf(bid);
+      const res=await runShelfOperation(removeBookFromShelf,bid);
       if(!res.ok){showFavToast(res.error||'移出失败',true);return;}
       syncNavShelfBadge();refreshVisibleCardFavs();
       if(activeMyPage==='history')renderMySubPage();
@@ -2203,7 +2226,7 @@ async function ensureBookShard(id,{force=false,preloadedPromise=null}={}){
     shardMeta.loadingId='';shardMeta.failedId='';
     const resolved=resolveDetailBook(bid);
     if(resolved&&resolved.title&&!resolved._lostCatalog){
-      recordHistoryBook(resolved,trends.latestDate||radar.latestRankDate||shardMeta.latestDate||'');
+      void runShelfOperation(recordHistoryBook,resolved,trends.latestDate||radar.latestRankDate||shardMeta.latestDate||'');
     }
   }catch(err){
     if(shardMeta.loadingId===bid)shardMeta.loadingId='';
@@ -2237,6 +2260,8 @@ function renderMyDrawer(){
   const isLight=document.documentElement.dataset.theme==='light';
   wrap.innerHTML=renderMyDrawerMarkup({
     isLight,
+    accountLabel:accountController.view.profile?'账号设置':(accountHost()?'登录 / 注册':'账号同步'),
+    accountName:accountController.view.profile?.username,
     coverageHtml:coverageSummary(),
   });
 }
@@ -2270,6 +2295,10 @@ function renderMySubPage(){
   const quickPool=(facets()||[]).slice(0,12).map(x=>x[0]);
   const srcModeLabel=modes[mySubReturnState?.mode||mode]?.[0]||'返回';
   const backLabel=mySubReturnState?('返回'+srcModeLabel):'返回';
+  if(activeMyPage==='account'){
+    host.innerHTML=renderAccountPanel(accountHost()?accountController.view:{page:'unavailable'},{backLabel,lookupBook});
+    return;
+  }
   host.innerHTML=renderMySubPageMarkup({
     page:activeMyPage,
     backLabel,
@@ -2291,7 +2320,7 @@ function renderMySubPage(){
   });
 }
 function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHistory=false,preserveScroll=false,restoreScrollY=undefined}={}){
-  const validPage=['history','blocks','backup'].includes(pageName)?pageName:'history';
+  const validPage=['history','blocks','backup','account'].includes(pageName)?pageName:'history';
   closePop();closeSheet();
   if(!el('tagpanel').hidden)togglePanel(false,{skipFocus:true});
   closeModalDom('myDrawer');
@@ -2508,7 +2537,7 @@ function openBookDetail(id,opts={}){
   renderActiveDetail();
   const initialResolved=resolveDetailBook(bid);
   if(initialResolved&&initialResolved.title&&!initialResolved._lostCatalog){
-    recordHistoryBook(initialResolved,trends.latestDate||radar.latestRankDate||shardMeta.latestDate||'');
+    void runShelfOperation(recordHistoryBook,initialResolved,trends.latestDate||radar.latestRankDate||shardMeta.latestDate||'');
   }
   if(opts.restoreScrollY!==undefined){
     const y=opts.restoreScrollY;
@@ -2646,7 +2675,7 @@ window.addEventListener('popstate',e=>{
   }
 });
 
-el('bookDetailView').addEventListener('click',e=>{
+el('bookDetailView').addEventListener('click',async e=>{
   if(e.target.closest('#detailBackBtn')){stepDetailBack();return;}
   if(e.target.closest('#detailGoSearch')){exitDetailToSearch();return;}
   if(e.target.closest('#detailShardRetry')){ensureBookShard(activeBookId,{force:true});return;}
@@ -2693,7 +2722,7 @@ el('bookDetailView').addEventListener('click',e=>{
     return;
   }
   if(e.target.closest('#detailCancelFattenBtn')){
-    const res=cancelBookFatten(activeBookId);
+    const res=await runShelfOperation(cancelBookFatten,activeBookId);
     detailToastMsg=res.ok?'已取消养肥，保留收藏':(res.error||'操作失败');
     renderActiveDetail({preserveScroll:true});
     if(mode==='shelf')renderShelfView();
@@ -2707,7 +2736,7 @@ el('bookDetailView').addEventListener('click',e=>{
       hideSingleBookWithUndo(b);
       return;
     }
-    const res=unblockBook(activeBookId);
+    const res=await runShelfOperation(unblockBook,activeBookId);
     if(!res.ok){
       detailToastMsg=res.error||'操作失败';
       renderActiveDetail({preserveScroll:true});
@@ -2751,7 +2780,7 @@ el('bookDetailView').addEventListener('click',e=>{
 });
 el('bookDetailView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
 
-el('shelfView').addEventListener('click',e=>{
+el('shelfView').addEventListener('click',async e=>{
   if(e.target.closest('#shelfExploreBtn')){changeMode('search');return;}
   if(e.target.closest('#oldAppCopyUrlBtn')){
     copyBookTitle(SITE_SHORT_URL).then(ok=>{
@@ -2767,7 +2796,7 @@ el('shelfView').addEventListener('click',e=>{
   }
   if(e.target.closest('#fattenBannerAckBtn')){
     const banner=el('shelfView').querySelector('.fattenReadyBanner[data-fatten-ack-map]');
-    try{acknowledgeFattenReady(JSON.parse(banner?.dataset?.fattenAckMap||'{}'));}catch{}
+    try{await runShelfOperation(acknowledgeFattenReady,JSON.parse(banner?.dataset?.fattenAckMap||'{}'));}catch{}
     fattenBannerExpanded=false;
     renderShelfView();
     showFavToast('已确认养肥提醒');
@@ -2785,7 +2814,7 @@ el('shelfView').addEventListener('click',e=>{
   }
   const cancelFattenBtn=e.target.closest('[data-cancel-fatten]');
   if(cancelFattenBtn){
-    const res=cancelBookFatten(cancelFattenBtn.dataset.cancelFatten);
+    const res=await runShelfOperation(cancelBookFatten,cancelFattenBtn.dataset.cancelFatten);
     if(!res.ok){showFavToast(res.error||'操作失败',true);return;}
     renderShelfView();
     showFavToast('已取消养肥，保留收藏');
@@ -2797,7 +2826,7 @@ el('shelfView').addEventListener('click',e=>{
   }
   const remBtn=e.target.closest('[data-shelf-remove]');
   if(remBtn){
-    const res=removeBookFromShelf(remBtn.dataset.shelfRemove);
+    const res=await runShelfOperation(removeBookFromShelf,remBtn.dataset.shelfRemove);
     if(!res.ok){showFavToast(res.error||'移出失败，请重试',true);return;}
     syncNavShelfBadge();refreshVisibleCardFavs();renderShelfView();applyFilters({keepPage:true});
     showFavToast('已从书篓移出');
@@ -2829,8 +2858,12 @@ el('myDrawerWrap').addEventListener('click',e=>{
   }
 });
 
-el('mySubView').addEventListener('click',e=>{
-  if(e.target.closest('#mySubBackBtn')){stepMySubBack();return;}
+el('mySubView').addEventListener('click',async e=>{
+  if(e.target.closest('#mySubBackBtn,[data-mypage-back]')){stepMySubBack();return;}
+  if(activeMyPage==='account'){
+    if(e.target.closest('[data-open-mypage="backup"]'))openMySubPage('backup',{push:true});
+    return;
+  }
   if(e.target.closest('#mySubExploreBtn')){changeMode('search');return;}
   const swBtn=e.target.closest('[data-switch-mypage]');
   if(swBtn){
@@ -2844,7 +2877,7 @@ el('mySubView').addEventListener('click',e=>{
   }
   const histRemBtn=e.target.closest('[data-hist-remove]');
   if(histRemBtn){
-    const res=removeHistoryBook(histRemBtn.dataset.histRemove);
+    const res=await runShelfOperation(removeHistoryBook,histRemBtn.dataset.histRemove);
     if(!res.ok){showFavToast(res.error||'删除失败',true);return;}
     renderMySubPage();return;
   }
@@ -2852,7 +2885,7 @@ el('mySubView').addEventListener('click',e=>{
     if(shelfConfirmAction!=='clearHistory'){
       shelfConfirmAction='clearHistory';renderMySubPage();return;
     }
-    shelfConfirmAction='';clearHistoryBooks();renderMySubPage();showFavToast('已清空浏览足迹');
+    shelfConfirmAction='';const cleared=await runShelfOperation(clearHistoryBooks);if(!cleared.ok){showFavToast(cleared.error||'清空失败',true);return;}renderMySubPage();showFavToast('已清空浏览足迹');
     return;
   }
   const bSub=e.target.closest('[data-block-subtab]');
@@ -2879,7 +2912,8 @@ el('mySubView').addEventListener('click',e=>{
   const unblockBookBtn=e.target.closest('[data-unblock-book]');
   if(unblockBookBtn){
     const bid=unblockBookBtn.dataset.unblockBook;
-    unblockBook(bid);
+    const changed=await runShelfOperation(unblockBook,bid);
+    if(!changed.ok){showFavToast(changed.error||'操作失败',true);return;}
     const live=lookupBook(bid);
     const rem=live?findAllBookBlockMatches(live,tagsFor(live,channel),{includeBook:false}):[];
     renderMySubPage();applyFilters({keepPage:true});
@@ -2889,27 +2923,29 @@ el('mySubView').addEventListener('click',e=>{
   }
   const addTagBtn=e.target.closest('[data-add-block-tag]');
   if(addTagBtn){
-    const res=addBlockedTag(addTagBtn.dataset.addBlockTag);
+    const res=await runShelfOperation(addBlockedTag,addTagBtn.dataset.addBlockTag);
     if(!res.ok){showFavToast(res.error||'添加失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast('已添加屏蔽标签');
     return;
   }
   const unblockTagBtn=e.target.closest('[data-unblock-tag]');
   if(unblockTagBtn){
-    removeBlockedTag(unblockTagBtn.dataset.unblockTag);
+    const changed=await runShelfOperation(removeBlockedTag,unblockTagBtn.dataset.unblockTag);
+    if(!changed.ok){showFavToast(changed.error||'操作失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast('已移除屏蔽标签');
     return;
   }
   const addKwBtn=e.target.closest('[data-add-block-kw]');
   if(addKwBtn){
-    const res=addBlockedKeyword(addKwBtn.dataset.addBlockKw);
+    const res=await runShelfOperation(addBlockedKeyword,addKwBtn.dataset.addBlockKw);
     if(!res.ok){showFavToast(res.error||'添加失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast('已添加屏蔽关键词');
     return;
   }
   const unblockKwBtn=e.target.closest('[data-unblock-kw]');
   if(unblockKwBtn){
-    removeBlockedKeyword(unblockKwBtn.dataset.unblockKw);
+    const changed=await runShelfOperation(removeBlockedKeyword,unblockKwBtn.dataset.unblockKw);
+    if(!changed.ok){showFavToast(changed.error||'操作失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast('已移除屏蔽关键词');
     return;
   }
@@ -2917,7 +2953,7 @@ el('mySubView').addEventListener('click',e=>{
     if(shelfConfirmAction!=='clearBlocks'){
       shelfConfirmAction='clearBlocks';renderMySubPage();return;
     }
-    shelfConfirmAction='';clearAllBlocks();blockBookPage=1;renderMySubPage();applyFilters({keepPage:true});showFavToast('已清空全部屏蔽规则');
+    shelfConfirmAction='';const cleared=await runShelfOperation(clearAllBlocks);if(!cleared.ok){showFavToast(cleared.error||'清空失败',true);return;}blockBookPage=1;renderMySubPage();applyFilters({keepPage:true});showFavToast('已清空全部屏蔽规则');
     return;
   }
   if(e.target.closest('#backupDownloadBtn')){
@@ -2963,7 +2999,7 @@ el('mySubView').addEventListener('click',e=>{
     if(backupImportMode==='replace'&&!backupReplaceArmed){
       backupReplaceArmed=true;renderMySubPage();return;
     }
-    const res=applyBackupImport(backupPreviewState.incomingState,{mode:backupImportMode});
+    const res=await runShelfOperation(applyBackupImport,backupPreviewState.incomingState,{mode:backupImportMode});
     if(!res.ok){
       backupReplaceArmed=false;backupErrorMsg=res.error||'恢复写入失败';renderMySubPage();return;
     }
@@ -2998,17 +3034,17 @@ el('mySubView').addEventListener('compositionend',e=>{
     if(nextInp){nextInp.focus();try{nextInp.setSelectionRange(pos,pos);}catch{}}
   }
 });
-el('mySubView').addEventListener('submit',e=>{
+el('mySubView').addEventListener('submit',async e=>{
   if(e.target.id==='blockTagForm'){
     e.preventDefault();
-    const res=addBlockedTag(el('blockTagInput')?.value||'');
+    const res=await runShelfOperation(addBlockedTag,el('blockTagInput')?.value||'');
     if(!res.ok){showFavToast(res.error||'添加失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast(res.duplicate?'该标签已在屏蔽列表中':'已添加屏蔽标签');
     return;
   }
   if(e.target.id==='blockKwForm'){
     e.preventDefault();
-    const res=addBlockedKeyword(el('blockKwInput')?.value||'');
+    const res=await runShelfOperation(addBlockedKeyword,el('blockKwInput')?.value||'');
     if(!res.ok){showFavToast(res.error||'添加失败',true);return;}
     renderMySubPage();applyFilters({keepPage:true});showFavToast(res.duplicate?'该关键词已在屏蔽列表中':'已添加屏蔽关键词');
   }
@@ -3042,7 +3078,7 @@ el('mySubView').addEventListener('change',e=>{
 });
 el('mySubView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
 
-el('fattenModal').addEventListener('click',e=>{
+el('fattenModal').addEventListener('click',async e=>{
   if(e.target===el('fattenModal')||e.target.closest('#fattenModalCloseBtn')||e.target.closest('#fattenModalCancelBtn')){
     closeModalViaHistory('fattenModal');return;
   }
@@ -3066,7 +3102,7 @@ el('fattenModal').addEventListener('click',e=>{
     renderFattenModal();return;
   }
   if(e.target.closest('#fattenModalOffBtn')){
-    const res=cancelBookFatten(fattenModalState.id);
+    const res=await runShelfOperation(cancelBookFatten,fattenModalState.id);
     if(!res.ok){fattenModalState.errorMsg=res.error||'取消失败';renderFattenModal();return;}
     closeModalViaHistory('fattenModal');
     if(document.body.classList.contains('detailMode')&&activeBookId){detailToastMsg='已取消养肥，保留收藏';renderActiveDetail({preserveScroll:true});}
@@ -3089,7 +3125,7 @@ el('fattenModal').addEventListener('click',e=>{
       fattenModalState.date=dInp.value;
     }
     if(remChk)fattenModalState.rememberDefault=Boolean(remChk.checked);
-    const res=configureBookFatten(bookObj,{
+    const res=await runShelfOperation(configureBookFatten,bookObj,{
       mode:fattenModalState.mode,
       targetWords:fattenModalState.words,
       targetDate:fattenModalState.date,
@@ -3115,7 +3151,7 @@ el('fattenModal').addEventListener('change',e=>{
   if(e.target.id==='fattenDateInput')fattenModalState.date=e.target.value;
 });
 
-el('blockTagModal').addEventListener('click',e=>{
+el('blockTagModal').addEventListener('click',async e=>{
   if(e.target===el('blockTagModal')||e.target.closest('#blockTagCloseBtn')||e.target.closest('#blockTagCancelBtn')){
     closeModalViaHistory('blockTagModal');return;
   }
@@ -3141,7 +3177,7 @@ el('blockTagModal').addEventListener('click',e=>{
     if(blockTagModalState.kind==='book'){
       const picked=[...blockTagModalState.draftSelected];
       if(!picked.length)return;
-      const res=addBlockedTags(picked);
+      const res=await runShelfOperation(addBlockedTags,picked);
       if(!res.ok){showFavToast(res.error||'保存失败',true);return;}
       closeModalViaHistory('blockTagModal');
       if(activeMyPage==='blocks')renderMySubPage();
@@ -3154,7 +3190,7 @@ el('blockTagModal').addEventListener('click',e=>{
       showFavToast('已屏蔽题材：'+picked.join('、'));
       return;
     }
-    const res=setBlockedTagsBatch([...blockTagModalState.draftSelected]);
+    const res=await runShelfOperation(setBlockedTagsBatch,[...blockTagModalState.draftSelected]);
     if(!res.ok){showFavToast(res.error||'保存失败',true);return;}
     closeModalViaHistory('blockTagModal');
     if(activeMyPage==='blocks')renderMySubPage();
@@ -3186,7 +3222,7 @@ if(isColdDetailStart){
   openBookDetail(initialBookParam,{pushHistory:false,replaceHistory:true,isColdStart:true,preloadedPromise:initialShardPromise});
 }else{
   const initialMyPage=(initParams.get('mypage')||'').trim();
-  if(['history','blocks','backup'].includes(initialMyPage)){
+  if(['history','blocks','backup','account'].includes(initialMyPage)){
     openMySubPage(initialMyPage,{replaceHistory:true});
   }
 }
@@ -3264,7 +3300,7 @@ async function streamIntros(targetVer,{onlyFailed=false}={}){
 function refreshViewAfter(rebuildMode){
   facetIndex.clear();
   refreshCoverageUi();
-  refreshShelfSnapshots(lookupBook,trends?.latestDate||radar?.latestRankDate||'');
+  void runShelfOperation(refreshShelfSnapshots,lookupBook,trends?.latestDate||radar?.latestRankDate||'');
   if((rebuildMode==='all'||rebuildMode==='rank')&&mode==='rank'&&(rankDay||isLiveBoard()))rebuildRank();
   if((rebuildMode==='all'||rebuildMode==='sweep')&&mode==='sweep')rebuildSweep();
   if((rebuildMode==='all'||rebuildMode==='debut')&&mode==='debut')rebuildDebut();
@@ -3426,7 +3462,9 @@ async function initBackgroundSync(bootP){
   await syncDatasets(activeDataVer);
 }
 
+bindAccountPanel(el('mySubView'),accountController);
 initBackgroundSync(initialBootPromise);
+initialBootPromise.finally(()=>setTimeout(()=>accountController.bootstrap(),0));
 </script>
 </body>
 </html>

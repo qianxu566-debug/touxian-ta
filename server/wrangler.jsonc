@@ -1,0 +1,13 @@
+{
+  "name": "touxianta-accounts",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-25",
+  "workers_dev": false,
+  "vars": { "SITE_ORIGIN": "https://touxianta.top" },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "touxianta-accounts-local",
+    "database_id": "00000000-0000-0000-0000-000000000000",
+    "migrations_dir": "migrations"
+  }]
+}
