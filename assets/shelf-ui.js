@@ -100,7 +100,7 @@ export function renderShelfViewMarkup(ctx) {
   const unackedReadyCount = unackedReadyItems.length;
 
   const oldTipHtml = shouldShowOldAppTip()
-    ? '<div class="shelfNotice"><div><b>升级提示（v2.1.1 已发布）：</b>检测到当前为旧版安卓壳。常规浏览与收藏已正常保存在本地；升级到新版 App 后，主/备双线路将共用同一份本机书篓并自动无损保留现有收藏。</div><div class="shelfNoticeOps"><button type="button" class="shelfNoticeBtn" id="oldAppCopyUrlBtn">复制官网短链去浏览器升级</button><span id="oldAppCopyState"></span></div></div>'
+    ? '<div class="shelfNotice"><div><b>升级提示（v2.1.2 已发布）：</b>检测到当前为旧版安卓壳。常规浏览与收藏已正常保存在本地；升级到新版 App 后，主/备双线路将共用同一份本机书篓并自动无损保留现有收藏。</div><div class="shelfNoticeOps"><button type="button" class="shelfNoticeBtn" id="oldAppCopyUrlBtn">复制官网短链去浏览器升级</button><span id="oldAppCopyState"></span></div></div>'
     : '';
 
   const headRowHtml = `<div class="shelfHeadRow">
@@ -233,7 +233,7 @@ export function renderMyDrawerMarkup(ctx) {
   const identLabel = ident === 'guest' ? '本机游客' : ident;
   const useNative = hasNativeShelfBridge();
   const host = (typeof location !== 'undefined' ? location.hostname : '').toLowerCase();
-  const routeTag = host.includes('pages.dev') ? 'CF 主线' : host.includes('github.io') ? 'GH 备线' : '本地环境';
+  const routeTag = host.includes('pages.dev') ? 'CF 主线' : (host === 'touxianta.top' || host.includes('github.io')) ? 'GH 备线' : '本地环境';
   const appVer = useNative ? (getNativeAppVersion() || '2.1.1') : '';
   const storageMeta = useNative
     ? `App v${appVer} · ${routeTag} · 双线路共享存储`

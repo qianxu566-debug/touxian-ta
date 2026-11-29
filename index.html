@@ -232,7 +232,7 @@
         <img src="./assets/otter.svg?v=32" alt="" width="40" height="40">
         <div>
           <h3 id="appModalTitle">偷闲獭 App</h3>
-          <div class="appSub"><span class="appVerPill" id="appModalMeta">Android v2.1.1 · 仅 69 KB</span></div>
+          <div class="appSub"><span class="appVerPill" id="appModalMeta">Android v2.1.2 · 仅 69 KB</span></div>
         </div>
       </div>
       <ul class="appPerks">
@@ -269,7 +269,7 @@ import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,f
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=32';
 import {loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=32';
 import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
-import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=32';
+import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=33';
 let age='', submitted='', trendFilter='', scoreFilter='', urlNotice='';
 const ageChoices=[['','不限'],['3','近3个月'],['6','近半年'],['12','近一年']];
 const trendChoices=[['','全部'],['rising','一路在涨'],['rebound','回升中'],['flat','走平'],['falling','回落中']];
@@ -1259,7 +1259,7 @@ el('wxCopyBtn').onclick=()=>{
 };
 el('wxCloseBtn').onclick=()=>{el('wxGuide').hidden=true;};
 el('wxGuide').onclick=e=>{if(e.target===el('wxGuide'))el('wxGuide').hidden=true;};
-const APK_URL='./assets/touxianta-v2.1.1.apk', APK_NAME='偷闲獭-v2.1.1.apk', APK_VER='v2.1.1', APK_SIZE_KB='69 KB', SITE_SHORT_URL='https://touxianta.pages.dev/';
+const APK_URL='./assets/touxianta-v2.1.2.apk', APK_NAME='偷闲獭-v2.1.2.apk', APK_VER='v2.1.2', APK_SIZE_KB='69 KB', SITE_SHORT_URL='https://touxianta.top/';
 function openAppModal(){
   const wx=isWeChat(), plat=mobilePlatform();
   el('appModalWxTip').hidden=!wx;
@@ -2042,7 +2042,7 @@ function coverageSummary(){
     lines.push('<p>全站榜单履历、扫榜与首秀雷达（已累积 '+rankDaysCount+' 天 40 主分类前 100 名与特色榜）：扫榜池 '+number.format(sweepLen)+' 本，首秀新晋榜 '+number.format(debutLen)+' 本。</p>');
   }
   const host=(location.hostname||'').toLowerCase();
-  const routeTxt=host.includes('pages.dev')?'Cloudflare 主线':host.includes('github.io')?'GitHub Pages 备线':'本地调试';
+  const routeTxt=host.includes('pages.dev')?'Cloudflare 主线':(host==='touxianta.top'||host.includes('github.io'))?'GitHub Pages 备线':'本地调试';
   const storageTxt=hasNativeShelfBridge()?('App 本机共享书篓 v'+(getNativeAppVersion()||'2.1.1')+'（主/备双线路互通）'):'当前浏览器本机存储';
   const verTxt=activeDataVer?(' · 快照版 '+esc(activeDataVer)):'';
   lines.push('<p>当前访问线路与存储：'+esc(routeTxt)+' · '+esc(storageTxt)+verTxt+'。</p>');
