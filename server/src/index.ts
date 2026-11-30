@@ -1,11 +1,12 @@
 import { accountRoute, json } from './auth.ts';
 import { emailRoute } from './email.ts';
+import { feedbackRoute } from './feedback.ts';
 import { syncRoute } from './sync.ts';
 import type { Env } from './types.ts';
 
 const bodyLimit = 128 * 1024;
 
-async function readBody(request: Request): Promise<Record<string, unknown> | null> {
+async function readBody(request: Request, limit = bodyLimit): Promise<Record<string, unknown> | null> {
   if (!request.body) return {};
   if (!request.headers.get('Content-Type')?.toLowerCase().startsWith('application/json')) return null;
   const reader = request.body.getReader();
@@ -17,7 +18,7 @@ async function readBody(request: Request): Promise<Record<string, unknown> | nul
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > bodyLimit) {
+      if (bytes > limit) {
         await reader.cancel();
         return null;
       }
@@ -45,11 +46,13 @@ async function route(request: Request, env: Env, origin: string | null): Promise
     await env.DB.prepare('SELECT 1').first();
     return json({ ok: true });
   }
-  if (path !== '/v1/sync' && !path.startsWith('/v1/account')) return json({ error: 'not_found' }, 404);
+  if (path !== '/v1/sync' && path !== '/v1/feedback' && !path.startsWith('/v1/account')) return json({ error: 'not_found' }, 404);
   if (origin !== env.SITE_ORIGIN) return json({ error: 'forbidden_origin' }, 403);
   if (!env.AUTH_SECRET || env.AUTH_SECRET.length < 32) return json({ error: 'unavailable' }, 503);
-  const input = await readBody(request);
+  if (path === '/v1/feedback' && request.method !== 'POST') return json({ error: 'not_found' }, 404);
+  const input = await readBody(request, path === '/v1/feedback' ? 3_000_000 : bodyLimit);
   if (!input) return json({ error: 'invalid_input' }, 400);
+  if (path === '/v1/feedback') return feedbackRoute(request, env, input);
   if (path === '/v1/sync') return syncRoute(request, env, input);
   const accountPath = path.slice(3);
   if (/^\/account\/(?:email(?:\/|$)|reset\/email\/)/.test(accountPath)) {

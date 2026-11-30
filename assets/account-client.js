@@ -9,12 +9,12 @@ export class AccountError extends Error {
   }
 }
 
-export async function requestAccount(path, { method = 'GET', body, signal } = {}) {
+export async function requestAccount(path, { method = 'GET', body, signal, timeoutMs = 8000 } = {}) {
   const request = new AbortController();
   const abort = () => request.abort();
   if (signal?.aborted) abort();
   else signal?.addEventListener('abort', abort, { once: true });
-  const timeout = setTimeout(abort, 8000);
+  const timeout = setTimeout(abort, timeoutMs);
   try {
     const response = await fetch(apiBase + path, {
       method,

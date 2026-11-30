@@ -5,8 +5,8 @@
       <stop offset="100%" stop-color="#0e1b21"/>
     </linearGradient>
   </defs>
-  <rect width="64" height="64" rx="16" fill="url(#g2bg)"/>
-  <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" fill="none" stroke="rgba(114,216,196,.28)" stroke-width="1.5"/>
+  <rect width="64" height="64" rx="20" fill="url(#g2bg)"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="18.5" fill="none" stroke="rgba(114,216,196,.28)" stroke-width="1.5"/>
   <circle cx="18" cy="21" r="5" fill="#c9854f"/>
   <circle cx="46" cy="21" r="5" fill="#c9854f"/>
   <ellipse cx="32" cy="28" rx="17" ry="13.5" fill="#ebb782"/>

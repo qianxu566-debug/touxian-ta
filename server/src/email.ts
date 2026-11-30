@@ -26,14 +26,24 @@ export async function sendRecoveryMail(
   env: Env,
 ): Promise<void> {
   const subject = input.purpose === 'bind' ? '偷闲獭绑定邮箱验证码' : '偷闲獭密码找回验证码';
+  await sendSiteMail({
+    to: [input.to], subject, text: `你的偷闲獭验证码为 ${input.code}，10 分钟内有效。`,
+  }, env, input.idempotencyKey);
+}
+
+export async function sendSiteMail(
+  message: { to: string[]; subject: string; text: string; attachments?: { filename: string; content: string }[] },
+  env: Env,
+  idempotencyKey: string,
+): Promise<void> {
   const response = await (env.MAIL_FETCH ?? fetch)('https://api.resend.com/emails', {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${env.RESEND_API_KEY}`,
       'Content-Type': 'application/json',
-      'Idempotency-Key': input.idempotencyKey,
+      'Idempotency-Key': idempotencyKey,
     },
-    body: JSON.stringify({ from: env.MAIL_FROM, to: [input.to], subject, text: `你的偷闲獭验证码为 ${input.code}，10 分钟内有效。` }),
+    body: JSON.stringify({ from: env.MAIL_FROM, ...message }),
     signal: AbortSignal.timeout(5000),
   });
   if (!response.ok) throw Error('mail_provider_unavailable');

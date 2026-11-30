@@ -4601,7 +4601,15 @@ html[data-theme="light"] .fBannerGoBtn {
 .accountOperationHead { padding: 12px 0 18px; }
 .accountPanel h1[tabindex="-1"]:focus { outline: none; }
 .accountGate h1, .accountHome h1 { font-size: clamp(23px, 5.7vw, 31px); line-height: 1.25; margin: 0; letter-spacing: -.02em; }
-.accountMark { display: block; border-radius: 15px; object-fit: cover; }
+.accountMark { display: block; border-radius: 31%; object-fit: cover; }
+.feedbackForm textarea { width: 100%; min-height: 120px; resize: vertical; padding: 12px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--bg-2); color: var(--ink-1); font: inherit; font-size: 16px; }
+.feedbackForm input[type="file"] { font-size: 14px; }
+.feedbackImages { display: flex; flex-wrap: wrap; gap: 10px; }
+.feedbackImages:empty { display: none; }
+.feedbackImages > div { position: relative; }
+.feedbackImages img { display: block; width: 80px; height: 80px; object-fit: cover; border: 1px solid var(--line-2); border-radius: 10px; }
+.feedbackImages button { position: absolute; inset: 4px 4px auto auto; min-height: 28px; min-width: 28px; padding: 0; border-radius: 50%; }
+.feedbackStatus { margin: 0; font-size: 14px; }
 .accountSection { border: 1px solid var(--line-2); background: var(--bg-1); border-radius: 18px; padding: clamp(16px,4.5vw,24px); }
 .accountFormCard { box-shadow: 0 14px 30px rgba(9,28,22,.07); }
 .accountBack { color: var(--ink-2); }

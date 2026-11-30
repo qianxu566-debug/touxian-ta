@@ -280,6 +280,10 @@ export function renderMyDrawerMarkup(ctx) {
       </div>
       <span class="myMenuRight"><i>›</i></span>
     </button>
+    <button type="button" class="myMenuItem" data-open-mypage="feedback" role="menuitem">
+      <div class="myMenuText"><b>反馈问题</b><small>描述问题或附上截图</small></div>
+      <span class="myMenuRight"><i>›</i></span>
+    </button>
   </div>
 
   <div class="myDrawerFoot">

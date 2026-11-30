@@ -15,6 +15,7 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
   const browser = await chromium.launch({ channel:'msedge', headless:true });
   const context = await browser.newContext(devices['Pixel 7']);
   const seen = [];
+  let feedback;
   let signedIn = false;
   let emailMasked = null;
   const requestedEmail = [];
@@ -28,6 +29,10 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     const headers = { 'access-control-allow-origin': origin, 'access-control-allow-credentials':'true', 'access-control-allow-headers':'content-type', 'access-control-allow-methods':'GET,POST,DELETE,OPTIONS' };
     const reply = (status, json) => route.fulfill({ status, headers, ...(json === undefined ? {} : { json }) });
     if (request.method() === 'OPTIONS') return reply(204);
+    if (url.pathname === '/v1/feedback') {
+      feedback = request.postDataJSON();
+      return reply(202, { ok:true });
+    }
     if (url.pathname === '/v1/account/me') return signedIn ? reply(200, { ...profile, emailMasked }) : reply(401, { error: 'invalid_credentials' });
     if (url.pathname === '/v1/account/sessions') return reply(200, { devices: sessions, limit: 5 });
     if (url.pathname === '/v1/account/sessions/revoke') {
@@ -78,6 +83,16 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     }, legacy);
     await page.goto(origin, { waitUntil:'domcontentloaded' });
     await page.locator('#list article.book').first().waitFor();
+    await page.locator('#myBtn').click();
+    await page.getByRole('menuitem', { name:'反馈问题', exact:false }).click();
+    await page.getByLabel('问题描述').fill('手机截图反馈');
+    await page.locator('input[type=file]').setInputFiles(path.join(repo, 'assets/icon-512.png'));
+    await page.getByRole('img', { name:'截图 1' }).waitFor();
+    await page.getByRole('button', { name:'提交反馈' }).click();
+    await page.getByText('反馈已提交。').waitFor();
+    assert.equal(feedback.message, '手机截图反馈');
+    assert.match(feedback.images[0], /^\/9j\//);
+    await page.goBack();
     await page.locator('#myBtn').click();
     await page.getByRole('menuitem', { name:'登录 / 注册' }).click();
     const mark = await page.locator('.accountGateHead img').boundingBox();

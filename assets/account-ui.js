@@ -114,7 +114,7 @@ function renderOperation(view, screen, feedback) {
 }
 
 export function renderAccountPanel(view, { screen, unavailable }) {
-  const mark = '<img class="accountMark" src="./assets/otter.svg?v=32" width="52" height="52" alt="">';
+  const mark = '<img class="accountMark" src="./assets/otter.svg?v=41" width="52" height="52" alt="">';
   const back = '<button type="button" class="accountBack accountLink" data-mypage-back>‹ 返回</button>';
   const feedback = `<p role="status" data-account-feedback class="${view.error ? 'accountError' : 'accountNotice'}"${view.message ? '' : ' hidden'}>${escape(view.message)}</p>`;
   if (view.profile) {

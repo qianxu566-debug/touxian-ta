@@ -20,5 +20,6 @@ export interface Env {
   SITE_ORIGIN: string;
   RESEND_API_KEY?: string;
   MAIL_FROM?: string;
+  FEEDBACK_TO?: string;
   MAIL_FETCH?: typeof fetch;
 }

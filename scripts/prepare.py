@@ -851,11 +851,10 @@ for bid in candidate_debut_ids:
         best_pos = m30[1]
         primary_label = f'{m30[2]}新书榜 · 最高第{best_pos}名'
     elif m100 and m100[0] > top100_base_date and first_any_100.get(bid, '9999') > top100_base_date:
-        if cur_readers is None or cur_readers >= 8000:
-            sources.append('newrank')
-            dates_matched.append(m100[0])
-            best_pos = m100[1]
-            primary_label = f'{m100[2]}新书榜 · 最高第{best_pos}名'
+        sources.append('newrank')
+        dates_matched.append(m100[0])
+        best_pos = m100[1]
+        primary_label = f'{m100[2]}新书榜 · 最高第{best_pos}名'
 
     # Signal 2: 阅读榜 / 黑马榜新晋 (<= 50万字)
     if not isinstance(words, int) or words <= 500000:
@@ -868,12 +867,11 @@ for bid in candidate_debut_ids:
                 best_pos = h30[1]
                 primary_label = f'{h30[2]} · 最高第{best_pos}名'
         elif h100 and h100[0] > top100_base_date and first_any_100.get(bid, '9999') > top100_base_date:
-            if cur_readers is None or cur_readers >= 8000:
-                sources.append('hotrank')
-                dates_matched.append(h100[0])
-                if not primary_label:
-                    best_pos = h100[1]
-                    primary_label = f'{h100[2]} · 最高第{best_pos}名'
+            sources.append('hotrank')
+            dates_matched.append(h100[0])
+            if not primary_label:
+                best_pos = h100[1]
+                primary_label = f'{h100[2]} · 最高第{best_pos}名'
 
     # Signal 3: 破万新苗 (real observed <10k -> >=10k crossing, or post-baseline >=10k entry)
     if (cur_readers or 0) >= 10000:
@@ -891,9 +889,6 @@ for bid in candidate_debut_ids:
                 primary_label = '书库新晋破万'
 
     if not sources:
-        continue
-
-    if bid not in catalog_ids and cur_readers is not None and cur_readers < 8000:
         continue
 
     debut_date = min(dates_matched)
@@ -1090,7 +1085,7 @@ def eff_readers(book_item):
 
 INTRO_CHUNKS = 4
 BOOK_BUCKETS = 100
-ver_sig = f"{cat.get('updated') or ''}|{latest_date or ''}|{latest_rank_date or ''}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}"
+ver_sig = f"{cat.get('updated') or ''}|{latest_date or ''}|{latest_rank_date or ''}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
 data_ver = f"{(latest_date or latest_rank_date or '0')}_{hashlib.sha1(ver_sig.encode('utf-8')).hexdigest()[:8]}"
 
 ordered_slim = sorted(
