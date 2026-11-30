@@ -7,7 +7,7 @@ const repo = path.resolve(__dirname, '../..');
 const built = path.resolve(process.env.TOUXIANTA_TEST_SITE || path.join(repo, '_site'));
 const origin = 'https://touxianta.top';
 const fallback = 'https://touxianta.pages.dev';
-const type = { '.html':'text/html; charset=utf-8', '.js':'application/javascript', '.css':'text/css', '.json':'application/json', '.gz':'application/gzip' };
+const type = { '.html':'text/html; charset=utf-8', '.js':'application/javascript', '.css':'text/css', '.json':'application/json', '.gz':'application/gzip', '.svg':'image/svg+xml', '.png':'image/png' };
 const profile = { id: 'account-test', username: 'bookfan009', role: 'member', emailMasked: null, nickname: '偷闲书友', canEditNickname: true };
 const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks: { books: {}, tags: ['本机保留'], keywords: [] } };
 
@@ -16,13 +16,33 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
   const context = await browser.newContext(devices['Pixel 7']);
   const seen = [];
   let signedIn = false;
+  let emailMasked = null;
+  const requestedEmail = [];
+  let sessions = [
+    { id: '1'.repeat(32), device: 'Android · App', current: 1 },
+    { id: '2'.repeat(32), device: 'Windows · Edge', current: 0 },
+  ];
   await context.route('https://api.touxianta.top/v1/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
     const headers = { 'access-control-allow-origin': origin, 'access-control-allow-credentials':'true', 'access-control-allow-headers':'content-type', 'access-control-allow-methods':'GET,POST,DELETE,OPTIONS' };
     const reply = (status, json) => route.fulfill({ status, headers, ...(json === undefined ? {} : { json }) });
     if (request.method() === 'OPTIONS') return reply(204);
-    if (url.pathname === '/v1/account/me') return signedIn ? reply(200, profile) : reply(401, { error: 'invalid_credentials' });
+    if (url.pathname === '/v1/account/me') return signedIn ? reply(200, { ...profile, emailMasked }) : reply(401, { error: 'invalid_credentials' });
+    if (url.pathname === '/v1/account/sessions') return reply(200, { devices: sessions, limit: 5 });
+    if (url.pathname === '/v1/account/sessions/revoke') {
+      sessions = sessions.filter(device => device.id !== request.postDataJSON().id);
+      return reply(204);
+    }
+    if (url.pathname === '/v1/account/email/start') {
+      requestedEmail.push(request.postDataJSON());
+      return reply(200, { challengeId: 'mock-challenge' });
+    }
+    if (url.pathname === '/v1/account/email/verify') {
+      requestedEmail.push(request.postDataJSON());
+      emailMasked = 'b***@example.org';
+      return reply(204);
+    }
     if (url.pathname === '/v1/account/register' || url.pathname === '/v1/account/login') {
       seen.push(request.postDataJSON());
       signedIn = true;
@@ -52,7 +72,7 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
   try {
     const page = await context.newPage();
     const errors = [];
-    page.on('pageerror', err => errors.push(err.message));
+    page.on('pageerror', err => { errors.push(err.message); console.error(err.stack); });
     await page.addInitScript(guest => {
       if (!localStorage.getItem('touxian-shelf-v1')) localStorage.setItem('touxian-shelf-v1', JSON.stringify(guest));
     }, legacy);
@@ -60,16 +80,22 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     await page.locator('#list article.book').first().waitFor();
     await page.locator('#myBtn').click();
     await page.getByRole('menuitem', { name:'登录 / 注册' }).click();
-    await page.getByRole('button', { name:'注册', exact:true }).click();
+    const mark = await page.locator('.accountGateHead img').boundingBox();
+    assert.ok(Math.abs(mark.x + mark.width / 2 - await page.evaluate(() => innerWidth / 2)) < 2);
+    await page.getByRole('button', { name:'创建账号', exact:true }).click();
     const register = page.locator('[data-account-form=register]');
     await register.waitFor();
+    assert.match(page.url(), /mypage=account-register/);
+    assert.match(await register.locator('#accountSafetyHint').textContent(), /忘记密码时/);
     assert.equal(await register.locator('input[name=email]').count(), 0);
     await register.locator('[name=username]').fill(profile.username);
     await register.locator('[name=password]').fill('test-password-1');
     await register.locator('[name=confirmPassword]').fill('test-password-1');
     await register.locator('[name=safetyCode]').fill('004821');
     await register.getByRole('button', { name:'注册' }).click();
-    await page.getByRole('button', { name:'暂不绑定' }).click();
+    await page.getByRole('button', { name:'退出登录' }).waitFor();
+    await page.waitForURL(url => url.searchParams.get('mypage') === 'account');
+    assert.equal(await page.locator('input[name=email]').count(), 0);
     assert.equal(seen[0].safetyCode, '004821');
     await page.waitForFunction(async () => {
       const store = await import('/assets/account-store.js');
@@ -78,6 +104,32 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     });
     assert.ok(seen[1].some(change => change.key === 'pref:defaultFattenWords' && change.value === 600000));
     assert.notEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('touxian-shelf-v1')).blocks.tags[0]), undefined);
+    await page.getByRole('button', { name:'绑定邮箱' }).click();
+    await page.getByRole('heading', { name:'绑定恢复邮箱' }).waitFor();
+    await page.getByLabel('邮箱地址').fill('book@example.org');
+    await page.getByLabel('当前密码', { exact:true }).fill('test-password-1');
+    await page.getByRole('button', { name:'发送验证码' }).click();
+    await page.getByLabel('邮件验证码').fill('012345');
+    assert.equal(await page.locator('input[name=password]').count(), 0);
+    await page.getByRole('button', { name:'确认绑定' }).click();
+    await page.getByText('邮箱已绑定。', { exact:true }).waitFor();
+    assert.deepEqual(requestedEmail, [
+      { email:'book@example.org', password:'test-password-1' },
+      { code:'012345', challengeId:'mock-challenge' },
+    ]);
+    await page.goBack();
+    await page.getByRole('button', { name:'管理设备' }).click();
+    await page.getByText('2 / 5 个设备 · 当前 Android · App').waitFor();
+    await page.getByRole('button', { name:'退出此设备' }).click();
+    await page.getByRole('button', { name:'取消', exact:true }).click();
+    assert.equal(sessions.length, 2);
+    await page.getByRole('button', { name:'退出此设备' }).click();
+    await page.getByRole('button', { name:'确认退出' }).click();
+    await page.getByText('1 / 5 个设备 · 当前 Android · App').waitFor();
+    await page.getByRole('button', { name:'返回账号' }).click();
+    await page.getByRole('button', { name:'注销账号' }).click();
+    await page.getByRole('heading', { name:'注销账号' }).waitFor();
+    await page.goBack();
     await context.route('https://api.touxianta.top/v1/**', route => route.abort());
     await page.getByRole('button', { name:'退出登录' }).click();
     await page.locator('[data-account-form=login]').waitFor();
@@ -85,8 +137,17 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     await page.locator('[data-account-form=login]').waitFor();
     await page.goto(fallback + '?mypage=account', { waitUntil:'domcontentloaded' });
     await page.getByText('账号同步暂不可用。你可以继续使用本机游客书篓。').waitFor();
+    await page.locator('#myBtn').click();
+    await page.getByRole('menuitem', { name:'浏览足迹' }).click();
+    for (const [title, switchLabel] of [['浏览足迹', '足迹'], ['屏蔽管理', '屏蔽'], ['备份与恢复', '备份']]) {
+      await page.getByRole('button', { name:switchLabel, exact:true }).click();
+      assert.equal(await page.locator('.subPageTopBar').getByRole('button', { name:/返回/ }).count(), 0);
+      await page.getByRole('heading', { name:title, exact:true }).waitFor();
+    }
+    await page.goBack();
+    await page.getByText('账号同步暂不可用。你可以继续使用本机游客书篓。').waitFor();
     assert.deepEqual(errors, []);
-    console.log('Mobile: catalog first paint, optional binding, local data import, offline logout and backup mode passed');
+    console.log('Mobile account screens, recovery email, device management, automatic import, offline logout and history navigation passed');
   } finally {
     await context.close();
     await browser.close();

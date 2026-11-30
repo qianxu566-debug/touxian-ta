@@ -15,7 +15,7 @@ import {
   getActiveIdentity,
   matchBookBlock,
   findAllBookBlockMatches,
-} from './shelf.js?v=37';
+} from './shelf.js?v=38';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -533,7 +533,7 @@ function renderBackupPageBody(ctx) {
 }
 
 export function renderMySubPageMarkup(ctx) {
-  const { page = 'history', backLabel = '返回' } = ctx;
+  const { page = 'history' } = ctx;
   const titles = { history: '浏览足迹', blocks: '屏蔽管理', backup: '备份与恢复' };
   const title = titles[page] || '我的';
 
@@ -543,7 +543,6 @@ export function renderMySubPageMarkup(ctx) {
   else bodyHtml = renderHistoryPageBody(ctx);
 
   return `<div class="subPageTopBar">
-    <button type="button" class="dBackBtn" id="mySubBackBtn">← ${esc(backLabel)}</button>
     <h1 class="subPageTitle">${esc(title)}</h1>
     <div class="subPageSwitch" role="tablist" aria-label="我的功能切换">
       ${[['history', '足迹'], ['blocks', '屏蔽'], ['backup', '备份']].map(([k, lbl]) =>

@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=37">
+<link rel="stylesheet" href="./assets/site.css?v=38">
 </head>
 <body>
 <header>
@@ -267,12 +267,16 @@
 'use strict';
 import {loadTrends,loadRadar,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=32';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=32';
-import {listHistoryItems,setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=37';
+import {listHistoryItems,setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
 import {loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
-import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=37';
+import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=38';
 import {accountHost} from './assets/account-client.js';
-import {createAccountController} from './assets/account-controller.js?v=37';
-import {renderAccountPanel,bindAccountPanel} from './assets/account-ui.js?v=37';
+import {createAccountController} from './assets/account-controller.js?v=38';
+import {renderAccountPanel,bindAccountPanel} from './assets/account-ui.js?v=38';
+const accountSubPages=['account-register','account-reset','account-reset-email','account-email','account-email-remove','account-nickname','account-password','account-code','account-delete','account-devices'];
+const myPages=['history','blocks','backup','account',...accountSubPages];
+const isAccountPage=pageName=>pageName==='account'||accountSubPages.includes(pageName);
+let accountWasSignedIn=false;
 const accountController=createAccountController((shelfChanged,conflict,quiet)=>{
   if(shelfChanged){
     syncNavShelfBadge();
@@ -280,10 +284,20 @@ const accountController=createAccountController((shelfChanged,conflict,quiet)=>{
     else applyFilters({keepPage:true,preserveIfSame:true});
     if(activeBookId&&document.body.classList.contains('detailMode'))renderActiveDetail({preserveScroll:true});
   }
-  if(activeMyPage==='account'){
-    const focused=el('mySubView').contains(document.activeElement)&&document.activeElement.matches('input');
-    if((!shelfChanged&&!quiet)||!focused)renderMySubPage();
-    else if(!accountController.view.message){const notice=el('mySubView').querySelector('[data-account-feedback]');if(notice)notice.hidden=true;}
+  const signedIn=Boolean(accountController.view.profile);
+  const signedInNow=!accountWasSignedIn&&signedIn;
+  const signedOut=accountWasSignedIn&&!signedIn;
+  accountWasSignedIn=signedIn;
+  if(isAccountPage(activeMyPage)){
+    if(signedInNow&&activeMyPage==='account-register'){
+      goToAccountHome();
+    }else if(signedOut&&activeMyPage!=='account'){
+      openMySubPage('account',{replaceHistory:true});
+    }else{
+      const focused=el('mySubView').contains(document.activeElement)&&document.activeElement.matches('input,button');
+      if((!shelfChanged&&!quiet)||!focused)renderMySubPage();
+      else if(!accountController.view.message){const notice=el('mySubView').querySelector('[data-account-feedback]');if(notice)notice.hidden=true;}
+    }
   }else if(shelfChanged&&activeMyPage)renderMySubPage();
   if(!el('myDrawerWrap').hidden)renderMyDrawer();
   if(conflict){
@@ -1608,6 +1622,7 @@ function changeMode(next,opts={}){
   if(!el('blockTagModal').hidden)closeModalDom('blockTagModal');
   if(activeMyPage&&!opts.keepSubPage){
     activeMyPage='';subPageReturnState=null;mySubReturnState=null;
+    accountController.setScreen('');
     document.body.classList.remove('subPageMode');
     if(el('mySubView'))el('mySubView').hidden=true;
   }
@@ -2293,16 +2308,14 @@ function collectDynamicBlockCatalog(){
 function renderMySubPage(){
   if(!activeMyPage)return;
   const host=el('mySubView');if(!host)return;
-  const quickPool=(facets()||[]).slice(0,12).map(x=>x[0]);
-  const srcModeLabel=modes[mySubReturnState?.mode||mode]?.[0]||'返回';
-  const backLabel=mySubReturnState?('返回'+srcModeLabel):'返回';
-  if(activeMyPage==='account'){
-    host.innerHTML=renderAccountPanel(accountHost()?accountController.view:{page:'unavailable'},{backLabel,lookupBook,history:listHistoryItems()});
+  if(isAccountPage(activeMyPage)){
+    const screen=activeMyPage.slice('account-'.length);
+    host.innerHTML=renderAccountPanel(accountHost()?accountController.view:{},{screen,unavailable:!accountHost(),lookupBook,history:listHistoryItems()});
     return;
   }
+  const quickPool=(facets()||[]).slice(0,12).map(x=>x[0]);
   host.innerHTML=renderMySubPageMarkup({
     page:activeMyPage,
-    backLabel,
     confirmAction:shelfConfirmAction,
     blockSubTab,
     blockBookQuery,
@@ -2321,7 +2334,9 @@ function renderMySubPage(){
   });
 }
 function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHistory=false,preserveScroll=false,restoreScrollY=undefined}={}){
-  const validPage=['history','blocks','backup','account'].includes(pageName)?pageName:'history';
+  const validPage=myPages.includes(pageName)?pageName:'history';
+  const previousPage=activeMyPage;
+  const parentPage=push?previousPage:history.state?.accountParent;
   closePop();closeSheet();
   if(!el('tagpanel').hidden)togglePanel(false,{skipFocus:true});
   closeModalDom('myDrawer');
@@ -2336,6 +2351,7 @@ function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHi
     mySubReturnState={mode,page,scrollY:fromDrawer?listScrollBeforeDrawer:window.scrollY};
   }
   activeMyPage=validPage;
+  accountController.setScreen(isAccountPage(validPage)?validPage:'');
   if(subTab)blockSubTab=subTab;
   shelfConfirmAction='';
   backupReplaceArmed=false;
@@ -2345,6 +2361,7 @@ function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHi
   u.searchParams.delete('book');
   u.searchParams.set('mypage',validPage);
   const stObj={txUi:true,txDetail:false,mode,myPage:validPage,bookId:'',modal:''};
+  if(accountSubPages.includes(validPage)&&isAccountPage(parentPage))stObj.accountParent=parentPage;
   try{
     if(fromDrawer||replaceHistory){
       history.replaceState(stObj,'',u.pathname+u.search);
@@ -2356,6 +2373,10 @@ function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHi
     }
   }catch{}
   renderMySubPage();
+  if(previousPage!==validPage&&isAccountPage(validPage)){
+    el('mySubView').querySelector('h1')?.focus({preventScroll:true});
+    if(validPage==='account-devices')accountController.loadDevices();
+  }
   if(restoreScrollY!==undefined){
     const y=restoreScrollY;
     requestAnimationFrame(()=>window.scrollTo(0,y));
@@ -2366,6 +2387,7 @@ function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHi
 function closeMySubPageToList({fromPopState=false}={}){
   const ret=mySubReturnState;
   activeMyPage='';subPageReturnState=null;mySubReturnState=null;
+  accountController.setScreen('');
   shelfConfirmAction='';backupReplaceArmed=false;
   document.body.classList.remove('subPageMode');
   el('mySubView').hidden=true;
@@ -2390,6 +2412,10 @@ function stepMySubBack(){
     return;
   }
   closeMySubPageToList();
+}
+function goToAccountHome(){
+  if(history.state?.accountParent==='account')stepMySubBack();
+  else openMySubPage('account',{replaceHistory:true});
 }
 function renderFattenModal(){
   const host=el('fattenModal');if(!host||!fattenModalState)return;
@@ -2860,9 +2886,14 @@ el('myDrawerWrap').addEventListener('click',e=>{
 });
 
 el('mySubView').addEventListener('click',async e=>{
-  if(e.target.closest('#mySubBackBtn,[data-mypage-back]')){stepMySubBack();return;}
-  if(activeMyPage==='account'){
-    if(e.target.closest('[data-open-mypage="backup"]'))openMySubPage('backup',{push:true});
+  if(e.target.closest('[data-mypage-back]')){stepMySubBack();return;}
+  if(isAccountPage(activeMyPage)){
+    const next=e.target.closest('[data-open-mypage]')?.dataset.openMypage;
+    if(next==='account')goToAccountHome();
+    else if(next&&next!==activeMyPage){
+      const switchingResetMethod=activeMyPage.startsWith('account-reset')&&next.startsWith('account-reset');
+      openMySubPage(next,{push:!switchingResetMethod,replaceHistory:switchingResetMethod});
+    }
     return;
   }
   if(e.target.closest('#mySubExploreBtn')){changeMode('search');return;}
@@ -3223,7 +3254,7 @@ if(isColdDetailStart){
   openBookDetail(initialBookParam,{pushHistory:false,replaceHistory:true,isColdStart:true,preloadedPromise:initialShardPromise});
 }else{
   const initialMyPage=(initParams.get('mypage')||'').trim();
-  if(['history','blocks','backup','account'].includes(initialMyPage)){
+  if(myPages.includes(initialMyPage)){
     openMySubPage(initialMyPage,{replaceHistory:true});
   }
 }
@@ -3307,7 +3338,8 @@ function refreshViewAfter(rebuildMode){
   if((rebuildMode==='all'||rebuildMode==='debut')&&mode==='debut')rebuildDebut();
   if(mode==='shelf')renderShelfView();
   else{paintControls();renderTags();applyFilters({keepPage:true,preserveIfSame:true});}
-  if(activeMyPage&&document.body.classList.contains('subPageMode'))renderMySubPage();
+  if(activeMyPage&&document.body.classList.contains('subPageMode')&&
+      (!isAccountPage(activeMyPage)||el('mySubView').querySelector('.accountHome')))renderMySubPage();
   if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
 }
 

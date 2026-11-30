@@ -1,4 +1,4 @@
-import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=37';
+import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=38';
 import { mutateAccountShelf, readAccountShelf, removeAccountShelf } from './account-store.js';
 import { AccountError, accountHost, requestAccount } from './account-client.js';
 import { projectShelfRecords } from './sync-records.js';
@@ -31,7 +31,7 @@ function store(key, value) {
 }
 
 export function createAccountController(onChange) {
-  const view = { page: 'login', profile: null, message: '', error: false, busy: false, pending: 0, conflicts: [], preview: [], offerEmail: false };
+  const view = { profile: null, message: '', error: false, busy: false, pending: 0, conflicts: [], devices: null, deviceLimit: null };
   let scope;
   let syncTimer;
   let inSync = false;
@@ -39,6 +39,9 @@ export function createAccountController(onChange) {
   let retryDelay = 1000;
   let messageTimer;
   let restoring;
+  let screen = '';
+  let screenVersion = 0;
+  let deviceRead = 0;
   const notifiedConflicts = new Set();
 
   function show(message = '', error = false) {
@@ -59,6 +62,15 @@ export function createAccountController(onChange) {
     view.error = false;
   }
 
+  function setScreen(next) {
+    if (screen === next) return;
+    screen = next;
+    screenVersion++;
+    view.emailChallenge = null;
+    view.resetUsername = '';
+    clearMessage();
+  }
+
   function stopScope() {
     if (scope) scope.abort();
     scope = null;
@@ -74,7 +86,7 @@ export function createAccountController(onChange) {
     stopScope();
     if (persist) store(profileKey, null);
     activateAccountShelf('guest');
-    Object.assign(view, { page: 'login', profile: null, pending: 0, conflicts: [], offerEmail: false, emailChallenge: null, securityAction: '', syncUnavailable: false, devices: [] });
+    Object.assign(view, { profile: null, pending: 0, conflicts: [], emailChallenge: null, resetUsername: '', syncUnavailable: false, devices: null, deviceLimit: null, deviceLoadError: false });
     onChange(true);
   }
 
@@ -153,6 +165,28 @@ export function createAccountController(onChange) {
     return planFirstImport(guest, record.remoteEntries);
   }
 
+  async function loadDevices() {
+    if (!view.profile || !scope) return;
+    const currentScope = scope;
+    const read = ++deviceRead;
+    try {
+      const data = await requestAccount('/account/sessions', { signal: currentScope.signal });
+      if (scope !== currentScope || read !== deviceRead) return;
+      view.devices = data.devices;
+      view.deviceLimit = data.limit;
+      view.deviceLoadError = false;
+    } catch (error) {
+      if (scope !== currentScope || read !== deviceRead) return;
+      if (error.status === 401) {
+        clearAccount();
+        show('登录已失效，请重新登录。');
+        return;
+      }
+      view.deviceLoadError = true;
+    }
+    onChange(false, null, true);
+  }
+
   async function enter(profile, { registered = false, restored = false, verified = true } = {}) {
     stopScope();
     clearMessage();
@@ -169,15 +203,11 @@ export function createAccountController(onChange) {
     currentScope.signal.throwIfAborted();
     updateProfile(profile, verified);
     mergeOnSync = !registered && (!restored || record.importStatus !== 'complete');
-    Object.assign(view, { page: 'settings', offerEmail: registered, emailChallenge: null, securityAction: '', syncUnavailable: false });
+    Object.assign(view, { emailChallenge: null, resetUsername: '', syncUnavailable: false, devices: null, deviceLimit: null, deviceLoadError: false });
     updateShelf(profile.id, record);
     if (verified) {
       scheduleSync(0);
-      requestAccount('/account/sessions', { signal: currentScope.signal }).then(data => {
-        if (scope !== currentScope) return;
-        view.devices = data.devices;
-        onChange(false, null, true);
-      }).catch(() => {});
+      loadDevices();
     }
   }
 
@@ -223,14 +253,16 @@ export function createAccountController(onChange) {
     if (view.busy) return;
     clearMessage();
     view.busy = true;
+    const initialScreen = screenVersion;
     try {
       if (['register','reset-by-email','reset-by-code','change-password'].includes(action)
           && (fields.newPassword ?? fields.password) !== fields.confirmPassword) throw new AccountError('password_mismatch', 400);
       if (action === 'login' || action === 'register') {
         onChange(false);
-        const profile = await requestAccount('/account/' + action, { method: 'POST', body: fields });
+        const { signedOutDevices, ...profile } = await requestAccount('/account/' + action, { method: 'POST', body: fields });
         store(logoutKey, null);
         await enter(profile, { registered: action === 'register' });
+        if (signedOutDevices > 0) show(`已达设备登录上限，已退出最早登录的 ${signedOutDevices} 个设备。`);
       } else if (action === 'logout') {
         store(logoutKey, 'yes');
         clearAccount();
@@ -246,52 +278,57 @@ export function createAccountController(onChange) {
         show('账号已注销。');
       } else if (action === 'nickname') {
         updateProfile(await requestAccount('/account/nickname', { method: 'POST', body: fields }));
-        view.securityAction = '';
-        show('昵称已更新。');
+        if (initialScreen === screenVersion) show('昵称已更新。');
       } else if (action === 'change-password') {
         await requestAccount('/account/password', { method: 'POST', body: fields });
         clearAccount();
         show('密码已修改，请重新登录。');
       } else if (action === 'email-start') {
         const challenge = await requestAccount('/account/email/start', { method: 'POST', body: fields });
-        view.emailChallenge = challenge.challengeId;
-        show('验证码已发送，请查看收件箱。');
+        if (initialScreen === screenVersion) {
+          view.emailChallenge = { id: challenge.challengeId, email: fields.email };
+          show('验证码已发送，请查看收件箱。');
+        }
+      } else if (action === 'email-restart') {
+        view.emailChallenge = null;
       } else if (action === 'email-verify' || action === 'email-remove') {
         const verify = action === 'email-verify';
         await requestAccount(verify ? '/account/email/verify' : '/account/email', {
-          method: verify ? 'POST' : 'DELETE', body: verify ? { ...fields, challengeId: view.emailChallenge } : fields,
+          method: verify ? 'POST' : 'DELETE', body: verify ? { ...fields, challengeId: view.emailChallenge?.id } : fields,
         });
         updateProfile(await requestAccount('/account/me'));
-        view.emailChallenge = null;
-        view.offerEmail = false;
-        view.securityAction = '';
-        show(verify ? '邮箱已验证。' : '已解除邮箱绑定。');
+        if (initialScreen === screenVersion) {
+          view.emailChallenge = null;
+          show(verify ? '邮箱已绑定。' : '已解除邮箱绑定。');
+        }
       } else if (action === 'reset-email-start') {
         await requestAccount('/account/reset/email/start', { method: 'POST', body: fields });
-        view.resetUsername = fields.username;
-        show('如果账号已绑定邮箱，验证码将发送到该邮箱。');
+        if (initialScreen === screenVersion) {
+          view.resetUsername = fields.username;
+          show('如果账号已绑定邮箱，验证码将发送到该邮箱。');
+        }
+      } else if (action === 'reset-email-restart') {
+        view.resetUsername = '';
       } else if (action === 'reset-by-email' || action === 'reset-by-code') {
         await requestAccount('/account/reset/' + (action === 'reset-by-code' ? 'safety-code' : 'email/finish'), { method: 'POST', body: fields });
         clearAccount();
         show('密码已重设，请重新登录。');
       } else if (action === 'update-code') {
         await requestAccount('/account/safety-code', { method: 'POST', body: fields });
-        view.securityAction = '';
-        show('安全码已更新。');
+        if (initialScreen === screenVersion) show('安全码已更新。');
+      } else if (action === 'revoke-device') {
+        await requestAccount('/account/sessions/revoke', { method: 'POST', body: fields });
+        await loadDevices();
+        if (view.profile && initialScreen === screenVersion) show('已退出所选设备。');
+      } else if (action === 'reload-devices') {
+        await loadDevices();
       } else if (action === 'dismiss-conflicts') {
         const id = view.profile.id;
         view.conflicts = [];
         await mutateAccountShelf(id, current => ({ ...current, conflicts: [] }));
-      } else if (action === 'skip-email') {
-        view.offerEmail = false;
-        view.securityAction = '';
-      } else if (action.startsWith('edit-')) {
-        view.securityAction = action.slice(5);
-      } else if (action.startsWith('view-')) {
-        view.page = action.slice(5);
       }
     } catch (error) {
-      show(errorMessages[error.code] ?? '请求暂时无法完成，请稍后重试。', true);
+      if (initialScreen === screenVersion) show(errorMessages[error.code] ?? '请求暂时无法完成，请稍后重试。', true);
     } finally {
       view.busy = false;
       onChange(false);
@@ -308,5 +345,5 @@ export function createAccountController(onChange) {
       if (changed?.profile?.id !== view.profile.id) clearAccount({ persist: false });
     }
   });
-  return { view, bootstrap, beforeShelfOperation, handle, clearMessage };
+  return { view, bootstrap, beforeShelfOperation, handle, clearMessage, setScreen, loadDevices };
 }

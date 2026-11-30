@@ -68,3 +68,36 @@ test('logout revokes one session and deletion removes only that account', async 
   assert.equal((await call('GET', '/account/me', undefined, other)).status, 200);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM sessions').get()?.total, 1);
 });
+
+test('device limit replaces the oldest login and enables revoking only another session on the same account', async () => {
+  const { call } = fixture();
+  const registered = sessionCookie(await call('POST', '/account/register', registration));
+  const devices = [registered];
+  for (let index = 1; index < 5; index++) {
+    devices.push(sessionCookie(await call('POST', '/account/login', login)));
+  }
+  const replacement = await call('POST', '/account/login', login, devices[1]);
+  assert.equal((await replacement.json()).signedOutDevices, 0);
+  assert.equal((await call('GET', '/account/me', undefined, devices[1])).status, 401);
+  assert.equal((await call('GET', '/account/me', undefined, registered)).status, 200);
+
+  const sixth = await call('POST', '/account/login', login);
+  assert.equal((await sixth.json()).signedOutDevices, 1);
+  const current = sessionCookie(sixth);
+  assert.equal((await call('GET', '/account/me', undefined, registered)).status, 401);
+  const state = await (await call('GET', '/account/sessions', undefined, current)).json();
+  assert.equal(state.limit, 5);
+  assert.equal(state.devices.length, 5);
+  assert.equal(state.devices[0].current, 1);
+  assert.match(state.devices[0].id, /^[0-9a-f]{32}$/);
+  assert.equal(state.devices[0].tokenDigest, undefined);
+  const target = await (await call('GET', '/account/sessions', undefined, devices[4])).json();
+  const outsider = sessionCookie(await call('POST', '/account/register', { ...registration, username: 'other123' }));
+  assert.equal((await call('POST', '/account/sessions/revoke', { id: target.devices[0].id }, outsider)).status, 204);
+  assert.equal((await call('POST', '/account/sessions/revoke', { id: target.devices[0].id }, devices[4])).status, 204);
+  assert.equal((await call('GET', '/account/me', undefined, devices[4])).status, 200);
+  assert.equal((await call('POST', '/account/sessions/revoke', { id: target.devices[0].id }, current)).status, 204);
+  assert.equal((await call('GET', '/account/me', undefined, devices[4])).status, 401);
+  assert.equal((await call('GET', '/account/me', undefined, current)).status, 200);
+  assert.equal((await (await call('GET', '/account/sessions', undefined, current)).json()).devices.length, 4);
+});

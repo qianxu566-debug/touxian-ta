@@ -15,6 +15,7 @@ export type Fields = Record<string, unknown>;
 
 const sessionCookie = '__Host-tx_session';
 const sessionLifetime = 30 * 24 * 60 * 60;
+const deviceLimit = 5;
 const rateWindow = 15 * 60;
 const scryptOptions = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
 
@@ -117,13 +118,19 @@ async function issueSession(request: Request, env: Env, account: Pick<Account, '
   const platform = /Android/i.test(agent) ? 'Android' : /iPhone|iPad/i.test(agent) ? 'iOS' : /Windows/i.test(agent) ? 'Windows' : /Macintosh/i.test(agent) ? 'macOS' : '其他设备';
   const browser = /; wv\)/i.test(agent) ? 'App' : /Edg\//i.test(agent) ? 'Edge' : /Firefox\//i.test(agent) ? 'Firefox' : /Chrome\//i.test(agent) ? 'Chrome' : /Safari\//i.test(agent) ? 'Safari' : '浏览器';
   const time = now();
-  const insert = env.DB.prepare('INSERT INTO sessions(token_digest, account_id, expires_at, device, created_at) SELECT ?, id, ?, ?, ? FROM accounts WHERE id = ? AND password_hash = ?')
-    .bind(digest, time + sessionLifetime, `${platform} · ${browser}`, time, account.id, account.password_hash);
-  const result = previous
-    ? (await env.DB.batch([insert, env.DB.prepare('DELETE FROM sessions WHERE token_digest = ? AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ?)').bind(previous, digest)]))[0]
-    : await insert.run();
-  if (result.meta.changes !== 1) return unauthorized();
-  const response = json(profile(account));
+  const insert = env.DB.prepare(`INSERT INTO sessions(token_digest, account_id, expires_at, device, created_at, session_id)
+    SELECT ?, id, ?, ?, ?, ? FROM accounts WHERE id = ? AND password_hash = ?`)
+    .bind(digest, time + sessionLifetime, `${platform} · ${browser}`, time, randomBytes(16).toString('hex'), account.id, account.password_hash);
+  const issued = 'EXISTS (SELECT 1 FROM sessions WHERE token_digest = ?)';
+  const replacePrevious = env.DB.prepare(`DELETE FROM sessions WHERE token_digest = ? AND ${issued}`)
+    .bind(previous, digest);
+  const trim = env.DB.prepare(`DELETE FROM sessions WHERE ${issued} AND token_digest IN (
+    SELECT token_digest FROM sessions WHERE account_id = ? AND expires_at > ?
+    ORDER BY (token_digest = ?) DESC, created_at DESC, rowid DESC LIMIT -1 OFFSET ?
+  )`).bind(digest, account.id, time, digest, deviceLimit);
+  const [created, , removed] = await env.DB.batch([insert, replacePrevious, trim]);
+  if (created.meta.changes !== 1) return unauthorized();
+  const response = json({ ...profile(account), signedOutDevices: removed.meta.changes });
   response.headers.set('Set-Cookie', cookie(token, sessionLifetime));
   return response;
 }
@@ -229,10 +236,20 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   if (!account) return unauthorized();
   if (route === 'GET /account/me') return json(profile(account));
   if (route === 'GET /account/sessions') {
-    const devices = await env.DB.prepare(`SELECT device, created_at, token_digest = ? AS current FROM sessions
-      WHERE account_id = ? AND expires_at > ? ORDER BY current DESC, created_at DESC LIMIT 20`)
+    const devices = await env.DB.prepare(`SELECT session_id AS id, device, created_at, token_digest = ? AS current FROM sessions
+      WHERE account_id = ? AND expires_at > ? ORDER BY current DESC, created_at DESC, rowid DESC`)
       .bind(session.tokenDigest, account.id, now()).all();
-    return json({ devices: devices.results });
+    return json({ devices: devices.results, limit: deviceLimit });
+  }
+  if (route === 'POST /account/sessions/revoke') {
+    const id = input.id;
+    if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) return invalidInput();
+    const time = now();
+    await env.DB.prepare(`DELETE FROM sessions WHERE account_id = ? AND session_id = ?
+      AND token_digest <> ? AND expires_at > ?
+      AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ? AND expires_at > ?)`)
+      .bind(account.id, id, session.tokenDigest, time, session.tokenDigest, time).run();
+    return new Response(null, { status: 204 });
   }
   if (route === 'POST /account/nickname') {
     const nickname = typeof input.nickname === 'string' ? input.nickname.trim() : '';
