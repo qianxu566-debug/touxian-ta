@@ -1,4 +1,4 @@
-import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=36';
+import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=37';
 import { mutateAccountShelf, readAccountShelf, removeAccountShelf } from './account-store.js';
 import { AccountError, accountHost, requestAccount } from './account-client.js';
 import { projectShelfRecords } from './sync-records.js';
@@ -38,6 +38,7 @@ export function createAccountController(onChange) {
   let mergeOnSync = false;
   let retryDelay = 1000;
   let messageTimer;
+  let restoring;
   const notifiedConflicts = new Set();
 
   function show(message = '', error = false) {
@@ -180,7 +181,7 @@ export function createAccountController(onChange) {
     }
   }
 
-  async function bootstrap() {
+  async function restoreAccount() {
     if (!accountHost()) return;
     if (stored(logoutKey)) {
       try {
@@ -193,7 +194,9 @@ export function createAccountController(onChange) {
       const profile = await requestAccount('/account/me');
       if (!view.profile && !stored(logoutKey)) await enter(profile, { restored: true });
     } catch (error) {
-      if (error.status === 401) store(profileKey, null);
+      if (error.status === 401) {
+        if (!view.profile) store(profileKey, null);
+      }
       else {
         try {
           const cached = JSON.parse(stored(profileKey) ?? 'null');
@@ -204,6 +207,16 @@ export function createAccountController(onChange) {
         } catch {}
       }
     }
+  }
+
+  function bootstrap() {
+    if (view.profile) return;
+    if (!restoring) restoring = restoreAccount().finally(() => { restoring = null; });
+    return restoring;
+  }
+
+  function beforeShelfOperation() {
+    return !view.profile && accountHost() && !stored(logoutKey) && stored(profileKey) ? bootstrap() : undefined;
   }
 
   async function handle(action, fields = {}) {
@@ -295,5 +308,5 @@ export function createAccountController(onChange) {
       if (changed?.profile?.id !== view.profile.id) clearAccount({ persist: false });
     }
   });
-  return { view, bootstrap, handle, clearMessage };
+  return { view, bootstrap, beforeShelfOperation, handle, clearMessage };
 }

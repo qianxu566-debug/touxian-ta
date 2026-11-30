@@ -18,6 +18,7 @@ let pendingMigrationNotice = null;
 let activeIdentity = 'guest';
 let accountCache = null;
 let stagedShelf = null;
+let resolveShelfIdentity;
 
 function cleanIdentity(id) {
   const s = String(id || '').trim();
@@ -38,7 +39,13 @@ export function activateAccountShelf(accountId, shelf = null) {
   accountCache = shelf ? normalizeShelf(shelf) : null;
 }
 
+export function setShelfIdentityResolver(resolver) {
+  resolveShelfIdentity = resolver;
+}
+
 export async function runShelfOperation(operation, ...args) {
+  const restoring = resolveShelfIdentity?.();
+  if (restoring) await restoring;
   const identity = activeIdentity;
   if (identity === 'guest') return operation(...args);
   let result;
