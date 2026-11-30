@@ -143,7 +143,7 @@
       <div id="modeHelp" class="modeHelp" hidden></div>
       <form class="search" id="searchForm">
         <svg class="searchIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-        <input type="search" enterkeyhint="search" id="q" aria-label="搜作品" placeholder="书名、作者或简介">
+        <input type="search" enterkeyhint="search" id="q" aria-label="搜作品" placeholder="书名、作者、标签或简介">
         <button type="submit">搜索</button>
       </form>
       <div id="mastRankBar" class="mastRankBar" hidden>
@@ -908,27 +908,69 @@ function filters(){
   const wordBad=words==='custom'&&([lo,hi].some(x=>x!==null&&(!Number.isFinite(x)||x<0))||(lo!==null&&hi!==null&&lo>hi));
   const bad=heatBad||wordBad;
   const raw=submitted;
-  const termPairs=raw.split(/\s+/).map(s=>({raw:rawLower(s),norm:norm(s)})).filter(x=>x.norm);
-  return {lo,hi,min,max,heatBad,wordBad,bad,raw,terms:termPairs,day:el('day').value,order:el('sort').value};
+  return {lo,hi,min,max,heatBad,wordBad,bad,raw,day:el('day').value,order:el('sort').value};
 }
-function match(b,termPairs,phrase){
-  if(!termPairs.length)return 0;
+let vocabularySource,searchVocabulary;
+function genreVocabulary(){
+  if(vocabularySource===source.books&&searchVocabulary)return searchVocabulary;
+  const words=new Set(['爽文','甜文','虐文','慢热','群像','神豪','都市','系统','重生','穿越']);
+  for(const book of source.books||[]){
+    for(const tag of book.tags||[])words.add(tag);
+    for(const tag of book.primary||[])words.add(tag);
+    for(const names of Object.values(book.officialTags||{}))for(const tag of names)words.add(tag);
+  }
+  searchVocabulary=new Set([...words].map(norm).filter(word=>word.length>=2));
+  vocabularySource=source.books;
+  return searchVocabulary;
+}
+function splitGenreWords(word){
+  if(word.length<4||word.length>40||!/^\p{Script=Han}+$/u.test(word)||NEG_START_RE.test(word))return [word];
+  // Only split when known genre words cover the entire input. Prefer longer terms on ties.
+  const vocabulary=genreVocabulary(),best=Array(word.length+1);
+  best[word.length]=[];
+  for(let i=word.length-2;i>=0;i--){
+    for(let end=word.length;end>=i+2;end--){
+      if(i===0&&end===word.length)continue;
+      const part=word.slice(i,end);
+      if(best[end]&&vocabulary.has(part)&&(!best[i]||1+best[end].length<best[i].length))
+        best[i]=[part,...best[end]];
+    }
+  }
+  return best[0]||[word];
+}
+function searchQuery(raw){
+  const phrase=rawLower(raw),parts=phrase.split(/[\s,，、]+/u).filter(part=>norm(part));
+  const terms=[...new Set(parts.flatMap(splitGenreWords))].map(raw=>({raw,norm:norm(raw)}));
+  return {phrase,normalized:norm(phrase),terms};
+}
+function match(b,query){
+  if(!query.terms.length)return 0;
   const t=getTexts(b);
-  if(t.title===phrase)return 5;
-  const inTitle=p=>hasPositiveMatch(t.rawTitle,t.title,p.raw,p.norm);
-  const inIntro=p=>hasPositiveMatch(t.rawIntro,t.intro,p.raw,p.norm);
-  const inTags=p=>t.tags.some((nt,i)=>hasPositiveMatch(t.rawTags[i],nt,p.raw,p.norm));
-  const inAuthor=p=>t.author.includes(p.norm);
-  if(termPairs.every(inTitle))return 4;
-  if(!termPairs.every(p=>inTitle(p)||inIntro(p)||inAuthor(p)||inTags(p)))return -1;
-  if(termPairs.some(inTitle))return 3;
-  return termPairs.some(inIntro)?2:1;
+  const {phrase,normalized,terms}=query;
+  if(t.title===normalized)return 9;
+  if(hasPositiveMatch(t.rawTitle,t.title,phrase,normalized))return 8;
+  if(t.author===normalized)return 7;
+  const tagHit=(raw,word)=>t.tags.some((tag,i)=>hasPositiveMatch(t.rawTags[i],tag,raw,word));
+  if(tagHit(phrase,normalized))return 6;
+  if(t.author.includes(normalized))return 5;
+  if(hasPositiveMatch(t.rawIntro,t.intro,phrase,normalized))return 4;
+  if(terms.length===1)return -1;
+  let allInTitle=true,allInTitleOrTags=true;
+  for(const term of terms){
+    if(hasPositiveMatch(t.rawTitle,t.title,term.raw,term.norm))continue;
+    allInTitle=false;
+    if(tagHit(term.raw,term.norm))continue;
+    allInTitleOrTags=false;
+    if(!t.author.includes(term.norm)&&!hasPositiveMatch(t.rawIntro,t.intro,term.raw,term.norm))return -1;
+  }
+  return allInTitle?3:allInTitleOrTags?2:1;
 }
 function queryBooks(f){
   if(f.bad)return [];
   if(mode==='rank')f={...f,order:category||mold>=4?'pos':'reads'};
   lastBlockedHiddenCount=0;
-  const scored=new Map(), phrase=norm(f.raw);
+  const scored=new Map(),query=searchQuery(f.raw);
+  const bookId=f.raw.match(/^(?:https:\/\/fanqienovel\.com\/page\/)?(\d+)\/?$/)?.[1];
   const found=pool().filter(b=>{
     if(!ageFits(b)||!matchesChannel(b,channel)||!statusFits(b))return false;
     if(scoreFilter&&!(Number.isFinite(b.score)&&b.score>=Number(scoreFilter)))return false;
@@ -946,7 +988,7 @@ function queryBooks(f){
       const st=b._sweep?.trendState||radar?.sweep?.[b.id]?.[6]||classifyTrend(b._t||getTrend(trends,b.id));
       if(st!==trendFilter)return false;
     }
-    const weight=(f.raw===b.id||f.raw.replace(/\/$/,'')==='https://fanqienovel.com/page/'+b.id)?6:match(b,f.terms,phrase);if(weight<0)return false;
+    const weight=bookId&&bookId===String(b.id)?10:match(b,query);if(weight<0)return false;
     if(matchBookBlock(b,tagsFor(b,channel)).blocked){
       lastBlockedHiddenCount++;
       return false;
@@ -1738,7 +1780,7 @@ function changeMode(next,opts={}){
   }
   let sorts=[];
   if(mode==='search'){
-    if(hotOrder.size)sorts.push(['hot','书库热度']);
+    sorts.push(['hot','书库热度']);
     sorts.push(['reads','在读人数 ↓'],['score','小说评分 ↓'],['scoreCount','评论数 ↓'],['gain7','近 7 天上涨 ↓'],['gain30','近 30 天上涨 ↓'],['long','字数 ↓'],['short','字数 ↑']);
   }else if(mode==='rank'){
     sorts.push(['reads','在读人数 ↓'],['pos','榜单名次']);
@@ -3420,13 +3462,7 @@ function refreshViewAfter(rebuildMode){
 }
 
 function setHotOrder(ids){
-  const select=el('sort');
-  const useDefault=mode==='search'&&!hotOrder.size&&isDefaultUnfilteredSearch();
   hotOrder=new Map(ids.map((id,index)=>[String(id),index]));
-  if(mode==='search'&&hotOrder.size&&!select.querySelector('option[value="hot"]')){
-    select.insertAdjacentHTML('afterbegin',option('hot','书库热度'));
-    if(useDefault)select.value='hot';
-  }
 }
 
 function applyStartupData(data){
