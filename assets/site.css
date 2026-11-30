@@ -4626,15 +4626,11 @@ html[data-theme="light"] .fBannerGoBtn {
 .accountIdentity { display: flex; align-items: center; gap: 15px; padding: 23px 18px; border: 1px solid var(--line-2); border-radius: 18px; background: linear-gradient(110deg,var(--accent-tint),var(--bg-1) 75%); }
 .accountIdentity h1 { overflow-wrap: anywhere; }
 .accountIdentity p, .accountHint { color: var(--ink-2); font-size: 13px; margin: 6px 0 0; line-height: 1.55; }
-.accountSectionHead, .accountSecurity summary, .accountSettingRow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.accountSectionHead h2, .accountSecurity summary strong { margin: 0; font-size: 16px; }
-.accountSectionHead span,.accountSecurity summary span, .accountSettingRow small, .accountRecentRow small { color: var(--ink-2); font-size: 12px; }
-.accountRecentRow, .accountSettingRow { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 12px 0; border-bottom: 1px solid var(--line-2); color: var(--ink-1); text-decoration: none; }
-.accountRecentRow { min-width: 0; font-size: 14px; }
-.accountRecentRow strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.accountRecentRow small, .accountSettingRow button { flex-shrink: 0; }
-.accountRecent summary { cursor: pointer; padding-top: 12px; color: var(--accent); }
-.accountSecurity summary { cursor: pointer; list-style: none; min-height: 28px; }
+.accountSecurity summary strong { margin: 0; font-size: 16px; }
+.accountSecurity summary span, .accountSettingRow small { color: var(--ink-2); font-size: 12px; }
+.accountSettingRow { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 12px 0; border-bottom: 1px solid var(--line-2); color: var(--ink-1); }
+.accountSettingRow button { flex-shrink: 0; }
+.accountSecurity summary { display: flex; align-items: center; justify-content: space-between; gap: 10px; cursor: pointer; list-style: none; min-height: 28px; }
 .accountSecurity summary::-webkit-details-marker { display: none; }
 .accountSecurity summary::after { content: '⌄'; color: var(--accent); }
 .accountSecurity[open] summary::after { content: '⌃'; }

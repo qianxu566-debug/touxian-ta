@@ -294,9 +294,10 @@ export function renderMyDrawerMarkup(ctx) {
 function renderHistoryPageBody(ctx) {
   const { confirmAction, lookupBook, coverSource } = ctx;
   const history = listHistoryItems();
+  const owner = getActiveIdentity() === 'guest' ? '本机游客' : '当前账号在本机';
   const clearBtnLabel = confirmAction === 'clearHistory' ? '确认清空全部足迹？' : '清空足迹';
   const headHtml = `<div class="shelfSubHeadBar">
-    <span>最近浏览 <b>${history.length}</b> / ${MAX_HISTORY} 本（归属当前本机游客，点任意书可回看详情）</span>
+    <span>最近浏览 <b>${history.length}</b> / ${MAX_HISTORY} 本（${owner}的记录）</span>
     ${history.length ? `<button type="button" class="shelfDangerBtn${confirmAction === 'clearHistory' ? ' armed' : ''}" id="clearHistoryBtn">${clearBtnLabel}</button>` : ''}
   </div>`;
 

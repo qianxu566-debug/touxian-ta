@@ -104,6 +104,18 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     });
     assert.ok(seen[1].some(change => change.key === 'pref:defaultFattenWords' && change.value === 600000));
     assert.notEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('touxian-shelf-v1')).blocks.tags[0]), undefined);
+    const footprintTitle = '账号独立足迹测试书';
+    const savedFootprint = await page.evaluate(async title => {
+      const { runShelfOperation, recordHistoryBook } = await import('/assets/shelf.js?v=38');
+      return runShelfOperation(recordHistoryBook, { id:'123456789', title });
+    }, footprintTitle);
+    assert.ok(savedFootprint.ok);
+    assert.equal(await page.getByRole('heading', { name:'最近浏览' }).count(), 0);
+    await page.locator('#myBtn').click();
+    await page.getByRole('menuitem', { name:'浏览足迹' }).click();
+    await page.getByText('当前账号在本机的记录', { exact:false }).waitFor();
+    await page.getByRole('link', { name:footprintTitle }).waitFor();
+    await page.goBack();
     await page.getByRole('button', { name:'绑定邮箱' }).click();
     await page.getByRole('heading', { name:'绑定恢复邮箱' }).waitFor();
     await page.getByLabel('邮箱地址').fill('book@example.org');
@@ -135,6 +147,9 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     await page.locator('[data-account-form=login]').waitFor();
     await page.reload({ waitUntil:'domcontentloaded' });
     await page.locator('[data-account-form=login]').waitFor();
+    await page.goto(origin + '?mypage=history', { waitUntil:'domcontentloaded' });
+    await page.getByText('本机游客的记录', { exact:false }).waitFor();
+    assert.equal(await page.getByRole('link', { name:footprintTitle }).count(), 0);
     await page.goto(fallback + '?mypage=account', { waitUntil:'domcontentloaded' });
     await page.getByText('账号同步暂不可用。你可以继续使用本机游客书篓。').waitFor();
     await page.locator('#myBtn').click();

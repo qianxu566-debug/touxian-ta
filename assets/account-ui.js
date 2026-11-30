@@ -23,19 +23,6 @@ const passwordHint = '<p class="accountHint">至少 8 位，字母、数字、�
 const safetyHint = '<p class="accountHint" id="accountSafetyHint">忘记密码时，可用登录账号和你设置的 6 位安全码找回。请记住这个安全码。</p>';
 const settingRow = (title, status, control = '') => `<div class="accountSettingRow"><div><strong>${title}</strong><small>${status}</small></div>${control}</div>`;
 
-function renderRecent(history, lookupBook) {
-  const items = history.slice(0, 50);
-  const rows = (range) => range.map(item => {
-    const book = lookupBook(item.id);
-    return `<a class="accountRecentRow" href="?book=${encodeURIComponent(item.id)}"><strong>${escape(book?.title || item.snap?.title || '作品 ' + item.id)}</strong><small>${escape(book?.author || item.snap?.author || '')}</small></a>`;
-  }).join('');
-  return `<section class="accountSection accountRecent">
-    <div class="accountSectionHead"><h2>最近浏览</h2><span>${items.length} 本 · 本机</span></div>
-    ${items.length ? rows(items.slice(0, 5)) : '<p class="accountHint">打开作品详情后，最近浏览会出现在这里。</p>'}
-    ${items.length > 5 ? `<details><summary>查看其余 ${items.length - 5} 本</summary>${rows(items.slice(5))}</details>` : ''}
-  </section>`;
-}
-
 function renderSecurity(view) {
   const profile = view.profile;
   return `<details class="accountSection accountSecurity"${view.securityCollapsed ? '' : ' open'}>
@@ -126,7 +113,7 @@ function renderOperation(view, screen, feedback) {
   </div>`;
 }
 
-export function renderAccountPanel(view, { screen, unavailable, lookupBook, history = [] }) {
+export function renderAccountPanel(view, { screen, unavailable }) {
   const mark = '<img class="accountMark" src="./assets/otter.svg?v=32" width="52" height="52" alt="">';
   const back = '<button type="button" class="accountBack accountLink" data-mypage-back>‹ 返回</button>';
   const feedback = `<p role="status" data-account-feedback class="${view.error ? 'accountError' : 'accountNotice'}"${view.message ? '' : ' hidden'}>${escape(view.message)}</p>`;
@@ -143,7 +130,7 @@ export function renderAccountPanel(view, { screen, unavailable, lookupBook, hist
         ${settingRow('登录状态', deviceStatus(view), go('account-devices', '管理设备'))}
       </section>
       ${view.conflicts.length ? '<p class="accountNotice">有改动与云端冲突，已保留云端记录。</p>' + button('dismiss-conflicts', '知道了', 'accountLink') : ''}
-      ${renderRecent(history, lookupBook)}${renderSecurity(view)}</div>`;
+      ${renderSecurity(view)}</div>`;
   }
   let title = '登录偷闲獭';
   let content;
