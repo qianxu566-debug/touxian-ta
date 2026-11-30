@@ -11,6 +11,7 @@ Outputs in _site/:
   - index.html, assets/*, catalog.gz
   - data/trends.json.gz  (same-origin compact 1d/7d/30d trends + single-day word diff + 30d sparkline series)
   - data/radar.json.gz   (precompiled index for 「扫榜」, 「首秀」, and全站名片榜单履历)
+  - data/card-intros/bNN.json.gz (short previews for visible book cards)
   - data/book-dates.json.gz, data/hot.json
   - history/index.json, history/YYYY-MM-DD.json.gz (full Top-100 compact snapshots for 「排行榜」)
 """
@@ -1141,6 +1142,11 @@ def book_bucket_id(bid: str) -> str:
     return f'{int(hashlib.sha1(s.encode("utf-8")).hexdigest()[:8], 16) % BOOK_BUCKETS:02d}'
 
 
+def intro_preview(intro):
+    text = (intro or '').strip()
+    return text[:112].rstrip() + '…' if len(text) > 112 else text
+
+
 def build_shard_book(item):
     bid = str(item['id'])
     entry = {
@@ -1202,7 +1208,15 @@ for bid, m in extra_books.items():
 bucket_bytes_total = 0
 bucket_max_bytes = 0
 shard_ref_date = latest_date or latest_rank_date
+card_intros_dir = out / 'data' / 'card-intros'
+card_intros_dir.mkdir(exist_ok=True)
 for bkey, bmap in bucket_maps.items():
+    previews = {bid: intro_preview(book['intro']) for bid, book in bmap.items() if book.get('intro')}
+    (card_intros_dir / f'b{bkey}.json.gz').write_bytes(gzip.compress(
+        json.dumps(previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+        compresslevel=6,
+        mtime=0,
+    ))
     b_payload = {
         'v': data_ver,
         'd': shard_ref_date,
@@ -1276,6 +1290,8 @@ def build_discovery_preview():
         book = by_id.get(bid) or rank_meta.get(bid) or {}
         if book.get('title'):
             preview_books[bid] = {field: book[field] for field in preview_fields if book.get(field) is not None}
+            if book.get('intro'):
+                preview_books[bid]['introPreview'] = intro_preview(book['intro'])
     return {
         'radar': {**radar_payload, 'sweep': sweep_preview, 'debut': debut_preview, 'badges': {}, 'extraBooks': {}},
         'rank': latest_rank_preview,

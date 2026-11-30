@@ -1448,7 +1448,8 @@ body.rankSimple .activeBar { display: none !important; }
   transition: color 140ms var(--ease);
 }
 .blurb:hover { color: var(--ink-1); }
-.book.introOpen .blurb { display: none; }
+.blurb[hidden], .book.introOpen .blurb { display: none; }
+.blurbParas .blurbStatus { color: var(--ink-3); font-size: 12px; }
 .blurbFull {
   margin-top: 10px;
   padding: 11px 13px;
