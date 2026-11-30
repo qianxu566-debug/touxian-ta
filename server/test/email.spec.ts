@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fixture } from './setup.ts';
 
-const user = { username: '测试书友', password: 'first-pass-1', safetyCode: '004821' };
+const user = { username: 'bookfan002', password: 'first-pass-1', confirmPassword: 'first-pass-1', safetyCode: '004821' };
 
 function emailFixture() {
   const messages: { to: string; code: string }[] = [];
@@ -49,7 +49,7 @@ test('optional email only participates after ownership verification', async () =
   sqlite.exec('DELETE FROM email_reservations');
   await startReset();
   assert.equal(messages[3].to, 'new@example.test');
-  const finish = { username: user.username, code: messages[3].code, newPassword: 'changed-pass-2' };
+  const finish = { username: user.username, code: messages[3].code, newPassword: 'changed-pass-2', confirmPassword: 'changed-pass-2' };
   assert.equal((await call('POST', '/account/reset/email/finish', finish)).status, 204);
   assert.equal((await call('POST', '/account/reset/email/finish', finish)).status, 401);
   assert.equal((await call('GET', '/account/me', undefined, cookie)).status, 401);
@@ -68,7 +68,7 @@ test('mail failure and expired verification leave the safety code usable', async
   sqlite.exec('DELETE FROM email_reservations');
   outage();
   assert.equal((await call('POST', '/account/email/start', input, cookie)).status, 503);
-  assert.equal((await call('POST', '/account/reset/safety-code', { username: user.username, safetyCode: user.safetyCode, newPassword: 'changed-pass-2' })).status, 204);
+  assert.equal((await call('POST', '/account/reset/safety-code', { username: user.username, safetyCode: user.safetyCode, newPassword: 'changed-pass-2', confirmPassword: 'changed-pass-2' })).status, 204);
 });
 
 test('the global mail budget is reserved before making a provider call', async () => {

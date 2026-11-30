@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import {
-  byId, byUsername, equalHex, isPassword, isSafetyCode, json, now, passwordMatches,
+  byId, byUsername, equalHex, isNewPassword, isPassword, isSafetyCode, json, now, passwordMatches,
   rateAllowed, readSession, replacePassword, usernameKey, verifier,
 } from './auth.ts';
 import type { Account, Fields } from './auth.ts';
@@ -94,7 +94,9 @@ export async function emailRoute(request: Request, env: Env, path: string, input
       }
       return accepted();
     }
-    if (!isSafetyCode(input.code) || !isPassword(input.newPassword)) return invalid();
+    if (!isSafetyCode(input.code)) return invalid();
+    if (!isNewPassword(input.newPassword)) return json({ error: 'password_format' }, 400);
+    if (input.newPassword !== input.confirmPassword) return json({ error: 'password_mismatch' }, 400);
     if (!await rateAllowed(request, env, 'email-reset', key, 5)) return busy();
     if (!account) return denied();
     const challenge = await attempt(env, account.id, 'reset');

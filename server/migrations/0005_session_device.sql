@@ -1,0 +1,2 @@
+ALTER TABLE sessions ADD COLUMN device TEXT;
+ALTER TABLE sessions ADD COLUMN created_at INTEGER;

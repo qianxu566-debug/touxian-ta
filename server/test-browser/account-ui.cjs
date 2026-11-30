@@ -8,7 +8,7 @@ const built = path.resolve(process.env.TOUXIANTA_TEST_SITE || path.join(repo, '_
 const origin = 'https://touxianta.top';
 const fallback = 'https://touxianta.pages.dev';
 const type = { '.html':'text/html; charset=utf-8', '.js':'application/javascript', '.css':'text/css', '.json':'application/json', '.gz':'application/gzip' };
-const profile = { id: 'account-test', username: '小獭书友', role: 'member', emailMasked: null };
+const profile = { id: 'account-test', username: 'bookfan009', role: 'member', emailMasked: null, nickname: '偷闲书友', canEditNickname: true };
 const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks: { books: {}, tags: ['本机保留'], keywords: [] } };
 
 (async () => {
@@ -66,6 +66,7 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     assert.equal(await register.locator('input[name=email]').count(), 0);
     await register.locator('[name=username]').fill(profile.username);
     await register.locator('[name=password]').fill('test-password-1');
+    await register.locator('[name=confirmPassword]').fill('test-password-1');
     await register.locator('[name=safetyCode]').fill('004821');
     await register.getByRole('button', { name:'注册' }).click();
     await page.getByRole('button', { name:'暂不绑定' }).click();
@@ -79,9 +80,9 @@ const legacy = { v: 1, items: {}, prefs: { defaultFattenWords: 600000 }, blocks:
     assert.notEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('touxian-shelf-v1')).blocks.tags[0]), undefined);
     await context.route('https://api.touxianta.top/v1/**', route => route.abort());
     await page.getByRole('button', { name:'退出登录' }).click();
-    await page.getByRole('button', { name:'登录', exact:true }).waitFor();
+    await page.locator('[data-account-form=login]').waitFor();
     await page.reload({ waitUntil:'domcontentloaded' });
-    await page.getByRole('button', { name:'登录', exact:true }).waitFor();
+    await page.locator('[data-account-form=login]').waitFor();
     await page.goto(fallback + '?mypage=account', { waitUntil:'domcontentloaded' });
     await page.getByText('账号同步暂不可用。你可以继续使用本机游客书篓。').waitFor();
     assert.deepEqual(errors, []);

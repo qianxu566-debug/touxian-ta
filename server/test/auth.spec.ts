@@ -2,9 +2,26 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { fixture } from './setup.ts';
 
-const registration = { username: '小獭书友', password: 'first-pass-1', safetyCode: '004821' };
+const registration = { username: 'bookfan001', password: 'first-pass-1', confirmPassword: 'first-pass-1', safetyCode: '004821' };
 const login = { username: registration.username, password: registration.password };
 const sessionCookie = (response: Response) => response.headers.get('Set-Cookie')?.split(';')[0];
+
+test('new accounts enforce format and one nickname change without altering login', async () => {
+  const { call, sqlite } = fixture();
+  assert.equal((await call('POST', '/account/register', { ...registration, username: 'abc' })).status, 400);
+  assert.equal((await call('POST', '/account/register', { ...registration, password: 'abcdefgh' })).status, 400);
+  assert.equal((await call('POST', '/account/register', { ...registration, confirmPassword: 'mismatch' })).status, 400);
+  const session = sessionCookie(await call('POST', '/account/register', registration));
+  const update = await call('POST', '/account/nickname', { nickname: '新书友' }, session);
+  assert.equal(update.status, 200);
+  assert.equal((await update.json()).nickname, '新书友');
+  assert.equal((await call('POST', '/account/nickname', { nickname: '又一个昵称' }, session)).status, 409);
+  assert.equal((await call('POST', '/account/password', { password: login.password, newPassword: 'second-pass-2', confirmPassword: 'mismatch' }, session)).status, 400);
+  assert.equal((await call('POST', '/account/password', { password: login.password, newPassword: 'second-pass-2', confirmPassword: 'second-pass-2' }, session)).status, 204);
+  assert.equal((await call('GET', '/account/me', undefined, session)).status, 401);
+  sqlite.prepare('UPDATE accounts SET username = ?, username_key = ?').run('旧账号', '旧账号');
+  assert.equal((await call('POST', '/account/login', { username: '旧账号', password: 'second-pass-2' })).status, 200);
+});
 
 test('registration and session cookies require the expected site', async () => {
   const { call, sqlite } = fixture();
@@ -24,7 +41,7 @@ test('leading zero safety code is reusable and revokes the old devices', async (
   const { call, sqlite } = fixture();
   const first = sessionCookie(await call('POST', '/account/register', registration));
   const second = sessionCookie(await call('POST', '/account/login', login));
-  const recovery = { username: registration.username, safetyCode: registration.safetyCode, newPassword: 'next-pass-2' };
+  const recovery = { username: registration.username, safetyCode: registration.safetyCode, newPassword: 'next-pass-2', confirmPassword: 'next-pass-2' };
   for (let index = 0; index < 5; index++) {
     assert.equal((await call('POST', '/account/reset/safety-code', { ...recovery, safetyCode: '111111' })).status, 401);
   }
@@ -34,14 +51,14 @@ test('leading zero safety code is reusable and revokes the old devices', async (
   assert.equal((await call('GET', '/account/me', undefined, first)).status, 401);
   assert.equal((await call('GET', '/account/me', undefined, second)).status, 401);
   assert.equal((await call('POST', '/account/login', { ...login, password: recovery.newPassword })).status, 200);
-  assert.equal((await call('POST', '/account/reset/safety-code', { ...recovery, newPassword: 'last-pass-3' })).status, 204);
+  assert.equal((await call('POST', '/account/reset/safety-code', { ...recovery, newPassword: 'last-pass-3', confirmPassword: 'last-pass-3' })).status, 204);
 });
 
 test('logout revokes one session and deletion removes only that account', async () => {
   const { call, sqlite } = fixture();
   const first = sessionCookie(await call('POST', '/account/register', registration));
   const second = sessionCookie(await call('POST', '/account/login', login));
-  const other = sessionCookie(await call('POST', '/account/register', { ...registration, username: '另一账号' }));
+  const other = sessionCookie(await call('POST', '/account/register', { ...registration, username: 'other003' }));
   assert.equal((await call('POST', '/account/logout', undefined, first)).status, 204);
   assert.equal((await call('GET', '/account/me', undefined, first)).status, 401);
   assert.equal((await call('GET', '/account/me', undefined, second)).status, 200);

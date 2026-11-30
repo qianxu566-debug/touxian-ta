@@ -4593,36 +4593,54 @@ html[data-theme="light"] .fBannerGoBtn {
   font-size: 12px;
   font-weight: 600;
 }
-.accountPanel {
-  max-width: 640px;
-  margin: 0 auto;
-  padding: 16px;
-  background: var(--bg-1);
-  border: 1px solid var(--line-2);
-  border-radius: 12px;
-}
-.accountPanel h1 { margin: 12px 0; font-size: 20px; }
-.accountPanel p { margin: 10px 0; color: var(--ink-2); }
-.accountPanel form { display: grid; gap: 10px; margin: 12px 0; }
-.accountPanel label { display: grid; gap: 4px; }
-.accountPanel input:not([type="checkbox"]),
-.accountPanel button {
-  min-height: 38px;
-  padding: 6px 10px;
-  background: var(--bg-2);
-  color: var(--ink-1);
-  border: 1px solid var(--line-2);
-  border-radius: 7px;
-  font: inherit;
-}
-.accountPanel button { cursor: pointer; margin: 0 5px 5px 0; }
-.accountPanel button[type="submit"] { color: var(--accent); justify-self: start; }
-.accountPanel input:not([type="checkbox"]) { min-width: 0; width: 100%; }
-.accountPanel details { margin: 10px 0; padding: 10px; border: 1px solid var(--line-2); border-radius: 7px; }
-.accountPanel summary { cursor: pointer; color: var(--ink-1); }
+.accountPanel { max-width: 660px; margin: 0 auto; color: var(--ink-1); }
+.accountGate { max-width: 490px; padding: 12px 0 32px; }
+.accountGateHead { display: grid; justify-items: start; gap: 14px; padding: 22px 8px 18px; }
+.accountGate h1, .accountHome h1 { font-size: clamp(23px, 5.7vw, 31px); line-height: 1.25; margin: 0; letter-spacing: -.02em; }
+.accountMark { display: block; border-radius: 15px; object-fit: cover; }
+.accountSection { border: 1px solid var(--line-2); background: var(--bg-1); border-radius: 18px; padding: clamp(16px,4.5vw,24px); }
+.accountFormCard { box-shadow: 0 14px 30px rgba(9,28,22,.07); }
+.accountBack { color: var(--ink-2); }
+.accountTabs { display: flex; gap: 8px; border-bottom: 1px solid var(--line-2); margin-bottom: 16px; }
+.accountPanel .accountTabs button { border: 0; border-radius: 0; background: transparent; color: var(--ink-2); padding: 8px 12px 12px; border-bottom: 2px solid transparent; }
+.accountPanel .accountTabs .accountTabActive { color: var(--accent); border-bottom-color: var(--accent); font-weight: 700; }
+.accountPanel form { display: grid; gap: 14px; margin: 12px 0; }
+.accountPanel label { display: grid; gap: 6px; min-width: 0; font-size: 13px; font-weight: 650; }
+.accountPanel input:not([type="checkbox"]) { display: block; width: 100%; min-width: 0; padding: 10px 13px; min-height: 45px; color: var(--ink-1); background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 10px; font: inherit; font-size: 16px; }
+.accountPanel input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.accountPanel button { background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 9px; padding: 7px 11px; min-height: 38px; color: var(--ink-1); font: inherit; cursor: pointer; }
+.accountPanel .accountPrimary { min-height: 45px; background: var(--accent); color: var(--bg-0); border-color: var(--accent); font-weight: 750; }
+.accountPassword { position: relative; }
+.accountPanel .accountPassword input { padding-inline-end: 67px; }
+.accountPanel .accountReveal { position: absolute; inset-inline-end: 4px; bottom: 4px; min-height: 36px; background: transparent; border-color: transparent; color: var(--ink-2); font-size: 13px; }
+.accountPanel .accountLink { border: 0; background: transparent; color: var(--accent); padding-inline: 0; font-weight: 650; }
+.accountWaiting { display: grid; place-items: center; min-height: min(55vh,440px); }
+.accountWaiting img { width: 74px; height: 74px; }
+.accountSrOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.accountHome { display: grid; gap: 12px; padding: 3px 0 24px; }
+.accountIdentity { display: flex; align-items: center; gap: 15px; padding: 23px 18px; border: 1px solid var(--line-2); border-radius: 18px; background: linear-gradient(110deg,var(--accent-tint),var(--bg-1) 75%); }
+.accountIdentity h1 { overflow-wrap: anywhere; }
+.accountIdentity p, .accountHint { color: var(--ink-2); font-size: 13px; margin: 6px 0 0; line-height: 1.55; }
+.accountSectionHead, .accountSecurity summary, .accountSettingRow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.accountSectionHead h2, .accountSecurity summary strong { margin: 0; font-size: 16px; }
+.accountSectionHead span,.accountSecurity summary span, .accountSettingRow small, .accountRecentRow small, .accountDeviceList small { color: var(--ink-2); font-size: 12px; }
+.accountRecentRow, .accountSettingRow { display: flex; align-items: center; justify-content: space-between; gap: 9px; padding: 12px 0; border-bottom: 1px solid var(--line-2); color: var(--ink-1); text-decoration: none; }
+.accountRecentRow { min-width: 0; font-size: 14px; }
+.accountRecentRow strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.accountRecentRow small, .accountSettingRow button { flex-shrink: 0; }
+.accountRecent summary { cursor: pointer; padding-top: 12px; color: var(--accent); }
+.accountSecurity summary { cursor: pointer; list-style: none; min-height: 28px; }
+.accountSecurity summary::-webkit-details-marker { display: none; }
+.accountSecurity summary::after { content: '⌄'; color: var(--accent); }
+.accountSecurity[open] summary::after { content: '⌃'; }
+.accountSecurity summary span { margin-left: auto; }
+.accountSettingRow small { display: block; overflow-wrap: anywhere; }
+.accountEdit { margin-top: 10px; border-radius: 12px; background: var(--bg-0); padding: 12px; }
+.accountDeviceList { color: var(--ink-2); padding-inline-start: 20px; }
 .accountPanel .accountChoice { display: flex; align-items: center; gap: 8px; }
-.accountChoices { display: grid; gap: 5px; max-height: 48vh; overflow: auto; }
-.accountPanel .accountError { color: var(--red, #d65f55); }
+.accountPanel .accountError, .accountPanel .accountDanger { color: var(--red,#c6574c); }
+.accountError, .accountNotice { border-inline-start: 2px solid currentColor; padding: 7px 10px; margin: 4px 0; font-size: 13px; }
+.accountNotice { color: var(--accent); }
 
 .myMenuList {
   margin-top: 12px;

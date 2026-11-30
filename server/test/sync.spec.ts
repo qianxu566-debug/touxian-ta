@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { fixture } from './setup.ts';
 import { projectShelfRecords } from '../../assets/sync-records.js';
 
-const user = { username: '同步书友', password: 'first-pass-1', safetyCode: '004821' };
+const user = { username: 'bookfan003', password: 'first-pass-1', confirmPassword: 'first-pass-1', safetyCode: '004821' };
 const book = {
   fatten: false, fattenMode: 'words', fattenTargetWords: null,
   fattenTargetDate: '', addedAt: '2026-11-30T00:00:00.000Z',

@@ -1,6 +1,6 @@
-import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=35';
+import { activateAccountShelf, createAccountShelf, readGuestShelf } from './shelf.js?v=36';
 import { mutateAccountShelf, readAccountShelf, removeAccountShelf } from './account-store.js';
-import { accountHost, requestAccount } from './account-client.js';
+import { AccountError, accountHost, requestAccount } from './account-client.js';
 import { projectShelfRecords } from './sync-records.js';
 import { makeImportChanges, planFirstImport, pullShelf, runShelfSync, stageImport } from './shelf-sync.js';
 
@@ -12,6 +12,11 @@ const errorMessages = {
   username_unavailable: '这个用户名已被使用。',
   try_later: '操作过于频繁，请稍后再试。',
   email_unavailable: '邮件暂时无法发送，稍后可重试。',
+  username_format: '登录账号需为 8–24 位英文字母和数字，且两者都要有。',
+  password_format: '密码需至少 8 位，并包含字母、数字、常用英文符号中的至少两类。',
+  password_mismatch: '两次输入的密码不一致。',
+  nickname_format: '昵称需为 2–24 个字，支持文字、数字、空格、下划线和连字符。',
+  nickname_locked: '这个账号的昵称已经修改过一次。',
 };
 
 function stored(key) {
@@ -30,12 +35,27 @@ export function createAccountController(onChange) {
   let scope;
   let syncTimer;
   let inSync = false;
+  let mergeOnSync = false;
+  let retryDelay = 1000;
+  let messageTimer;
   const notifiedConflicts = new Set();
 
   function show(message = '', error = false) {
+    clearTimeout(messageTimer);
     view.message = message;
     view.error = error;
     onChange(false);
+    if (message) messageTimer = setTimeout(() => {
+      view.message = '';
+      view.error = false;
+      onChange(false, null, true);
+    }, error ? 5500 : 4200);
+  }
+
+  function clearMessage() {
+    clearTimeout(messageTimer);
+    view.message = '';
+    view.error = false;
   }
 
   function stopScope() {
@@ -43,14 +63,17 @@ export function createAccountController(onChange) {
     scope = null;
     clearTimeout(syncTimer);
     inSync = false;
+    mergeOnSync = false;
+    retryDelay = 1000;
     notifiedConflicts.clear();
   }
 
   function clearAccount({ persist = true } = {}) {
+    clearMessage();
     stopScope();
     if (persist) store(profileKey, null);
     activateAccountShelf('guest');
-    Object.assign(view, { page: 'login', profile: null, pending: 0, conflicts: [], preview: [], offerEmail: false, emailChallenge: null });
+    Object.assign(view, { page: 'login', profile: null, pending: 0, conflicts: [], offerEmail: false, emailChallenge: null, securityAction: '', syncUnavailable: false, devices: [] });
     onChange(true);
   }
 
@@ -83,10 +106,20 @@ export function createAccountController(onChange) {
     const currentScope = scope;
     inSync = true;
     let synced = false;
+    let retry = false;
     try {
+      if (mergeOnSync) {
+        await pullShelf(id, currentScope.signal);
+        currentScope.signal.throwIfAborted();
+        const merged = await mutateAccountShelf(id, current => stageImport(current, makeImportChanges(previewFor(current), new Map())));
+        if (scope !== currentScope) return;
+        mergeOnSync = false;
+        updateShelf(id, merged);
+      }
       const record = await runShelfSync(id, currentScope.signal);
       if (scope === currentScope) {
         view.syncUnavailable = false;
+        retryDelay = 1000;
         synced = true;
         updateProfile(view.profile);
         updateShelf(id, record);
@@ -99,12 +132,16 @@ export function createAccountController(onChange) {
       } else {
         view.pending = (await readAccountShelf(id)).pending.length;
         view.syncUnavailable = true;
+        retry = navigator.onLine;
         onChange(false);
       }
     } finally {
       if (scope === currentScope) {
         inSync = false;
-        if (synced && (await readAccountShelf(id)).pending.length && scope === currentScope) scheduleSync();
+        if (retry) {
+          scheduleSync(retryDelay);
+          retryDelay = Math.min(retryDelay * 2, 30000);
+        } else if (synced && (await readAccountShelf(id)).pending.length && scope === currentScope) scheduleSync();
       }
     }
   }
@@ -117,6 +154,7 @@ export function createAccountController(onChange) {
 
   async function enter(profile, { registered = false, restored = false, verified = true } = {}) {
     stopScope();
+    clearMessage();
     scope = new AbortController();
     const currentScope = scope;
     const record = await mutateAccountShelf(profile.id, candidate => {
@@ -129,27 +167,17 @@ export function createAccountController(onChange) {
     });
     currentScope.signal.throwIfAborted();
     updateProfile(profile, verified);
-    Object.assign(view, { page: 'settings', offerEmail: registered, emailChallenge: null, preview: [] });
+    mergeOnSync = !registered && (!restored || record.importStatus !== 'complete');
+    Object.assign(view, { page: 'settings', offerEmail: registered, emailChallenge: null, securityAction: '', syncUnavailable: false });
     updateShelf(profile.id, record);
-    if (!restored && !registered && record.importStatus === 'pending') {
-      await openImport();
-    } else {
+    if (verified) {
       scheduleSync(0);
+      requestAccount('/account/sessions', { signal: currentScope.signal }).then(data => {
+        if (scope !== currentScope) return;
+        view.devices = data.devices;
+        onChange(false, null, true);
+      }).catch(() => {});
     }
-  }
-
-  async function openImport() {
-    const currentScope = scope;
-    const id = view.profile.id;
-    await pullShelf(id, currentScope.signal);
-    const record = await readAccountShelf(id);
-    if (scope !== currentScope) return;
-    view.preview = previewFor(record);
-    view.page = view.preview.length ? 'import' : 'settings';
-    if (!view.preview.length && record.importStatus === 'pending') {
-      await mutateAccountShelf(id, current => ({ ...current, importStatus: 'complete' }));
-    }
-    updateShelf(id, record);
   }
 
   async function bootstrap() {
@@ -180,9 +208,13 @@ export function createAccountController(onChange) {
 
   async function handle(action, fields = {}) {
     if (view.busy) return;
+    clearMessage();
     view.busy = true;
     try {
+      if (['register','reset-by-email','reset-by-code','change-password'].includes(action)
+          && (fields.newPassword ?? fields.password) !== fields.confirmPassword) throw new AccountError('password_mismatch', 400);
       if (action === 'login' || action === 'register') {
+        onChange(false);
         const profile = await requestAccount('/account/' + action, { method: 'POST', body: fields });
         store(logoutKey, null);
         await enter(profile, { registered: action === 'register' });
@@ -199,16 +231,14 @@ export function createAccountController(onChange) {
         clearAccount();
         await removeAccountShelf(id);
         show('账号已注销。');
-      } else if (action === 'import' || action === 'skip-import') {
-        const id = view.profile.id;
-        const changes = action === 'import' ? makeImportChanges(view.preview, new Map(view.preview.map(item => [item.key, fields[item.key] === 'on']))) : [];
-        const record = await mutateAccountShelf(id, current => action === 'import'
-          ? stageImport(current, changes) : { ...current, importStatus: 'skipped' });
-        view.page = 'settings';
-        updateShelf(id, record);
-        scheduleSync(0);
-      } else if (action === 'open-import') {
-        await openImport();
+      } else if (action === 'nickname') {
+        updateProfile(await requestAccount('/account/nickname', { method: 'POST', body: fields }));
+        view.securityAction = '';
+        show('昵称已更新。');
+      } else if (action === 'change-password') {
+        await requestAccount('/account/password', { method: 'POST', body: fields });
+        clearAccount();
+        show('密码已修改，请重新登录。');
       } else if (action === 'email-start') {
         const challenge = await requestAccount('/account/email/start', { method: 'POST', body: fields });
         view.emailChallenge = challenge.challengeId;
@@ -221,6 +251,7 @@ export function createAccountController(onChange) {
         updateProfile(await requestAccount('/account/me'));
         view.emailChallenge = null;
         view.offerEmail = false;
+        view.securityAction = '';
         show(verify ? '邮箱已验证。' : '已解除邮箱绑定。');
       } else if (action === 'reset-email-start') {
         await requestAccount('/account/reset/email/start', { method: 'POST', body: fields });
@@ -232,18 +263,19 @@ export function createAccountController(onChange) {
         show('密码已重设，请重新登录。');
       } else if (action === 'update-code') {
         await requestAccount('/account/safety-code', { method: 'POST', body: fields });
+        view.securityAction = '';
         show('安全码已更新。');
       } else if (action === 'dismiss-conflicts') {
         const id = view.profile.id;
         view.conflicts = [];
         await mutateAccountShelf(id, current => ({ ...current, conflicts: [] }));
-      } else if (action === 'sync') {
-        await sync();
       } else if (action === 'skip-email') {
         view.offerEmail = false;
+        view.securityAction = '';
+      } else if (action.startsWith('edit-')) {
+        view.securityAction = action.slice(5);
       } else if (action.startsWith('view-')) {
         view.page = action.slice(5);
-        view.message = '';
       }
     } catch (error) {
       show(errorMessages[error.code] ?? '请求暂时无法完成，请稍后重试。', true);
@@ -263,5 +295,5 @@ export function createAccountController(onChange) {
       if (changed?.profile?.id !== view.profile.id) clearAccount({ persist: false });
     }
   });
-  return { view, bootstrap, handle };
+  return { view, bootstrap, handle, clearMessage };
 }

@@ -15,7 +15,7 @@ import {
   getActiveIdentity,
   matchBookBlock,
   findAllBookBlockMatches,
-} from './shelf.js?v=35';
+} from './shelf.js?v=36';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });

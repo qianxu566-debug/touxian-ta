@@ -8,6 +8,7 @@ export type Account = {
   safety_verifier: string;
   role: 'member' | 'owner';
   recovery_email: string | null;
+  nickname?: string | null;
 };
 export type Session = { accountId: string; tokenDigest: string; expiresAt: number };
 export type Fields = Record<string, unknown>;
@@ -76,6 +77,11 @@ export function isPassword(value: unknown): value is string {
   return length >= 8 && length <= 128;
 }
 
+export function isNewPassword(value: unknown): value is string {
+  if (!isPassword(value)) return false;
+  return [/\p{L}/u, /[0-9]/, /[!-/:-@[-`{-~]/].filter(kind => kind.test(value)).length >= 2;
+}
+
 export function isSafetyCode(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9]{6}$/.test(value);
 }
@@ -88,10 +94,11 @@ export async function byId(env: Env, id: string): Promise<Account | null> {
   return env.DB.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first<Account>();
 }
 
-function profile(account: Pick<Account, 'id' | 'username' | 'role' | 'recovery_email'>): object {
+function profile(account: Pick<Account, 'id' | 'username' | 'role' | 'recovery_email' | 'nickname'>): object {
   const [mailbox, domain] = account.recovery_email?.split('@') ?? [];
   const emailMasked = mailbox && domain ? `${mailbox[0]}***@${domain}` : null;
-  return { id: account.id, username: account.username, role: account.role, emailMasked };
+  return { id: account.id, username: account.username, role: account.role, emailMasked,
+    nickname: account.nickname ?? `书友 ${account.id.slice(0, 5)}`, canEditNickname: account.nickname == null };
 }
 
 export async function readSession(request: Request, env: Env): Promise<Session | null> {
@@ -102,12 +109,16 @@ export async function readSession(request: Request, env: Env): Promise<Session |
   ).bind(tokenDigest, now()).first<Session>();
 }
 
-async function issueSession(request: Request, env: Env, account: Pick<Account, 'id' | 'username' | 'role' | 'password_hash' | 'recovery_email'>): Promise<Response> {
+async function issueSession(request: Request, env: Env, account: Pick<Account, 'id' | 'username' | 'role' | 'password_hash' | 'recovery_email' | 'nickname'>): Promise<Response> {
   const token = randomBytes(32).toString('base64url');
   const digest = createHash('sha256').update(token).digest('hex');
   const previous = requestTokenDigest(request);
-  const insert = env.DB.prepare('INSERT INTO sessions SELECT ?, id, ? FROM accounts WHERE id = ? AND password_hash = ?')
-    .bind(digest, now() + sessionLifetime, account.id, account.password_hash);
+  const agent = request.headers.get('User-Agent') ?? '';
+  const platform = /Android/i.test(agent) ? 'Android' : /iPhone|iPad/i.test(agent) ? 'iOS' : /Windows/i.test(agent) ? 'Windows' : /Macintosh/i.test(agent) ? 'macOS' : '其他设备';
+  const browser = /; wv\)/i.test(agent) ? 'App' : /Edg\//i.test(agent) ? 'Edge' : /Firefox\//i.test(agent) ? 'Firefox' : /Chrome\//i.test(agent) ? 'Chrome' : /Safari\//i.test(agent) ? 'Safari' : '浏览器';
+  const time = now();
+  const insert = env.DB.prepare('INSERT INTO sessions(token_digest, account_id, expires_at, device, created_at) SELECT ?, id, ?, ?, ? FROM accounts WHERE id = ? AND password_hash = ?')
+    .bind(digest, time + sessionLifetime, `${platform} · ${browser}`, time, account.id, account.password_hash);
   const result = previous
     ? (await env.DB.batch([insert, env.DB.prepare('DELETE FROM sessions WHERE token_digest = ? AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ?)').bind(previous, digest)]))[0]
     : await insert.run();
@@ -138,18 +149,22 @@ export async function rateAllowed(request: Request, env: Env, purpose: string, s
   return true;
 }
 
-type ResetProof = { kind: 'safety-code'; verifier: string } | { kind: 'email'; challengeId: string; verifier: string };
+type ResetProof = { kind: 'safety-code'; verifier: string } | { kind: 'email'; challengeId: string; verifier: string } | { kind: 'session'; session: Session; passwordHash: string };
 export async function replacePassword(accountId: string, newPassword: string, proof: ResetProof, env: Env): Promise<boolean> {
   const account = await byId(env, accountId);
   if (!account || (proof.kind === 'safety-code' && !equalHex(account.safety_verifier, proof.verifier))) return false;
-  const guard = proof.kind === 'safety-code'
+  const guard = proof.kind === 'session'
+    ? 'EXISTS (SELECT 1 FROM sessions WHERE account_id = accounts.id AND token_digest = ? AND expires_at > ?)'
+    : proof.kind === 'safety-code'
     ? 'safety_verifier = ?'
     : `EXISTS (SELECT 1 FROM email_challenges WHERE id = ? AND account_id = accounts.id
         AND purpose = 'reset' AND sent = 1 AND verifier = ? AND expires_at > ? AND attempts <= 5 AND email = recovery_email)`;
   const nextHash = await passwordHash(newPassword);
   const [update] = await env.DB.batch([
     env.DB.prepare(`UPDATE accounts SET password_hash = ? WHERE id = ? AND password_hash = ? AND ${guard}`)
-      .bind(nextHash, accountId, account.password_hash, ...(proof.kind === 'safety-code' ? [proof.verifier] : [proof.challengeId, proof.verifier, now()])),
+      .bind(nextHash, accountId, proof.kind === 'session' ? proof.passwordHash : account.password_hash,
+        ...(proof.kind === 'session' ? [proof.session.tokenDigest, now()]
+          : proof.kind === 'safety-code' ? [proof.verifier] : [proof.challengeId, proof.verifier, now()])),
     env.DB.prepare('DELETE FROM sessions WHERE account_id = ? AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)')
       .bind(accountId, accountId, nextHash),
     env.DB.prepare('DELETE FROM email_challenges WHERE account_id = ? AND EXISTS (SELECT 1 FROM accounts WHERE id = ? AND password_hash = ?)')
@@ -168,10 +183,13 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   const route = `${request.method} ${path}`;
   if (route === 'POST /account/register') {
     const key = usernameKey(input.username);
-    if (!key || !isPassword(input.password) || !isSafetyCode(input.safetyCode)) return invalidInput();
+    if (!key || !/^(?=.*[a-z])(?=.*[0-9])[a-z0-9]{8,24}$/.test(key)) return json({ error: 'username_format' }, 400);
+    if (!isNewPassword(input.password)) return json({ error: 'password_format' }, 400);
+    if (input.password !== input.confirmPassword) return json({ error: 'password_mismatch' }, 400);
+    if (!isSafetyCode(input.safetyCode)) return invalidInput();
     if (!await rateAllowed(request, env, 'register', key, 5)) return throttled();
     const id = randomUUID();
-    const username = String(input.username).trim();
+    const username = String(input.username).trim().normalize('NFKC');
     const hash = await passwordHash(input.password);
     const inserted = await env.DB.prepare(`
       INSERT INTO accounts(id, username, username_key, password_hash, safety_verifier) VALUES (?, ?, ?, ?, ?)
@@ -190,7 +208,9 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   }
   if (route === 'POST /account/reset/safety-code') {
     const key = usernameKey(input.username);
-    if (!key || !isSafetyCode(input.safetyCode) || !isPassword(input.newPassword)) return invalidInput();
+    if (!key || !isSafetyCode(input.safetyCode)) return invalidInput();
+    if (!isNewPassword(input.newPassword)) return json({ error: 'password_format' }, 400);
+    if (input.newPassword !== input.confirmPassword) return json({ error: 'password_mismatch' }, 400);
     if (!await rateAllowed(request, env, 'safety-reset', key, 5)) return throttled();
     const account = await byUsername(env, key);
     const proof = verifier(env.AUTH_SECRET, 'safety', account?.id ?? '', input.safetyCode);
@@ -208,6 +228,28 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   const account = await byId(env, session.accountId);
   if (!account) return unauthorized();
   if (route === 'GET /account/me') return json(profile(account));
+  if (route === 'GET /account/sessions') {
+    const devices = await env.DB.prepare(`SELECT device, created_at, token_digest = ? AS current FROM sessions
+      WHERE account_id = ? AND expires_at > ? ORDER BY current DESC, created_at DESC LIMIT 20`)
+      .bind(session.tokenDigest, account.id, now()).all();
+    return json({ devices: devices.results });
+  }
+  if (route === 'POST /account/nickname') {
+    const nickname = typeof input.nickname === 'string' ? input.nickname.trim() : '';
+    if (!/^[\p{L}\p{N}_ -]{2,24}$/u.test(nickname)) return json({ error: 'nickname_format' }, 400);
+    const updated = await env.DB.prepare(`UPDATE accounts SET nickname = ? WHERE id = ? AND nickname IS NULL
+      AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ? AND expires_at > ?) RETURNING nickname`)
+      .bind(nickname, account.id, session.tokenDigest, now()).first();
+    return updated ? json(profile({ ...account, nickname })) : json({ error: 'nickname_locked' }, 409);
+  }
+  if (route === 'POST /account/password') {
+    if (!isPassword(input.password) || !isNewPassword(input.newPassword)) return json({ error: 'password_format' }, 400);
+    if (input.newPassword !== input.confirmPassword) return json({ error: 'password_mismatch' }, 400);
+    if (!await rateAllowed(request, env, 'account-change', account.id, 5)) return throttled();
+    if (!await passwordMatches(input.password, account.password_hash)) return unauthorized();
+    return await replacePassword(account.id, input.newPassword, { kind: 'session', session, passwordHash: account.password_hash }, env)
+      ? signedOut() : unauthorized();
+  }
   if (route === 'DELETE /account' || route === 'POST /account/safety-code') {
     if (!isPassword(input.password)) return invalidInput();
     if (route === 'POST /account/safety-code' && !isSafetyCode(input.safetyCode)) return invalidInput();
