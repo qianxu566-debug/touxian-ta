@@ -226,6 +226,18 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
     }
     return signedOut();
   }
+  if (route === 'GET /account/sessions') {
+    const token = requestTokenDigest(request);
+    if (!token) return unauthorized();
+    const time = now();
+    const { results } = await env.DB.prepare(`
+      SELECT session_id AS id, device, created_at, token_digest = ? AS current
+      FROM sessions WHERE account_id = (
+        SELECT account_id FROM sessions WHERE token_digest = ? AND expires_at > ?
+      ) AND expires_at > ? ORDER BY current DESC, created_at DESC, rowid DESC
+    `).bind(token, token, time, time).all();
+    return results.length ? json({ devices: results, limit: deviceLimit }) : unauthorized();
+  }
   const session = await readSession(request, env);
   if (route === 'POST /account/logout') {
     if (session) await env.DB.prepare('DELETE FROM sessions WHERE token_digest = ?').bind(session.tokenDigest).run();
@@ -235,12 +247,6 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   const account = await byId(env, session.accountId);
   if (!account) return unauthorized();
   if (route === 'GET /account/me') return json(profile(account));
-  if (route === 'GET /account/sessions') {
-    const devices = await env.DB.prepare(`SELECT session_id AS id, device, created_at, token_digest = ? AS current FROM sessions
-      WHERE account_id = ? AND expires_at > ? ORDER BY current DESC, created_at DESC, rowid DESC`)
-      .bind(session.tokenDigest, account.id, now()).all();
-    return json({ devices: devices.results, limit: deviceLimit });
-  }
   if (route === 'POST /account/sessions/revoke') {
     const id = input.id;
     if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id)) return invalidInput();
@@ -254,10 +260,10 @@ export async function accountRoute(request: Request, env: Env, path: string, inp
   if (route === 'POST /account/nickname') {
     const nickname = typeof input.nickname === 'string' ? input.nickname.trim() : '';
     if (!/^[\p{L}\p{N}_ -]{2,24}$/u.test(nickname)) return json({ error: 'nickname_format' }, 400);
-    const updated = await env.DB.prepare(`UPDATE accounts SET nickname = ? WHERE id = ? AND nickname IS NULL
-      AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ? AND expires_at > ?) RETURNING nickname`)
-      .bind(nickname, account.id, session.tokenDigest, now()).first();
-    return updated ? json(profile({ ...account, nickname })) : json({ error: 'nickname_locked' }, 409);
+    const updated = await env.DB.prepare(`UPDATE accounts SET nickname = ? WHERE id = ? AND (nickname IS NULL OR nickname = ?)
+      AND EXISTS (SELECT 1 FROM sessions WHERE token_digest = ? AND expires_at > ?) RETURNING nickname, recovery_email`)
+      .bind(nickname, account.id, nickname, session.tokenDigest, now()).first<Pick<Account, 'nickname' | 'recovery_email'>>();
+    return updated ? json(profile({ ...account, ...updated })) : json({ error: 'nickname_locked' }, 409);
   }
   if (route === 'POST /account/password') {
     if (!isPassword(input.password) || !isNewPassword(input.newPassword)) return json({ error: 'password_format' }, 400);

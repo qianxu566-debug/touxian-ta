@@ -68,7 +68,30 @@ test('mail failure and expired verification leave the safety code usable', async
   sqlite.exec('DELETE FROM email_reservations');
   outage();
   assert.equal((await call('POST', '/account/email/start', input, cookie)).status, 503);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS total FROM email_reservations').get()?.total, 0);
   assert.equal((await call('POST', '/account/reset/safety-code', { username: user.username, safetyCode: user.safetyCode, newPassword: 'changed-pass-2', confirmPassword: 'changed-pass-2' })).status, 204);
+});
+
+test('a transient delivery retry reuses the same email and a repeated bind reuses its challenge', async () => {
+  const attempts: { key: string | null; body: string }[] = [];
+  const { call } = fixture({
+    RESEND_API_KEY: 'test-key',
+    MAIL_FROM: 'noreply@example.test',
+    MAIL_FETCH: async (_url, init) => {
+      attempts.push({ key: new Headers(init?.headers).get('Idempotency-Key'), body: String(init?.body) });
+      return new Response(null, { status: attempts.length === 1 ? 503 : 200 });
+    },
+  });
+  const cookie = (await call('POST', '/account/register', user)).headers.get('Set-Cookie')?.split(';')[0];
+  const input = { email: 'owner@example.test', password: user.password };
+  const first = await call('POST', '/account/email/start', input, cookie);
+  assert.equal(first.status, 200);
+  const duplicate = await call('POST', '/account/email/start', input, cookie);
+  assert.equal(duplicate.status, 200);
+  assert.deepEqual(await duplicate.json(), await first.json());
+  assert.equal(attempts.length, 2);
+  assert.ok(attempts[0].key);
+  assert.deepEqual(attempts[0], attempts[1]);
 });
 
 test('the global mail budget is reserved before making a provider call', async () => {

@@ -36,7 +36,7 @@ export async function sendSiteMail(
   env: Env,
   idempotencyKey: string,
 ): Promise<void> {
-  const response = await (env.MAIL_FETCH ?? fetch)('https://api.resend.com/emails', {
+  const options = {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${env.RESEND_API_KEY}`,
@@ -44,9 +44,20 @@ export async function sendSiteMail(
       'Idempotency-Key': idempotencyKey,
     },
     body: JSON.stringify({ from: env.MAIL_FROM, ...message }),
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!response.ok) throw Error('mail_provider_unavailable');
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const signal = AbortSignal.timeout(5000);
+    const response = await (env.MAIL_FETCH ?? fetch)('https://api.resend.com/emails', { ...options, signal }).catch(() => null);
+    if (response?.ok) {
+      await response.body?.cancel().catch(() => {});
+      return;
+    }
+    const status = response?.status;
+    await response?.body?.cancel().catch(() => {});
+    if (attempt || (status && status !== 408 && status < 500)) break;
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+  throw Error('mail_provider_unavailable');
 }
 
 async function startChallenge(env: Env, account: Account, email: string, purpose: Purpose, sessionDigest: string | null): Promise<Response> {
@@ -65,22 +76,31 @@ async function startChallenge(env: Env, account: Account, email: string, purpose
       AND NOT EXISTS (SELECT 1 FROM email_reservations WHERE account_key = ? AND sent_at > ?)
       AND NOT EXISTS (SELECT 1 FROM email_reservations WHERE address_key = ? AND sent_at > ?)
   `).bind(id, accountKey, addressKey, timestamp, cutoff, accountKey, cutoff, addressKey, cutoff, accountKey, timestamp - 60, addressKey, timestamp - 60).run();
-  if (reserved.meta.changes !== 1) return busy();
+  if (reserved.meta.changes !== 1) {
+    if (purpose === 'bind') {
+      const recent = await env.DB.prepare(`SELECT id FROM email_challenges WHERE account_id = ? AND purpose = 'bind'
+        AND email = ? AND session_digest = ? AND sent = 1 AND attempts < 5 AND expires_at > ?`)
+        .bind(account.id, email, sessionDigest, timestamp + 540).first<{ id: string }>();
+      if (recent) return json({ challengeId: recent.id });
+    }
+    return busy();
+  }
   await env.DB.prepare('DELETE FROM email_reservations WHERE sent_at <= ?').bind(cutoff).run();
   const code = String(randomInt(1000000)).padStart(6, '0');
-  await env.DB.prepare(`
-    INSERT INTO email_challenges(id, account_id, purpose, email, verifier, session_digest, expires_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(account_id, purpose) DO UPDATE SET id = excluded.id, email = excluded.email,
-      verifier = excluded.verifier, session_digest = excluded.session_digest,
-      expires_at = excluded.expires_at, attempts = 0, sent = 0
-  `).bind(id, account.id, purpose, email, verifier(env.AUTH_SECRET, 'email', id, code), sessionDigest, timestamp + 600).run();
   try {
     await sendRecoveryMail({ to: email, code, purpose, idempotencyKey: id }, env);
   } catch {
+    // Release the failed reservation without replacing an earlier delivered code.
+    await env.DB.prepare('DELETE FROM email_reservations WHERE id = ?').bind(id).run();
     return json({ error: 'email_unavailable' }, 503);
   }
-  await env.DB.prepare('UPDATE email_challenges SET sent = 1 WHERE id = ?').bind(id).run();
+  await env.DB.prepare(`
+    INSERT INTO email_challenges(id, account_id, purpose, email, verifier, session_digest, expires_at, sent)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(account_id, purpose) DO UPDATE SET id = excluded.id, email = excluded.email,
+      verifier = excluded.verifier, session_digest = excluded.session_digest,
+      expires_at = excluded.expires_at, attempts = 0, sent = 1
+  `).bind(id, account.id, purpose, email, verifier(env.AUTH_SECRET, 'email', id, code), sessionDigest, now() + 600).run();
   return json({ challengeId: id });
 }
 

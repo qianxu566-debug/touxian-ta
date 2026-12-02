@@ -9,7 +9,7 @@ export class AccountError extends Error {
   }
 }
 
-export async function requestAccount(path, { method = 'GET', body, signal, timeoutMs = 8000 } = {}) {
+async function send(path, { method, body, signal, timeoutMs }) {
   const request = new AbortController();
   const abort = () => request.abort();
   if (signal?.aborted) abort();
@@ -26,9 +26,25 @@ export async function requestAccount(path, { method = 'GET', body, signal, timeo
     });
     const data = response.headers.get('Content-Type')?.startsWith('application/json') ? await response.json() : null;
     if (!response.ok) throw new AccountError(data?.error ?? 'unavailable', response.status);
+    if (method === 'GET' && !data) throw new AccountError('unavailable', 502);
     return data;
+  } catch (error) {
+    if (signal?.aborted || error instanceof AccountError) throw error;
+    throw new AccountError(request.signal.aborted ? 'request_timeout' : 'network_error');
   } finally {
     clearTimeout(timeout);
     signal?.removeEventListener('abort', abort);
   }
+}
+
+export async function requestAccount(path, { method = 'GET', body, signal, timeoutMs = method === 'GET' ? 8000 : 18000, retryRead = false } = {}) {
+  const options = { method, body, signal, timeoutMs };
+  try {
+    return await send(path, options);
+  } catch (error) {
+    const temporary = ['request_timeout', 'network_error'].includes(error.code) || [502, 503, 504].includes(error.status);
+    if (method !== 'GET' || !retryRead || signal?.aborted || !temporary) throw error;
+  }
+  await new Promise(resolve => setTimeout(resolve, 300));
+  return send(path, options);
 }

@@ -28,7 +28,7 @@ function renderSecurity(view) {
   return `<details class="accountSection accountSecurity"${view.securityCollapsed ? '' : ' open'}>
     <summary><strong>账号安全</strong><span>邮箱、密码与安全码</span></summary>
     ${settingRow('昵称', escape(profile.nickname), profile.canEditNickname ? go('account-nickname', '修改一次') : '')}
-    ${settingRow('恢复邮箱', escape(profile.emailMasked || '未绑定'), go('account-email', profile.emailMasked ? '管理邮箱' : '绑定邮箱'))}
+    ${settingRow('邮箱', escape(profile.emailMasked || '未绑定'), go('account-email', profile.emailMasked ? '管理邮箱' : '绑定邮箱'))}
     ${settingRow('密码', '已设置', go('account-password', '修改密码'))}
     ${settingRow('安全码', '已设置', go('account-code', '修改安全码'))}
     ${settingRow('注销账号', '删除账号及云端数据', go('account-delete', '注销账号', 'accountDanger'))}
@@ -36,11 +36,13 @@ function renderSecurity(view) {
 }
 
 function deviceStatus(view) {
-  if (view.deviceLoadError) return '暂时无法更新设备列表';
-  if (!view.devices) return '正在读取设备列表…';
+  if (!view.devices) {
+    if (view.deviceLoading) return '正在读取设备列表…';
+    return view.deviceLoadError ? '暂时无法读取设备列表' : '尚未读取设备列表';
+  }
   const count = view.deviceLimit ? `${view.devices.length} / ${view.deviceLimit} 个设备` : `${view.devices.length} 个设备`;
   const current = view.devices.find(device => device.current)?.device;
-  return current ? `${count} · 当前 ${escape(current)}` : count;
+  return (current ? `${count} · 当前 ${escape(current)}` : count) + (view.deviceLoadError ? ' · 上次读取' : '');
 }
 
 function renderDevices(view) {
@@ -60,7 +62,8 @@ function renderDevices(view) {
   return `<p class="accountHint">${deviceStatus(view)}</p>
     ${rows ? `<ul class="accountDeviceList" aria-label="登录设备">${rows}</ul>` : ''}
     ${policy ? `<p class="accountHint accountDevicePolicy">${policy}</p>` : ''}
-    ${view.deviceLoadError ? button('reload-devices', '重新读取', 'accountLink') : ''}`;
+    ${view.deviceLoadError && view.devices ? '<p class="accountHint">暂时无法刷新，当前显示上次读取的设备。</p>' : ''}
+    ${button('reload-devices', view.deviceLoadError ? '重新读取' : '刷新设备', 'accountLink')}`;
 }
 
 function renderOperation(view, screen, feedback) {
@@ -71,23 +74,24 @@ function renderOperation(view, screen, feedback) {
     title = '登录设备';
     content = renderDevices(view);
   } else if (screen === 'email') {
-    title = profile.emailMasked ? '管理恢复邮箱' : '绑定恢复邮箱';
+    title = '邮箱';
     if (view.emailChallenge) {
       content = `<p class="accountHint">请输入发给 ${escape(view.emailChallenge.email)} 的 6 位验证码。</p>`
         + form('email-verify', code('邮件验证码', 'code', 'one-time-code'), '确认绑定')
         + button('email-restart', '换个邮箱或重新发送', 'accountLink accountFooterLink');
     } else {
-      content = `<p class="accountHint">${profile.emailMasked ? '当前邮箱为 ' + escape(profile.emailMasked) + '。新邮箱验证成功后才会替换。' : '绑定后，可以用邮箱验证码找回密码。'}</p>`
+      content = '<p class="accountHint">绑定邮箱后，忘记密码时可用邮件验证码找回账号。</p>'
+        + (profile.emailMasked ? `<p class="accountHint">当前邮箱为 ${escape(profile.emailMasked)}。新邮箱验证成功后才会替换。</p>` : '')
         + '<p class="accountHint">发送验证码前，请用当前密码确认是本人。</p>'
         + form('email-start', field(profile.emailMasked ? '新邮箱地址' : '邮箱地址', 'email', { type: 'email', autocomplete: 'email' }) + password('当前密码'), '发送验证码')
         + (profile.emailMasked ? go('account-email-remove', '解除绑定', 'accountLink accountFooterLink') : '');
     }
   } else if (screen === 'email-remove') {
-    title = '解除恢复邮箱';
+    title = '解除邮箱绑定';
     content = profile.emailMasked
       ? '<p class="accountHint">解除后，仍可用安全码找回密码。请输入当前密码确认。</p>'
         + form('email-remove', password('当前密码'), '确认解除')
-      : '<p class="accountHint">当前没有绑定恢复邮箱。</p>';
+      : '<p class="accountHint">当前未绑定邮箱。</p>';
   } else if (screen === 'nickname') {
     title = '修改昵称';
     content = profile.canEditNickname ? '<p class="accountHint">昵称只能修改一次。登录时请使用登录账号。</p>'
@@ -116,7 +120,7 @@ function renderOperation(view, screen, feedback) {
 export function renderAccountPanel(view, { screen, unavailable }) {
   const mark = '<img class="accountMark" src="./assets/otter.svg?v=41" width="52" height="52" alt="">';
   const back = '<button type="button" class="accountBack accountLink" data-mypage-back>‹ 返回</button>';
-  const feedback = `<p role="status" data-account-feedback class="${view.error ? 'accountError' : 'accountNotice'}"${view.message ? '' : ' hidden'}>${escape(view.message)}</p>`;
+  const feedback = '<p role="status" data-account-feedback class="accountNotice" hidden></p>';
   if (view.profile) {
     const operation = renderOperation(view, screen, feedback);
     if (operation) return operation;
@@ -134,9 +138,6 @@ export function renderAccountPanel(view, { screen, unavailable }) {
   }
   let title = '登录偷闲獭';
   let content;
-  if (view.busy) {
-    return `<div class="accountPanel accountGate"><div class="accountWaiting" role="status">${mark}<span class="accountSrOnly">正在打开账号</span></div></div>`;
-  }
   if (unavailable) {
     title = '当前是备用入口';
     content = '<p>账号同步暂不可用。你可以继续使用本机游客书篓。</p><a class="accountLink" href="https://touxianta.top/?mypage=account">回主站登录 →</a>';
@@ -148,12 +149,12 @@ export function renderAccountPanel(view, { screen, unavailable }) {
     title = '重设密码';
     const useEmail = screen === 'reset-email';
     content = '<div class="accountTabs">'
-      + go('account-reset', '安全码', useEmail ? '' : 'accountTabActive') + go('account-reset-email', '恢复邮箱', useEmail ? 'accountTabActive' : '') + '</div>';
+      + go('account-reset', '安全码', useEmail ? '' : 'accountTabActive') + go('account-reset-email', '邮箱', useEmail ? 'accountTabActive' : '') + '</div>';
     if (useEmail) {
-      content += view.resetUsername ? `<p class="accountHint">登录账号为 ${escape(view.resetUsername)}。请输入恢复邮箱收到的验证码。</p>`
+      content += view.resetUsername ? `<p class="accountHint">登录账号为 ${escape(view.resetUsername)}。请输入邮箱收到的验证码。</p>`
         + form('reset-by-email', `<input type="hidden" name="username" value="${escape(view.resetUsername)}">` + code('邮件验证码', 'code', 'one-time-code') + newPassword() + passwordHint, '重设密码')
         + button('reset-email-restart', '更换账号或重新发送', 'accountLink accountFooterLink')
-        : '<p class="accountHint">验证码会发到该账号已绑定的恢复邮箱。</p>' + form('reset-email-start', username(), '发送验证码');
+        : '<p class="accountHint">验证码会发到该账号已绑定的邮箱。</p>' + form('reset-email-start', username(), '发送验证码');
     } else {
       content += form('reset-by-code', username() + code('自设安全码', 'safetyCode') + newPassword() + passwordHint, '重设密码');
     }
@@ -165,6 +166,50 @@ export function renderAccountPanel(view, { screen, unavailable }) {
     ? go('account', '‹ 返回登录', 'accountBack accountLink') : back;
   return `<div class="accountPanel accountGate">${navigation}<div class="accountGateHead">${mark}<h1 tabindex="-1">${title}</h1></div>
     <section class="accountSection accountFormCard">${feedback}${content}</section></div>`;
+}
+
+const rendered = new WeakMap();
+const progressText = {
+  login: '正在登录…',
+  register: '正在创建账号…',
+  logout: '正在退出登录…',
+  nickname: '正在保存昵称…',
+  'email-start': '正在发送验证码…',
+  'email-verify': '正在验证邮箱…',
+  'email-remove': '正在解除绑定…',
+  'reset-email-start': '正在发送验证码…',
+  'reset-by-email': '正在重设密码…',
+  'reset-by-code': '正在重设密码…',
+  'change-password': '正在保存密码…',
+  'update-code': '正在保存安全码…',
+  'revoke-device': '正在退出设备…',
+  'reload-devices': '正在刷新设备…',
+  delete: '正在注销账号…',
+};
+
+export function updateAccountPanel(root, view, options) {
+  const markup = renderAccountPanel(view, options);
+  const previous = rendered.get(root);
+  if (previous?.markup !== markup || previous.node !== root.firstElementChild) {
+    root.innerHTML = markup;
+    rendered.set(root, { markup, node: root.firstElementChild });
+  }
+  const feedback = root.querySelector('[data-account-feedback]');
+  const progress = progressText[view.action];
+  if (feedback) {
+    const message = view.message || progress || (options.screen === 'devices' && view.deviceLoading ? '正在刷新设备…' : '');
+    if (feedback.textContent !== message) feedback.textContent = message;
+    feedback.className = view.error ? 'accountError' : 'accountNotice';
+    feedback.hidden = !message;
+  }
+  for (const control of root.querySelectorAll('[data-account-form] button[type="submit"],[data-account-action],[data-device-confirm]')) {
+    const action = control.dataset.accountAction || control.closest('[data-account-form]')?.dataset.accountForm;
+    control.dataset.idleLabel ??= control.textContent;
+    const active = Boolean(view.action && action === view.action && (action !== 'revoke-device' || !control.closest('form').hidden));
+    const label = active && progress ? progress : control.dataset.idleLabel;
+    if (control.textContent !== label) control.textContent = label;
+    control.disabled = Boolean(view.action || (action === 'reload-devices' && view.deviceLoading));
+  }
 }
 
 export function bindAccountPanel(root, controller) {

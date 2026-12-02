@@ -4622,6 +4622,7 @@ html[data-theme="light"] .fBannerGoBtn {
 .accountPanel input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .accountPanel button { background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 9px; padding: 7px 11px; min-height: 38px; color: var(--ink-1); font: inherit; cursor: pointer; }
 .accountPanel .accountPrimary { min-height: 45px; background: var(--accent); color: var(--bg-0); border-color: var(--accent); font-weight: 750; }
+.accountPanel button:disabled { opacity: .65; cursor: default; }
 .accountPassword { position: relative; }
 .accountPanel .accountPassword input { padding-inline-end: 67px; }
 .accountPanel .accountReveal { position: absolute; inset-inline-end: 4px; bottom: 4px; min-height: 36px; background: transparent; border-color: transparent; color: var(--ink-2); font-size: 13px; }

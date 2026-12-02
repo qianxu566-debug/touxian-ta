@@ -1,4 +1,4 @@
-import { accountHost, requestAccount } from './account-client.js?v=41';
+import { accountHost, requestAccount } from './account-client.js?v=42';
 
 const imageLimit = 3;
 
@@ -115,7 +115,7 @@ export function showFeedbackPage(host, { legacyApp, apkUrl }) {
     if (!message) { show('请填写问题描述。', true); text.focus(); return; }
     sending = true;
     setBusy();
-    show();
+    show(images.length ? '正在上传截图并提交反馈…' : '正在提交反馈…');
     try {
       requestId ??= crypto.randomUUID();
       await requestAccount('/feedback', {
@@ -128,7 +128,10 @@ export function showFeedbackPage(host, { legacyApp, apkUrl }) {
       draw();
       show('反馈已提交。');
     } catch (error) {
-      show(error.code === 'try_later' ? '提交较频繁，请稍后再试。' : '暂时提交不了。内容已保留，可以重试。', true);
+      const message = error.code === 'try_later' ? '提交较频繁，请稍后再试。'
+        : error.code === 'request_timeout' ? '等待确认超时。内容已保留，可以重试。'
+        : '暂时提交不了。内容已保留，可以重试。';
+      show(message, true);
     } finally {
       sending = false;
       setBusy();

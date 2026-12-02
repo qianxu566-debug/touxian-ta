@@ -15,6 +15,9 @@ test('new accounts enforce format and one nickname change without altering login
   const update = await call('POST', '/account/nickname', { nickname: '新书友' }, session);
   assert.equal(update.status, 200);
   assert.equal((await update.json()).nickname, '新书友');
+  const retried = await call('POST', '/account/nickname', { nickname: '新书友' }, session);
+  assert.equal(retried.status, 200);
+  assert.equal((await retried.json()).canEditNickname, false);
   assert.equal((await call('POST', '/account/nickname', { nickname: '又一个昵称' }, session)).status, 409);
   assert.equal((await call('POST', '/account/password', { password: login.password, newPassword: 'second-pass-2', confirmPassword: 'mismatch' }, session)).status, 400);
   assert.equal((await call('POST', '/account/password', { password: login.password, newPassword: 'second-pass-2', confirmPassword: 'second-pass-2' }, session)).status, 204);
@@ -85,6 +88,7 @@ test('device limit replaces the oldest login and enables revoking only another s
   assert.equal((await sixth.json()).signedOutDevices, 1);
   const current = sessionCookie(sixth);
   assert.equal((await call('GET', '/account/me', undefined, registered)).status, 401);
+  assert.equal((await call('GET', '/account/sessions', undefined, registered)).status, 401);
   const state = await (await call('GET', '/account/sessions', undefined, current)).json();
   assert.equal(state.limit, 5);
   assert.equal(state.devices.length, 5);

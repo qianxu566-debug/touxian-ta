@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=41">
+<link rel="stylesheet" href="./assets/site.css?v=42">
 </head>
 <body>
 <header>
@@ -270,15 +270,15 @@ import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,p
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
 import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=32';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
-import {accountHost} from './assets/account-client.js';
-import {createAccountController} from './assets/account-controller.js?v=38';
-import {renderAccountPanel,bindAccountPanel} from './assets/account-ui.js?v=41';
-import {showFeedbackPage} from './assets/feedback-ui.js?v=41';
+import {accountHost} from './assets/account-client.js?v=42';
+import {createAccountController} from './assets/account-controller.js?v=42';
+import {updateAccountPanel,bindAccountPanel} from './assets/account-ui.js?v=42';
+import {showFeedbackPage} from './assets/feedback-ui.js?v=42';
 const accountSubPages=['account-register','account-reset','account-reset-email','account-email','account-email-remove','account-nickname','account-password','account-code','account-delete','account-devices'];
 const myPages=['history','blocks','backup','feedback','account',...accountSubPages];
 const isAccountPage=pageName=>pageName==='account'||accountSubPages.includes(pageName);
 let accountWasSignedIn=false;
-const accountController=createAccountController((shelfChanged,conflict,quiet)=>{
+const accountController=createAccountController((shelfChanged,conflict)=>{
   if(shelfChanged){
     syncNavShelfBadge();
     if(mode==='shelf')renderShelfView();
@@ -295,9 +295,7 @@ const accountController=createAccountController((shelfChanged,conflict,quiet)=>{
     }else if(signedOut&&activeMyPage!=='account'){
       openMySubPage('account',{replaceHistory:true});
     }else{
-      const focused=el('mySubView').contains(document.activeElement)&&document.activeElement.matches('input,button');
-      if((!shelfChanged&&!quiet)||!focused)renderMySubPage();
-      else if(!accountController.view.message){const notice=el('mySubView').querySelector('[data-account-feedback]');if(notice)notice.hidden=true;}
+      renderMySubPage();
     }
   }else if(shelfChanged&&activeMyPage)renderMySubPage();
   if(!el('myDrawerWrap').hidden)renderMyDrawer();
@@ -2429,7 +2427,7 @@ function renderMySubPage(){
   }
   if(isAccountPage(activeMyPage)){
     const screen=activeMyPage.slice('account-'.length);
-    host.innerHTML=renderAccountPanel(accountHost()?accountController.view:{},{screen,unavailable:!accountHost()});
+    updateAccountPanel(host,accountHost()?accountController.view:{},{screen,unavailable:!accountHost()});
     return;
   }
   const quickPool=(facets()||[]).slice(0,12).map(x=>x[0]);
@@ -2494,7 +2492,7 @@ function openMySubPage(pageName,{subTab='',fromDrawer=false,push=false,replaceHi
   renderMySubPage();
   if(previousPage!==validPage&&isAccountPage(validPage)){
     el('mySubView').querySelector('h1')?.focus({preventScroll:true});
-    if(validPage==='account-devices')accountController.loadDevices();
+    if(validPage==='account'||validPage==='account-devices')accountController.loadDevices();
   }
   if(restoreScrollY!==undefined){
     const y=restoreScrollY;
