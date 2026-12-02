@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, fetchJson, parseCount } from './lib.mjs';
 
-// Start with the two categories implicated in the December 2 audit.
-const pilotCategories = new Set(['539', '8']);
+// Prioritize the diagnosis sample's missing high-read titles and a female category
+// with repeated omissions. Keep both ongoing and completed slices for each.
+const pilotCategories = new Set(['261', '748']); // 都市日常、豪门总裁
 const reported = JSON.parse(fs.readFileSync(new URL('./reported-books.json', import.meta.url), 'utf8'));
 const dayMs = 86_400_000;
 

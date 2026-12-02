@@ -22,7 +22,7 @@ test('checks duplicate candidates once, keeps the waterline and resumes after a 
     const readCount = id === below ? 7999 : 8000;
     return { data: { code: 0, data: { bookId: id, bookName: '测试作品', readCount } } };
   };
-  await supplementCatalog(state, books, [automatic, below, retry], [{ gender: '1', cid: '539' }], { request, clock: () => now });
+  await supplementCatalog(state, books, [automatic, below, retry], [{ gender: '1', cid: '261' }], { request, clock: () => now });
   assert.deepEqual(checked, [reported, automatic, below, retry]);
   assert.equal(books.get(automatic).readers, 8000);
   assert.equal(books.get(reported).discoveredVia, 'reported');
@@ -46,9 +46,9 @@ test('a rate limit leaves the unfinished page in place and stops extra traffic',
     if (page === 4) throw Object.assign(new Error('HTTP 429'), { rateLimited: true });
     return { data: { code: 0, data: { book_list: [{ book_id: automatic }], has_more: true } } };
   };
-  const taxonomy = [{ gender: '1', cid: '539' }];
+  const taxonomy = [{ gender: '1', cid: '261' }];
   await supplementCatalog(catalog, books, [], taxonomy, { request, clock: () => now });
   assert.deepEqual(calls, [3, 4]);
-  assert.equal(catalog.supplement.cursors['1/539/0'].next, 4);
+  assert.equal(catalog.supplement.cursors['1/261/0'].next, 4);
   assert.equal(catalog.supplement.pending[automatic].source, 'rotation');
 });
