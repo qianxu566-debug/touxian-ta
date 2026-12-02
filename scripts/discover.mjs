@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { supplementCatalog } from './verify-candidates.mjs';
 import {
   MIN_READERS,
   cnDay,
@@ -102,9 +103,6 @@ function absorbBook(row) {
     next.score = row.score;
   }
   if (row.rankInfo) next.rankInfo = row.rankInfo;
-  delete next.unavailDays;
-  delete next.unavailSince;
-  delete next.unavailLastDate;
   if (row.coverUrl) {
     const clean = sanitizeImageUrl(row.coverUrl);
     if (clean) {
@@ -180,6 +178,7 @@ async function fetchHotOrder() {
     fs.renameSync(tmp, 'data/hot.json');
   }
   console.log(`[hot] pages=${pages} ids=${ids.size}`);
+  return ids;
 }
 
 async function fetchRanksAndBoards() {
@@ -649,11 +648,14 @@ async function sweepLongCovers() {
 const taxonomy = await fetchTaxonomy();
 console.log(`[taxonomy] ${taxonomy.length} official main categories`);
 
-await fetchHotOrder();
+const hotIds = await fetchHotOrder();
 await fetchRanksAndBoards();
 if (!ranksOnly) {
   await watermarkCrawl(taxonomy);
   await sweepLongCovers();
+  if (!rateLimited && !process.argv.includes('--skip-coverage')) {
+    await supplementCatalog(catalog, books, hotIds, taxonomy);
+  }
 }
 
 // Save catalog sorted by readers desc, keeping >= MIN_READERS

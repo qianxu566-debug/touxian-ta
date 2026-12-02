@@ -298,14 +298,23 @@ if all_obs_dates:
         latest_date = newest
 
 quarantined_ids = set()
-latest_obs_map = daily_obs.get(latest_date, {}) if latest_date else {}
+newest_detail_day = all_obs_dates[-1] if all_obs_dates else ''
+newest_detail_rows = daily_obs.get(newest_detail_day, {})
 for bid in catalog_ids | set(consec_unavail.keys()):
-    if latest_date and bid in latest_obs_map:
+    book = catalog_map.get(bid) or {}
+    unavailable_day = book.get('unavailLastDate') or ''
+    if consec_unavail.get(bid):
+        unavailable_day = max(unavailable_day, newest_detail_day)
+    verified_day = book.get('detailVerifiedDay') or ''
+    if bid in newest_detail_rows:
+        verified_day = max(verified_day, newest_detail_day)
+    if verified_day and (verified_day > unavailable_day or
+                         (verified_day == unavailable_day and book.get('unavailConfirmed') is not True)):
         eff_u = 0
     else:
         eff_u = max(
             consec_unavail.get(bid, 0),
-            int((catalog_map.get(bid) or {}).get('unavailDays') or 0),
+            int(book.get('unavailDays') or 0),
         )
     if eff_u >= 2:
         quarantined_ids.add(bid)

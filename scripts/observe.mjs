@@ -52,10 +52,10 @@ const histFile = path.join('history', `${today}.json.gz`);
 if (fs.existsSync(histFile)) {
   const snap = readGzJson(histFile);
   for (const s of snap.scopes || []) {
-    for (const r of s.rows || []) extraRankIds.add(String(r.id));
+    if (s.ok !== false) for (const r of s.rows || []) extraRankIds.add(String(r.id));
   }
   for (const b of Object.values(snap.boards || {})) {
-    for (const r of b.rows || []) extraRankIds.add(String(r.id));
+    if (b.ok !== false) for (const r of b.rows || []) extraRankIds.add(String(r.id));
   }
 }
 
@@ -73,9 +73,27 @@ if (!coversOnly) {
       };
   state.rows ??= {};
   state.unavailable ??= [];
+  for (const book of books.values()) {
+    if (!book.discoveredVia || book.detailVerifiedDay !== today || state.rows[book.id]) continue;
+    const observed = Date.parse(book.observed);
+    if (!Number.isFinite(observed) || cnDay(observed) !== today) continue;
+    state.rows[book.id] = [Math.floor(observed / 1000), book.readers, book.words ?? null];
+    state.unavailable = state.unavailable.filter((id) => String(id) !== String(book.id));
+  }
 }
 
 const unavailableSet = new Set(state?.unavailable || []);
+const recentUnavailable = new Set(unavailableSet);
+const priorSnapshot = fs.existsSync(daysDir)
+  ? fs.readdirSync(daysDir).filter((name) => /^\d{4}-\d{2}-\d{2}\.json\.gz$/.test(name) && name < path.basename(dayFile)).sort().pop()
+  : null;
+if (priorSnapshot) {
+  for (const id of readGzJson(path.join(daysDir, priorSnapshot)).unavailable || []) recentUnavailable.add(String(id));
+}
+const conflicts = [...extraRankIds].filter((id) => books.has(id) &&
+  (recentUnavailable.has(id) || books.get(id).unavailDays > 0) && !state?.rows[id] &&
+  books.get(id).detailVerifiedDay !== today);
+const priority = new Set(conflicts);
 const now = Date.now();
 const COVER_REFRESH_WINDOW_MS = 16 * 3600 * 1000;
 
@@ -87,13 +105,13 @@ if (missingUpdate) {
     .map((b) => String(b.id));
 } else if (coversOnly) {
   // Only refresh books whose best direct cover expires within 16 hours (skip quarantined)
-  queue = catalog.books
+  queue = [...conflicts, ...catalog.books
     .filter((b) => (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS && bestCoverExpiryMs(b) - now < COVER_REFRESH_WINDOW_MS)
-    .map((b) => String(b.id));
+    .map((b) => String(b.id)).filter((id) => !priority.has(id))];
 } else {
   const allTargets = [...new Set([...books.keys(), ...extraRankIds])];
   state.targetsCount = allTargets.length;
-  queue = allTargets.filter((id) => !state.rows[id] && !unavailableSet.has(id));
+  queue = [...conflicts, ...allTargets.filter((id) => !priority.has(id) && !state.rows[id] && !unavailableSet.has(id))];
 }
 
 if (limit > 0) queue = queue.slice(0, limit);
@@ -118,13 +136,16 @@ function checkpoint() {
 
 async function markBookUnavailable(id) {
   const vis = await checkSdkVisibility(id);
-  if (vis === 1) return false;
+  if (vis !== 0) return false;
   unavailableSet.add(id);
   const book = books.get(id);
   if (book && book.unavailLastDate !== today) {
-    book.unavailDays = (Number(book.unavailDays) || 0) + 1;
-    if (!book.unavailSince) book.unavailSince = today;
+    const consecutive = book.unavailConfirmed === true &&
+      book.unavailLastDate === cnDay(Date.now() - 86_400_000);
+    book.unavailDays = consecutive ? (Number(book.unavailDays) || 0) + 1 : 1;
+    if (!consecutive) book.unavailSince = today;
     book.unavailLastDate = today;
+    book.unavailConfirmed = true;
   }
   return true;
 }
@@ -153,7 +174,7 @@ await runPool(
       }
       const rc = Number(d.readCount);
       const wn = Number(d.wordNumber);
-      if (!Number.isSafeInteger(rc) || rc < 0) {
+      if (d.readCount == null || !/^\d+$/.test(String(d.readCount)) || !Number.isSafeInteger(rc)) {
         throw new Error('missing readCount');
       }
       const ts = Math.floor(Date.now() / 1000);
@@ -161,11 +182,13 @@ await runPool(
 
       if (!coversOnly && state) {
         state.rows[id] = [ts, rc, Number.isSafeInteger(wn) && wn > 0 ? wn : null];
+        unavailableSet.delete(id);
       }
 
       const book = books.get(id);
       if (book) {
         applyDetailToBook(book, d, iso, ts * 1000);
+        book.detailVerifiedDay = today;
         delete book.unavailDays;
         delete book.unavailSince;
         delete book.unavailLastDate;
@@ -209,7 +232,7 @@ let purged = 0;
 const updatedBooks = [...books.values()]
   .filter((b) => {
     if (!Number.isFinite(b.readers) || b.readers < MIN_READERS) return false;
-    if ((b.unavailDays || 0) >= UNAVAIL_PURGE_DAYS) {
+    if (b.unavailConfirmed === true && (b.unavailDays || 0) >= UNAVAIL_PURGE_DAYS) {
       purged++;
       return false;
     }
