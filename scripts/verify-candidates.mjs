@@ -136,4 +136,5 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, { requ
   console.log(JSON.stringify({ mode: 'catalog-supplement', date: today, requests: state.requests,
     pages: state.pages, checks: state.checks, elapsedMs: state.elapsedMs,
     pending: Object.keys(state.pending).length, pause, sources: stats }));
+  return { rateLimited: pause };
 }

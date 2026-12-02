@@ -30,8 +30,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const catalogPath = process.argv[2] || 'catalog.gz';
 const isDeep = process.argv.includes('--deep');
 const ranksOnly = process.argv.includes('--ranks-only');
+const coverageOnly = process.argv.includes('--coverage-only');
 const maxMinArg = process.argv.find((a) => a.startsWith('--max-minutes='));
-const maxMs = (maxMinArg ? Number(maxMinArg.split('=')[1]) : isDeep ? 35 : 15) * 60 * 1000;
+let maxMs = (maxMinArg ? Number(maxMinArg.split('=')[1]) : isDeep ? 35 : 15) * 60 * 1000;
 const startTime = Date.now();
 const today = cnDay();
 
@@ -650,12 +651,15 @@ console.log(`[taxonomy] ${taxonomy.length} official main categories`);
 
 const hotIds = await fetchHotOrder();
 await fetchRanksAndBoards();
-if (!ranksOnly) {
+if (!ranksOnly && !rateLimited && !process.argv.includes('--skip-coverage')) {
+  const supplementStart = Date.now();
+  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy);
+  if (supplement.rateLimited) rateLimited = '补漏请求触发上游限流';
+  maxMs += Date.now() - supplementStart;
+}
+if (!ranksOnly && !coverageOnly) {
   await watermarkCrawl(taxonomy);
   await sweepLongCovers();
-  if (!rateLimited && !process.argv.includes('--skip-coverage')) {
-    await supplementCatalog(catalog, books, hotIds, taxonomy);
-  }
 }
 
 // Save catalog sorted by readers desc, keeping >= MIN_READERS

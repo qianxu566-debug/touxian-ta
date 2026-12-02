@@ -28,6 +28,7 @@ import { backfillScores } from './backfill-scores.mjs';
 
 const catalogPath = process.argv[2] || 'catalog.gz';
 const coversOnly = process.argv.includes('--covers-only');
+const conflictsOnly = process.argv.includes('--conflicts-only');
 const missingUpdate = process.argv.includes('--missing-update');
 const argNum = (prefix, fallback) => {
   const hit = process.argv.find((a) => a.startsWith(prefix));
@@ -98,7 +99,9 @@ const now = Date.now();
 const COVER_REFRESH_WINDOW_MS = 16 * 3600 * 1000;
 
 let queue = [];
-if (missingUpdate) {
+if (conflictsOnly) {
+  queue = conflicts;
+} else if (missingUpdate) {
   queue = [...books.values()]
     .filter((b) => !Number.isFinite(b.lastUpdate))
     .sort((a, b) => (extraRankIds.has(String(b.id)) ? 1 : 0) - (extraRankIds.has(String(a.id)) ? 1 : 0) || (b.readers ?? 0) - (a.readers ?? 0))
@@ -273,7 +276,7 @@ console.log(
   })
 );
 
-if (!coversOnly && !missingUpdate) {
+if (!coversOnly && !missingUpdate && !conflictsOnly) {
   const remMs = maxMs - (Date.now() - startTime) - 180_000;
   if (remMs > 60_000) {
     await backfillScores({ catalogPath, limit: 4000, concurrency: 10, delayMs: 45, maxMs: remMs });
