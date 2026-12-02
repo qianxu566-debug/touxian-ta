@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { cnDay, readGzJson, writeGzJson, runPool } from './lib.mjs';
+import { bestCoverExpiryMs, cnDay, readGzJson, writeGzJson, runPool, updateCoverUrl } from './lib.mjs';
 
 const HOSTS = ['https://api.fanqiesdk.com', 'https://api-lf.fanqiesdk.com'];
 const MOBILE_UA =
@@ -34,6 +34,9 @@ function latestHistoryFile() {
 
 export async function backfillScores({
   catalogPath = 'catalog.gz',
+  catalog: catalogOverride = null,
+  booksMap: booksMapOverride = null,
+  writeCatalog = true,
   metaFile = 'data/book-dates.json.gz',
   limit = 3500,
   concurrency = 12,
@@ -42,8 +45,8 @@ export async function backfillScores({
 } = {}) {
   const startTime = Date.now();
   const today = cnDay();
-  const catalog = fs.existsSync(catalogPath) ? readGzJson(catalogPath) : null;
-  const booksMap = new Map((catalog?.books || []).map((b) => [String(b.id), b]));
+  const catalog = catalogOverride ?? (!booksMapOverride && fs.existsSync(catalogPath) ? readGzJson(catalogPath) : null);
+  const booksMap = booksMapOverride ?? new Map((catalog?.books || []).map((b) => [String(b.id), b]));
   const meta = fs.existsSync(metaFile) ? readGzJson(metaFile) : {};
 
   const orderedIds = [];
@@ -83,27 +86,35 @@ export async function backfillScores({
     pushId(b.id);
   }
 
+  const nowMs = Date.now();
+  const COVER_ROLLING_WINDOW_MS = 5 * 86400 * 1000;
   const tier1 = []; // Never checked
   const tier2 = []; // Previously unrated, retry after >= 3 days
   const tier3 = []; // Previously rated, refresh after >= 14 days
+  const tier4 = []; // Cover expiring within 5 days (rolling 30-day cover renewal)
   for (const id of orderedIds) {
     const entry = meta[id];
+    const book = booksMap.get(id);
     if (!entry?.su) {
       tier1.push(id);
     } else if (entry.score == null) {
       if (daysBetween(entry.su, today) >= 3) tier2.push(id);
+      else if (book && bestCoverExpiryMs(book) - nowMs < COVER_ROLLING_WINDOW_MS) tier4.push(id);
     } else if (daysBetween(entry.su, today) >= 14) {
       tier3.push(id);
+    } else if (book && bestCoverExpiryMs(book) - nowMs < COVER_ROLLING_WINDOW_MS) {
+      tier4.push(id);
     }
   }
 
-  const queue = [...tier1, ...tier2, ...tier3].slice(0, limit);
+  const queue = [...tier1, ...tier2, ...tier3, ...tier4].slice(0, limit);
   console.log(
-    `[scores] meta=${Object.keys(meta).length} tier1=${tier1.length} tier2=${tier2.length} tier3=${tier3.length} queue=${queue.length}`
+    `[scores] meta=${Object.keys(meta).length} tier1=${tier1.length} tier2=${tier2.length} tier3=${tier3.length} tier4=${tier4.length} queue=${queue.length}`
   );
 
   let checked = 0;
   let withScore = 0;
+  let coversUpgraded = 0;
   let errs = 0;
   let consecutiveErrs = 0;
   let rateLimited = '';
@@ -169,26 +180,30 @@ export async function backfillScores({
 
       meta[id] = { ...(meta[id] || {}), score, sc, su: today };
       checked++;
+      const book = booksMap.get(id);
       if (score !== null) {
         withScore++;
-        const book = booksMap.get(id);
         if (book) {
           book.score = score;
           book.scoreCount = sc;
           catalogDirty = true;
         }
       }
+      if (book && payload.thumb_url && updateCoverUrl(book, payload.thumb_url, Date.now())) {
+        coversUpgraded++;
+        catalogDirty = true;
+      }
 
       if (checked % 400 === 0) {
         writeGzJson(metaFile, meta);
-        console.log(`[scores] progress=${checked}/${queue.length} withScore=${withScore} errs=${errs}`);
+        console.log(`[scores] progress=${checked}/${queue.length} withScore=${withScore} covers=${coversUpgraded} errs=${errs}`);
       }
     },
     { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
   );
 
   writeGzJson(metaFile, meta);
-  if (catalogDirty && catalog) {
+  if (writeCatalog && catalogDirty && catalog) {
     writeGzJson(catalogPath, catalog);
   }
 
@@ -196,6 +211,7 @@ export async function backfillScores({
   const summary = {
     checked,
     withScore,
+    coversUpgraded,
     errs,
     totalScored,
     rateLimited: rateLimited || null,

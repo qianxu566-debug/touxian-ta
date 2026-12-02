@@ -115,6 +115,37 @@ function absorbBook(row) {
   return isNew;
 }
 
+function applyExactRankObservation(book, { readers, words, lastUpdate, status, coverUrl, observed, now = Date.now() }) {
+  if (!book) return false;
+  const hasReaders = Number.isSafeInteger(readers) && readers >= 0;
+  const hasWords = Number.isSafeInteger(words) && words > 0;
+  const hasLpt = Number.isSafeInteger(lastUpdate) && lastUpdate > 946684800;
+  const hasStatus = status === '已完结' || status === '连载中';
+  if (hasReaders && (!book.observed || !observed || observed >= book.observed)) {
+    book.readers = readers;
+    book.readersText = '';
+    if (observed) book.observed = observed;
+  }
+  if (hasWords) {
+    book.words = words;
+    if (observed) book.wordsObserved = observed;
+  }
+  if (hasLpt && (!book.lastUpdate || lastUpdate > book.lastUpdate)) {
+    book.lastUpdate = lastUpdate;
+  }
+  if (hasStatus) book.status = status;
+  if (coverUrl) {
+    const clean = sanitizeImageUrl(coverUrl);
+    if (clean) {
+      if (!book.coverUrl) book.coverUrl = clean;
+      updateCoverUrl(book, clean, now);
+    }
+  }
+  const exact = hasReaders && hasWords && hasLpt && hasStatus && bestCoverExpiryMs(book) > now + 24 * 3600 * 1000;
+  if (exact) book.rankObservedDay = today;
+  return exact;
+}
+
 async function fetchTaxonomy() {
   const scopes = [];
   for (const g of ['1', '0']) {
@@ -211,11 +242,21 @@ async function fetchRanksAndBoards() {
       if (rateLimited) return;
       const existing = snap.scopes.find((s) => s.key === job.key && s.ok && (s.rows?.length || 0) > 30);
       if (existing && !ranksOnly) {
-        // Still absorb covers/books from today's cached snapshot
+        const snapNow = Date.now();
+        const snapObserved = existing.observed || new Date(snapNow).toISOString();
+        // Still absorb covers/exact rank observations from today's cached snapshot
         for (const r of existing.rows || []) {
-          if (r.coverUrl) {
-            const b = books.get(r.id);
-            if (b) updateCoverUrl(b, r.coverUrl);
+          const b = books.get(String(r.id));
+          if (b) {
+            applyExactRankObservation(b, {
+              readers: r.readers,
+              words: r.words,
+              lastUpdate: r.lastUpdate,
+              status: r.status,
+              coverUrl: r.coverUrl,
+              observed: snapObserved,
+              now: snapNow,
+            });
           }
         }
         rankOk++;
@@ -267,6 +308,7 @@ async function fetchRanksAndBoards() {
           rows.push({ id, pos, readers, words, ...(lastUpdate ? { lastUpdate } : {}), status, title, author, intro, coverUrl });
 
           if ((readers ?? 0) >= MIN_READERS || books.has(id)) {
+            const hadBook = books.has(id);
             const added = absorbBook({
               id,
               title,
@@ -282,6 +324,17 @@ async function fetchRanksAndBoards() {
               rankInfo: pos <= 30 ? `${job.category}${job.mold === 2 ? '阅读榜' : '新书榜'} · 第${pos}名 · ${today}` : undefined,
               observed: entry.observed,
             });
+            if (hadBook && books.has(id)) {
+              applyExactRankObservation(books.get(id), {
+                readers,
+                words,
+                lastUpdate,
+                status,
+                coverUrl,
+                observed: entry.observed,
+                now: Date.now(),
+              });
+            }
             if (added) rankNewBooks++;
           }
         }
@@ -380,13 +433,14 @@ async function fetchRanksAndBoards() {
             const coverUrl = sanitizeImageUrl(b.thumb_url);
             const tags = Array.isArray(b.category_v2) ? b.category_v2 : [];
             const statusStr = ({ '0': '已完结', '1': '连载中' })[String(b.creation_status)] || '';
-            if ((readers ?? 0) >= MIN_READERS || books.has(b.book_id)) {
+            const isExisting = books.has(b.book_id);
+            if ((readers ?? 0) >= MIN_READERS || isExisting) {
               absorbBook({
                 id: b.book_id,
                 title: b.book_name,
                 author: b.author,
                 intro: b.abstract,
-                readers,
+                ...(!isExisting && readers != null ? { readers } : {}),
                 ...(statusStr ? { status: statusStr } : {}),
                 score,
                 coverUrl,
@@ -580,14 +634,6 @@ async function watermarkCrawl(taxonomy) {
 }
 
 async function sweepLongCovers() {
-  const now = Date.now();
-  const longCount = [...books.values()].filter(
-    (b) => bestCoverExpiryMs(b) - now > 3 * 86400 * 1000
-  ).length;
-  if (!isDeep && longCount >= books.size * 0.6) {
-    console.log(`[long-covers] skip (${longCount}/${books.size} already >3d)`);
-    return;
-  }
   const scopesList = JSON.parse(
     fs.readFileSync(path.join(HERE, 'scopes.json'), 'utf8').replace(/^\uFEFF/, '')
   );
@@ -595,20 +641,21 @@ async function sweepLongCovers() {
     [2, 1].map((mold) => ({ gender, cid, category, mold }))
   );
   let touched = 0;
+  let observedBatch = 0;
   let added = 0;
   let reqs = 0;
   await runPool(
     lanes,
-    5,
+    6,
     async (lane) => {
       if (rateLimited || Date.now() - startTime > maxMs) return;
       let offset = 100;
       let version = '';
       let lastSig = '';
       let missStreak = 0;
-      for (let round = 0; round < 5; round++) {
+      for (let round = 0; round < 4; round++) {
         if (rateLimited || Date.now() - startTime > maxMs) break;
-        await sleep(160);
+        await sleep(80);
         try {
           reqs++;
           const q = new URLSearchParams({
@@ -630,27 +677,40 @@ async function sweepLongCovers() {
           lastSig = sig;
           version = data.data.rankVersion || version;
           const font = headers.get('x-tt-zhal') || '';
-          const observed = new Date().toISOString();
+          const obsNow = Date.now();
+          const observed = new Date(obsNow).toISOString();
           let matched = false;
           for (const r of rows) {
             const id = String(r.bookId);
+            const readers = /^\d+$/.test(String(r.read_count)) ? Number(r.read_count) : null;
+            const words = /^\d+$/.test(String(r.wordNumber)) ? Number(r.wordNumber) : null;
+            const rawLpt = /^\d+$/.test(String(r.lastChapterUpdateTime)) ? Number(r.lastChapterUpdateTime) : null;
+            const lastUpdate = rawLpt && rawLpt > 946684800 ? rawLpt : null;
+            const status = ({ '0': '已完结', '1': '连载中' })[String(r.creationStatus)] || '';
+            const coverUrl = sanitizeImageUrl(r.thumbUri);
             const b = books.get(id);
             if (b) {
               matched = true;
-              if (updateCoverUrl(b, r.thumbUri, now)) touched++;
+              const prevExp = bestCoverExpiryMs(b);
+              if (applyExactRankObservation(b, {
+                readers,
+                words,
+                lastUpdate,
+                status,
+                coverUrl,
+                observed,
+                now: obsNow,
+              })) {
+                observedBatch++;
+              }
+              if (bestCoverExpiryMs(b) > prevExp) touched++;
               continue;
             }
-            const readers = /^\d+$/.test(String(r.read_count)) ? Number(r.read_count) : null;
             if ((readers ?? 0) >= MIN_READERS) {
               try {
-                const words = /^\d+$/.test(String(r.wordNumber)) ? Number(r.wordNumber) : undefined;
-                const rawLpt = /^\d+$/.test(String(r.lastChapterUpdateTime)) ? Number(r.lastChapterUpdateTime) : null;
-                const lastUpdate = rawLpt && rawLpt > 946684800 ? rawLpt : undefined;
-                const status = ({ '0': '已完结', '1': '连载中' })[String(r.creationStatus)] || '';
                 const title = decodeRank(r.bookName, font);
                 const author = decodeRank(r.author, font);
                 const intro = decodeRank(r.abstract, font).trim();
-                const coverUrl = sanitizeImageUrl(r.thumbUri);
                 if (absorbBook({
                   id,
                   title,
@@ -673,7 +733,7 @@ async function sweepLongCovers() {
           }
           missStreak = matched ? 0 : missStreak + 1;
           offset += rows.length;
-          if (rows.length < 100 || missStreak >= 2) break;
+          if (rows.length < 100 || missStreak >= 3) break;
         } catch (e) {
           if (e.rateLimited) rateLimited = e.message;
           break;
@@ -682,7 +742,7 @@ async function sweepLongCovers() {
     },
     { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
   );
-  console.log(`[long-covers] reqs=${reqs} touched=${touched} added=${added}`);
+  console.log(`[long-covers] reqs=${reqs} touched=${touched} observedBatch=${observedBatch} added=${added}`);
 }
 
 // Main execution
@@ -691,15 +751,17 @@ console.log(`[taxonomy] ${taxonomy.length} official main categories`);
 
 const hotIds = await fetchHotOrder();
 await fetchRanksAndBoards();
+if (!ranksOnly && !coverageOnly && !rateLimited) {
+  await sweepLongCovers();
+}
 if (!ranksOnly && !rateLimited && !process.argv.includes('--skip-coverage')) {
   const supplementStart = Date.now();
   const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy);
   if (supplement.rateLimited) rateLimited = '补漏请求触发上游限流';
   maxMs += Date.now() - supplementStart;
 }
-if (!ranksOnly && !coverageOnly) {
+if (!ranksOnly && !coverageOnly && !rateLimited) {
   await watermarkCrawl(taxonomy);
-  await sweepLongCovers();
 }
 
 // Save catalog sorted by readers desc, keeping >= MIN_READERS

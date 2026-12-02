@@ -92,7 +92,7 @@ export function parseCount(text) {
   return Math.round(Number(m[1]) * mult);
 }
 
-const IMAGE_HOSTS = ['byteimg.com', 'fqnovelpic.com', 'bytecdn.cn', 'toutiaoimg.com'];
+const IMAGE_HOSTS = ['byteimg.com', 'fqnovelpic.com', 'fanqiesdkpic.com', 'bytecdn.cn', 'toutiaoimg.com'];
 
 export function sanitizeImageUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -260,7 +260,7 @@ export async function fetchJson(url, { timeoutMs = 15000, retries = 2 } = {}) {
       return { data: JSON.parse(text), headers: res.headers };
     } catch (e) {
       lastErr = e;
-      if (e.rateLimited || e.status === 404 || attempt === retries) throw e;
+      if (e.rateLimited || e.status === 404 || e.status === 444 || attempt === retries) throw e;
       await sleep(500 * (attempt + 1));
     }
   }

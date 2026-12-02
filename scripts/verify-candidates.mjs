@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, fetchJson, parseCount } from './lib.mjs';
+import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, fetchJson, parseCount, updateCoverUrl } from './lib.mjs';
 
 export const PILOT_CATEGORIES = new Set(['261', '748']); // Retained for compatibility
 export const DEFAULT_LIMITS = {
@@ -345,7 +345,11 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
             const hintScore = Number.isFinite(rawScore) && rawScore > 0 && rawScore <= 10
               ? Math.round(rawScore * 10) / 10
               : undefined;
-            if (readers == null || readers >= MIN_READERS) {
+            if (books.has(id)) {
+              const existing = books.get(id);
+              if (b?.thumb_url) updateCoverUrl(existing, b.thumb_url, clock());
+              if (hintScore && !existing.score) existing.score = hintScore;
+            } else if (readers == null || readers >= MIN_READERS) {
               enqueue(id, 'sdk-category', readers, key, hintScore);
             }
           }
