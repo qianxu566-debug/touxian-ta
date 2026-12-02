@@ -192,6 +192,7 @@ await runPool(
         delete book.unavailDays;
         delete book.unavailSince;
         delete book.unavailLastDate;
+        delete book.unavailConfirmed;
       }
 
       ok++;

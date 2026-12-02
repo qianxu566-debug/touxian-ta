@@ -43,6 +43,7 @@ globalThis.fetch = async (url) => {
   assert.deepEqual(confirmedDay.unavailable, [id]);
   const [recovered, recoveredDay] = observe('recovered');
   assert.equal(recovered.unavailDays, undefined);
+  assert.equal(recovered.unavailConfirmed, undefined);
   assert.equal(recovered.detailVerifiedDay, date);
   assert.deepEqual(recoveredDay.unavailable, []);
   assert.equal(recoveredDay.rows[id][1], 9000);
