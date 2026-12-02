@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { supplementCatalog } from './verify-candidates.mjs';
+import { recordSlicePageSuccess, supplementCatalog } from './verify-candidates.mjs';
 import {
   MIN_READERS,
   cnDay,
@@ -530,6 +530,11 @@ async function watermarkCrawl(taxonomy) {
             }
           }
 
+          recordSlicePageSuccess(catalog, slice, pg, today, {
+            hasMore: Boolean(data.data.has_more),
+            signature: sig,
+          });
+
           if (maxReadersOnPage >= 0 && maxReadersOnPage < MIN_READERS) {
             belowStreak++;
             if (belowStreak >= 2) break;
@@ -586,10 +591,11 @@ async function sweepLongCovers() {
   const scopesList = JSON.parse(
     fs.readFileSync(path.join(HERE, 'scopes.json'), 'utf8').replace(/^\uFEFF/, '')
   );
-  const lanes = scopesList.flatMap(([gender, cid]) =>
-    [2, 1].map((mold) => ({ gender, cid, mold }))
+  const lanes = scopesList.flatMap(([gender, cid, category]) =>
+    [2, 1].map((mold) => ({ gender, cid, category, mold }))
   );
   let touched = 0;
+  let added = 0;
   let reqs = 0;
   await runPool(
     lanes,
@@ -615,7 +621,7 @@ async function sweepLongCovers() {
             rankMold: lane.mold,
             rank_version: version,
           });
-          const { data } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`);
+          const { data, headers } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`);
           if (data.code !== 0) break;
           const rows = data.data?.book_list || [];
           if (!rows.length) break;
@@ -623,12 +629,46 @@ async function sweepLongCovers() {
           if (sig === lastSig) break;
           lastSig = sig;
           version = data.data.rankVersion || version;
+          const font = headers.get('x-tt-zhal') || '';
+          const observed = new Date().toISOString();
           let matched = false;
           for (const r of rows) {
-            const b = books.get(String(r.bookId));
+            const id = String(r.bookId);
+            const b = books.get(id);
             if (b) {
               matched = true;
               if (updateCoverUrl(b, r.thumbUri, now)) touched++;
+              continue;
+            }
+            const readers = /^\d+$/.test(String(r.read_count)) ? Number(r.read_count) : null;
+            if ((readers ?? 0) >= MIN_READERS) {
+              try {
+                const words = /^\d+$/.test(String(r.wordNumber)) ? Number(r.wordNumber) : undefined;
+                const rawLpt = /^\d+$/.test(String(r.lastChapterUpdateTime)) ? Number(r.lastChapterUpdateTime) : null;
+                const lastUpdate = rawLpt && rawLpt > 946684800 ? rawLpt : undefined;
+                const status = ({ '0': '已完结', '1': '连载中' })[String(r.creationStatus)] || '';
+                const title = decodeRank(r.bookName, font);
+                const author = decodeRank(r.author, font);
+                const intro = decodeRank(r.abstract, font).trim();
+                const coverUrl = sanitizeImageUrl(r.thumbUri);
+                if (absorbBook({
+                  id,
+                  title,
+                  author,
+                  intro,
+                  readers,
+                  ...(words ? { words } : {}),
+                  ...(lastUpdate ? { lastUpdate } : {}),
+                  status,
+                  primary: lane.category ? [lane.category] : [],
+                  channel: lane.gender === '1' ? '男频' : '女频',
+                  coverUrl,
+                  observed,
+                })) {
+                  matched = true;
+                  added++;
+                }
+              } catch {}
             }
           }
           missStreak = matched ? 0 : missStreak + 1;
@@ -642,7 +682,7 @@ async function sweepLongCovers() {
     },
     { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
   );
-  console.log(`[long-covers] reqs=${reqs} touched=${touched}`);
+  console.log(`[long-covers] reqs=${reqs} touched=${touched} added=${added}`);
 }
 
 // Main execution
