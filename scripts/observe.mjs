@@ -213,7 +213,7 @@ async function acquireSlot() {
     if (rateLimited || Date.now() - startTime > maxMs) return;
     const nowT = Date.now();
     const base = Math.max(nowT, cooldownUntil, nextSlotMs);
-    const intervalMs = Math.ceil(1000 / Math.max(8, targetRps));
+    const intervalMs = Math.ceil(1000 / Math.max(6, targetRps));
     nextSlotMs = base + intervalMs;
     const wait = base - nowT;
     if (wait > 0) await sleep(wait);
@@ -394,9 +394,9 @@ await runPool(
       consecutiveErrs = 0;
       if (adaptivePacing) {
         cleanStreak++;
-        if (cleanStreak >= 200) {
+        if (cleanStreak >= 500) {
           cleanStreak = 0;
-          targetRps = Math.min(26, targetRps + 2);
+          targetRps = Math.min(18, targetRps + 1);
         }
       }
       done++;

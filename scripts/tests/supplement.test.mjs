@@ -715,10 +715,10 @@ test('sdk-category stream discovers platform=1 books, respects string has_more, 
   assert.equal(res.summary.sdkPages, 2);
 });
 
-test('default cloud cruise limits enforce sdk=120, deep=320, midrange=160, page=600, check=500', async () => {
+test('default cloud cruise limits enforce sdk=120, deep=180, midrange=160, page=460, check=500', async () => {
   assert.deepEqual(
     [DEFAULT_LIMITS.sdkPageLimit, DEFAULT_LIMITS.deepPageLimit, DEFAULT_LIMITS.midrangePageLimit, DEFAULT_LIMITS.pageLimit, DEFAULT_LIMITS.checkLimit],
-    [120, 320, 160, 600, 500]
+    [120, 180, 160, 460, 500]
   );
   const books = new Map([[reported, {}]]);
   const taxonomy = Array.from({ length: 20 }, (_, i) => ({ gender: i < 10 ? '1' : '0', cid: String(100 + i) }));
@@ -752,7 +752,7 @@ test('default cloud cruise limits enforce sdk=120, deep=320, midrange=160, page=
     sdkEnabled: true,
   });
   assert.equal(res.summary.sdkPages, 120);
-  assert.equal(res.summary.deepPages, 320);
+  assert.equal(res.summary.deepPages, 180);
   assert.equal(res.summary.midrangePages, 160);
-  assert.equal(res.summary.pages, 600);
+  assert.equal(res.summary.pages, 460);
 });

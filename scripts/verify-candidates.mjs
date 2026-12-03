@@ -5,16 +5,16 @@ import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, fetchJson, parseC
 
 export const PILOT_CATEGORIES = new Set(['261', '748']); // Retained for compatibility
 export const DEFAULT_LIMITS = {
-  pageLimit: 600,
+  pageLimit: 460,
   sdkPageLimit: 120,
   sdkSliceLimit: 10,
-  deepPageLimit: 320,
+  deepPageLimit: 180,
   deepSliceLimit: 10,
   midrangePageLimit: 160,
   checkLimit: 500,
   requestLimit: 1200,
   budgetMs: 600_000,
-  delayMs: 100,
+  delayMs: 180,
 };
 
 const MIDRANGE_START_PAGE = 3; // 0-based page_index for Page 4 (1-based)
