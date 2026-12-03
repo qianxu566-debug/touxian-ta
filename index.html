@@ -354,7 +354,7 @@ let radar={rankDates:[],latestRankDate:null,top30BaseDate:'',top100BaseDate:'',c
 let books=[], byBook=new Map(), belowSearchCutoff=new Map(), extraById=new Map(), startupBooks=new Map(), introTotal=0;
 let bootData=null, catalogReady=false;
 const categoryChannels=new Map(),mainNames=new Set();
-const introStore=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
+const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
 const activeTaskPromises=new Map();
 let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false;
 let introChunkTotal=0, introsLoaded=0, activeDataVer='', syncingCount=0, introLoadStartedVer='';
@@ -379,6 +379,8 @@ function hydrateBooks(rawBooks){
     const bid=String(b.id);
     if(b.intro)introStore.set(bid,b.intro);
     else if(introStore.has(bid))b.intro=introStore.get(bid);
+    if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl))coverStore.set(bid,b.coverUrl);
+    else if((!b.coverUrl||!isAllowedCoverUrl(b.coverUrl))&&coverStore.has(bid))b.coverUrl=coverStore.get(bid);
     const t=getTrend(trends,bid);
     if(t){
       b._t=t;
@@ -420,9 +422,16 @@ const warmCacheRows=await Promise.all([
   readCachedData('./data/trends.json.gz',{gz:true}),
   readCachedData('./data/radar.json.gz',{gz:true}),
   readCachedData('./data/book-dates.json.gz',{gz:true}),
-  readCachedData('./data/hot.json',{gz:false})
+  readCachedData('./data/hot.json',{gz:false}),
+  readCachedData('./data/catalog-covers.json.gz',{gz:true})
 ]);
-const [warmCore,warmTrends,warmRadar,warmDates,warmHot]=warmCacheRows;
+const [warmCore,warmTrends,warmRadar,warmDates,warmHot,warmCovers]=warmCacheRows;
+if(warmCovers?.data&&typeof warmCovers.data==='object'){
+  for(const [bid,url] of Object.entries(warmCovers.data)){
+    if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
+  }
+  cachedVers.covers=warmCovers.ver||'';
+}
 if(warmCore?.data?.books?.length){
   source=warmCore.data;
   cachedVers.core=warmCore.ver||warmCore.data.dataVer||'';
@@ -1087,14 +1096,21 @@ function applyFilters(opts={}){
   const introVer=activeDataVer||cachedVers.core;
   if(f.raw&&coreReady&&introChunkTotal>0&&introLoadStartedVer!==introVer)streamIntros(introVer);
 }
+const ALLOWED_COVER_HOSTS=['byteimg.com','fqnovelpic.com','bytecdn.cn','toutiaoimg.com'];
+function isAllowedCoverUrl(u){
+  if(typeof u!=='string'||!u.startsWith('https://'))return false;
+  try{
+    const h=new URL(u).hostname.toLowerCase();
+    return ALLOWED_COVER_HOSTS.some(d=>h===d||h.endsWith('.'+d));
+  }catch{return false;}
+}
 function coverSource(b){
-  const now=Date.now();
+  const now=Date.now(), bid=String(b?.id||'');
   let bestUrl='', bestExp=0;
-  for(const candidate of [b.longCoverUrl,b.freshCoverUrl,b.coverUrl,startupBooks.get(String(b.id))?.coverUrl]){
-    if(!candidate)continue;
+  for(const candidate of [b.longCoverUrl,b.freshCoverUrl,b.coverUrl,coverStore.get(bid),startupBooks.get(bid)?.coverUrl]){
+    if(!isAllowedCoverUrl(candidate))continue;
     try{
       const url=new URL(candidate),expiry=url.searchParams.get('x-expires');
-      if(url.protocol!=='https:')continue;
       const exp=expiry?Number(expiry)*1000:Number.MAX_SAFE_INTEGER;
       if(exp>now&&exp>bestExp){bestExp=exp;bestUrl=url.href;}
     }catch{}
@@ -1162,13 +1178,17 @@ function refreshVisibleCardFavs(){
     btn.title=on?'管理收藏或设养肥目标':'加入书篓';
   });
 }
+function knownCardIntro(book){
+  return book.intro||introStore.get(String(book.id))||'';
+}
+function knownCardPreview(book){
+  const bid=String(book?.id||''), sb=startupBooks.get(bid);
+  return knownCardIntro(book)||book?.introPreview||cardIntroPreviews.get(bid)||sb?.introPreview||sb?.intro||'';
+}
 function bookSig(b){
   const t=b._t||getTrend(trends,b.id);
   const rv=mode==='rank'&&Number.isFinite(b.readers)?b.readers:(Number.isFinite(t?.readers)?t.readers:b.readers);
-  return [b.id,b.title?1:0,b.intro?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
-}
-function knownCardIntro(book){
-  return book.intro||introStore.get(String(book.id))||'';
+  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
 }
 function bookCard(b,index){
   const pos=b.positions?.[category]??(b.positions?Math.min(...Object.values(b.positions)):null);
@@ -1249,7 +1269,7 @@ function bookCard(b,index){
   const scoreSpecHtml=scoreVal!==null?'<span class="scoreBadge '+sCls+'" title="'+esc(sTip)+'"><b class="scoreNum">★ '+scoreVal.toFixed(1)+'</b>'+(cntStr?'<em class="scoreCnt">'+esc(cntStr)+'</em>':'')+'</span>':'';
   const denseScoreHtml=scoreVal!==null?'<span class="denseScore '+sCls+'" title="'+esc(sTip)+'">· ★ '+scoreVal.toFixed(1)+(cntStr?'<em class="scoreCnt"> '+esc(cntStr)+'</em>':'')+'</span>':'';
   const specRowHtml=(scoreSpecHtml||specItems)?'<div class="spec">'+scoreSpecHtml+(scoreSpecHtml&&specItems?'<span class="specSep" aria-hidden="true"></span>':'')+(specItems?'<span class="specMeta">'+specItems+'</span>':'')+'</div>':'';
-  const intro=knownCardIntro(b)||b.introPreview||startupBooks.get(String(b.id))?.introPreview||'';
+  const intro=knownCardPreview(b);
   return '<article class="book" data-id="'+esc(b.id)+'" data-sig="'+esc(sig)+'">'+denseIdx
     +'<div class="lead"><div class="leadMain"><h3>'+title+'</h3>'
     +'<div class="bookmeta">'+(primaryLinks||'分类待核')+'<span>· '+esc(b.author)+'</span>'+denseScoreHtml+'</div>'
@@ -1267,10 +1287,25 @@ function bookCard(b,index){
 }
 const listing=el('list');
 const cardIntroRequests=new Map();
+const MAX_CARD_INTRO_CONC=4;
+let cardIntroActive=0;
+const cardIntroWaiters=[];
+function runCardIntroLimited(fn){
+  if(cardIntroActive<MAX_CARD_INTRO_CONC){
+    cardIntroActive++;
+    return Promise.resolve().then(fn).finally(()=>{
+      cardIntroActive--;
+      const next=cardIntroWaiters.shift();
+      if(next)next();
+    });
+  }
+  return new Promise(resolve=>cardIntroWaiters.push(()=>resolve(runCardIntroLimited(fn))));
+}
 async function fillCardIntro(btn){
-  const id=btn.closest('article').dataset.id;
-  const full=knownCardIntro(lookupBook(id)||{id});
-  const immediate=full||startupBooks.get(id)?.introPreview;
+  const card=btn.closest('article.book');
+  const id=card?.dataset.id||'';
+  if(!id)return;
+  const immediate=knownCardPreview(lookupBook(id)||{id});
   if(immediate){
     btn.textContent=immediate;btn.hidden=false;
     return;
@@ -1278,13 +1313,37 @@ async function fillCardIntro(btn){
   const bucket=bookBucketId(id), ver=activeDataVer||cachedVers.core;
   const key=ver+':'+bucket;
   if(!cardIntroRequests.has(key)){
-    const request=fetchCached('./data/card-intros/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:7000,stallMs:7000,maxTotalMs:16000,retries:1})
-      .then(res=>res.data).catch(()=>{cardIntroRequests.delete(key);return null;});
+    const request=runCardIntroLimited(()=>fetchCached('./data/card-intros/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:15000,stallMs:15000,maxTotalMs:35000,retries:2}))
+      .then(res=>{
+        const map=res.data;
+        if(map&&typeof map==='object'){
+          for(const [k,v] of Object.entries(map)){
+            if(typeof v==='string'&&v)cardIntroPreviews.set(String(k),v);
+          }
+        }
+        return map;
+      }).catch(()=>{cardIntroRequests.delete(key);return null;});
     cardIntroRequests.set(key,request);
   }
   const previews=await cardIntroRequests.get(key);
-  if(btn.isConnected&&btn.hidden&&typeof previews?.[id]==='string'&&previews[id]){
-    btn.textContent=previews[id];btn.hidden=false;
+  const text=(typeof previews?.[id]==='string'&&previews[id])||knownCardPreview(lookupBook(id)||{id});
+  const liveBtn=btn.isConnected?btn:[...listing.querySelectorAll('article.book')].find(a=>a.dataset.id===id)?.querySelector('.blurb[hidden]');
+  if(text&&liveBtn&&liveBtn.hidden){
+    liveBtn.textContent=text;liveBtn.hidden=false;
+    return;
+  }
+  if(!previews&&card.isConnected){
+    const tries=Number(card.dataset.introRetry||0);
+    if(tries<2){
+      card.dataset.introRetry=String(tries+1);
+      setTimeout(()=>{
+        if(!card.isConnected)return;
+        const curBtn=card.querySelector('.blurb[hidden]');
+        if(!curBtn)return;
+        if(cardIntroObserver)cardIntroObserver.observe(card);
+        else void fillCardIntro(curBtn);
+      },2500);
+    }
   }
 }
 const cardIntroObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
@@ -1611,7 +1670,20 @@ document.addEventListener('keydown',e=>{
   }
 });
 listing.addEventListener('error',e=>{
-  if(e.target.tagName==='IMG')e.target.remove();
+  const img=e.target;
+  if(img?.tagName!=='IMG')return;
+  if(!img.dataset.retry){
+    img.dataset.retry='1';
+    const curSrc=img.getAttribute('src')||'';
+    if(curSrc){
+      setTimeout(()=>{
+        if(img.isConnected&&!img.complete)img.src=curSrc;
+        else if(img.isConnected&&img.naturalWidth===0)img.src=curSrc;
+      },1200);
+      return;
+    }
+  }
+  img.remove();
 },true);
 
 function skeletonCards(){
@@ -1623,6 +1695,7 @@ function renderPage(opts={}){
   const live=isLiveBoard();
   const fNow=filters();
   const hasCoreFail=failedTasks.has('core');
+  const hasCoverFail=failedTasks.has('covers');
   const hasModeFail=hasCoreFail
     ||(mode==='sweep'&&failedTasks.has('radar'))
     ||(mode==='debut'&&failedTasks.has('radar'))
@@ -1632,7 +1705,7 @@ function renderPage(opts={}){
   const retryHtml='<button type="button" class="syncRetryBtn" data-retry-sync="1">点击重试</button>';
   const discoveryLoading=(mode==='sweep'||mode==='debut')&&(!coreReady||!radarReady);
   const rankLoading=mode==='rank'&&!live&&(rankBusy||!coreReady);
-  const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||rankLoading||hasModeFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
+  const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||rankLoading||hasModeFail||hasCoverFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
   el('resultsBar').classList.toggle('hasSyncAlert',hasSyncUi);
 
   const fmtTotal=n=>'共 <b class="cntNum">'+number.format(n)+'</b> 本';
@@ -1655,6 +1728,8 @@ function renderPage(opts={}){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分同步超时</span>'+retryHtml;
   }else if(discoveryLoading){
     el('count').innerHTML=results.length?fmtTotal(results.length)+'<span class="syncBadge">书目先显 · 同步中</span>':'正在读取书目…';
+  }else if(hasCoverFail){
+    el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分封面同步超时</span>'+retryHtml;
   }else if(hasIntroFail&&fNow.raw){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分简介超时</span>'+retryHtml;
   }else if(introSyncing){
@@ -3466,6 +3541,18 @@ function setHotOrder(ids){
 function applyStartupData(data){
   if(!data)return;
   bootData=data;
+  for(const b of data.books||[]){
+    const bid=String(b.id);
+    if(b.intro&&!introStore.has(bid))introStore.set(bid,b.intro);
+    if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl)&&!coverStore.has(bid))coverStore.set(bid,b.coverUrl);
+    if(coreReady){
+      const live=byBook.get(bid);
+      if(live){
+        if(b.intro&&!live.intro)live.intro=b.intro;
+        if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl)&&!isAllowedCoverUrl(live.coverUrl))live.coverUrl=b.coverUrl;
+      }
+    }
+  }
   if(!coreReady&&data.books?.length){
     const bootStarts={}, bootTrendsBooks={};
     for(const b of data.books){
@@ -3484,6 +3571,10 @@ function applyStartupData(data){
   }
   if(data.discovery){
     startupBooks=new Map(Object.entries(data.discovery.books||{}).map(([id,book])=>[id,{...book,id}]));
+    for(const [id,book] of Object.entries(data.discovery.books||{})){
+      if(book.introPreview)cardIntroPreviews.set(String(id),book.introPreview);
+      if(book.coverUrl&&isAllowedCoverUrl(book.coverUrl)&&!coverStore.has(String(id)))coverStore.set(String(id),book.coverUrl);
+    }
     for(const book of data.books||[]){
       if(!startupBooks.has(String(book.id)))startupBooks.set(String(book.id),book);
     }
@@ -3556,9 +3647,28 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
     if(mode==='search'&&el('sort').value==='hot')applyFilters({keepPage:true,preserveIfSame:true});
   });
 
+  const startCovers=()=>runSyncTask('covers',async()=>{
+    const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver,forceNetwork:onlyFailed});
+    const covMap=res.data||{};
+    for(const [bid,url] of Object.entries(covMap)){
+      if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
+    }
+    for(const book of source?.books||[]){
+      const u=covMap[book.id];
+      if(isAllowedCoverUrl(u))book.coverUrl=u;
+    }
+    for(const [bid,book] of extraById){
+      const u=covMap[bid];
+      if(isAllowedCoverUrl(u)&&!isAllowedCoverUrl(book.coverUrl))book.coverUrl=u;
+    }
+    cachedVers.covers=ver||cachedVers.core||'loaded';
+    refreshViewAfter('all');
+  });
+
   const wave1=[], queued=new Set();
   if((mode==='sweep'||mode==='debut'||priorityMode==='radar')&&need('radar')){wave1.push(startRadar());queued.add('radar');}
   if(need('core')){wave1.push(startCore());queued.add('core');}
+  if(need('covers')&&(!coreReady||source?.separateCovers!==false)){wave1.push(startCovers());queued.add('covers');}
   if(need('hot')){wave1.push(startHot());queued.add('hot');}
   if(need('dates')){wave1.push(startDates());queued.add('dates');}
   if(((mode==='rank'&&mold===8)||priorityMode==='trends')&&need('trends')){wave1.push(startTrends());queued.add('trends');}
@@ -3567,20 +3677,8 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   const wave2=[];
   if(!queued.has('trends')&&need('trends'))wave2.push(startTrends());
   if(!queued.has('radar')&&need('radar'))wave2.push(startRadar());
+  if(!queued.has('covers')&&need('covers')&&coreReady&&source?.separateCovers!==false)wave2.push(startCovers());
   if(wave2.length)await Promise.allSettled(wave2);
-
-  const coverVer=cachedVers.core;
-  if(coreReady&&source.separateCovers&&cachedVers.covers!==coverVer&&(!onlyFailed||failedTasks.has('covers'))){
-    runSyncTask('covers',async()=>{
-      const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,retries:1,ver:coverVer,forceNetwork:onlyFailed});
-      if(cachedVers.core!==coverVer)return;
-      for(const book of source.books){
-        if(res.data[book.id])book.coverUrl=res.data[book.id];
-      }
-      cachedVers.covers=coverVer;
-      refreshViewAfter('all');
-    });
-  }
 }
 
 async function initBackgroundSync(bootP){

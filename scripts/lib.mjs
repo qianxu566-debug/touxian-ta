@@ -92,7 +92,7 @@ export function parseCount(text) {
   return Math.round(Number(m[1]) * mult);
 }
 
-const IMAGE_HOSTS = ['byteimg.com', 'fqnovelpic.com', 'fanqiesdkpic.com', 'bytecdn.cn', 'toutiaoimg.com'];
+const IMAGE_HOSTS = ['byteimg.com', 'fqnovelpic.com', 'bytecdn.cn', 'toutiaoimg.com'];
 
 export function sanitizeImageUrl(raw) {
   if (typeof raw !== 'string' || !raw.trim()) return '';
@@ -122,13 +122,16 @@ export function urlExpiresMs(url) {
 
 export function bestCoverExpiryMs(book) {
   return Math.max(
-    urlExpiresMs(book.longCoverUrl),
-    urlExpiresMs(book.freshCoverUrl),
-    urlExpiresMs(book.coverUrl)
+    sanitizeImageUrl(book.longCoverUrl) ? urlExpiresMs(book.longCoverUrl) : 0,
+    sanitizeImageUrl(book.freshCoverUrl) ? urlExpiresMs(book.freshCoverUrl) : 0,
+    sanitizeImageUrl(book.coverUrl) ? urlExpiresMs(book.coverUrl) : 0
   );
 }
 
 export function updateCoverUrl(book, rawUrl, now = Date.now()) {
+  if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) delete book.longCoverUrl;
+  if (book.freshCoverUrl && !sanitizeImageUrl(book.freshCoverUrl)) delete book.freshCoverUrl;
+  if (book.coverUrl && !sanitizeImageUrl(book.coverUrl)) delete book.coverUrl;
   const clean = sanitizeImageUrl(rawUrl);
   if (!clean) return false;
   const exp = urlExpiresMs(clean);

@@ -17,24 +17,30 @@ import {
 import { backfillScores } from '../backfill-scores.mjs';
 import { supplementCatalog } from '../verify-candidates.mjs';
 
-test('lib allows fanqiesdkpic.com covers and prioritizes 30-day longCoverUrl over 24h links', () => {
+test('lib rejects fanqiesdkpic.com covers, strips legacy ones, and prioritizes 7-day fqnovelpic.com over 24h links', () => {
   const now = Date.now();
   const exp24h = Math.floor((now + 24 * 3600 * 1000) / 1000);
+  const exp168h = Math.floor((now + 168 * 3600 * 1000) / 1000);
   const exp720h = Math.floor((now + 720 * 3600 * 1000) / 1000);
   const sdkUrl = `https://p3-fanqiesdk-sign.fanqiesdkpic.com/novel-pic/abc~tplv-resize:225:0.webp?x-expires=${exp720h}`;
-  const webUrl = `https://p6-novel-sign.byteimg.com/novel-pic/abc.image?x-expires=${exp24h}`;
+  const webLongUrl = `https://p3-reading-sign.fqnovelpic.com/novel-pic/abc.image?x-expires=${exp168h}`;
+  const webShortUrl = `https://p6-novel-sign.byteimg.com/novel-pic/abc.image?x-expires=${exp24h}`;
 
-  assert.equal(sanitizeImageUrl(sdkUrl), sdkUrl);
+  assert.equal(sanitizeImageUrl(sdkUrl), '');
+  assert.equal(sanitizeImageUrl(webLongUrl), webLongUrl);
+  assert.equal(sanitizeImageUrl(webShortUrl), webShortUrl);
   assert.equal(sanitizeImageUrl('https://evil.example.com/pic.jpg'), '');
 
-  const book = { id: '7000000000000000001' };
-  assert.equal(updateCoverUrl(book, webUrl, now), true);
-  assert.equal(book.freshCoverUrl, webUrl);
-  assert.equal(book.longCoverUrl, undefined);
+  const legacyBook = { id: '7000000000000000001', longCoverUrl: sdkUrl };
+  assert.equal(bestCoverExpiryMs(legacyBook), 0);
+  assert.equal(updateCoverUrl(legacyBook, webShortUrl, now), true);
+  assert.equal(legacyBook.longCoverUrl, undefined);
+  assert.equal(legacyBook.freshCoverUrl, webShortUrl);
+  assert.equal(bestCoverExpiryMs(legacyBook), exp24h * 1000);
 
-  assert.equal(updateCoverUrl(book, sdkUrl, now), true);
-  assert.equal(book.longCoverUrl, sdkUrl);
-  assert.equal(bestCoverExpiryMs(book), exp720h * 1000);
+  assert.equal(updateCoverUrl(legacyBook, webLongUrl, now), true);
+  assert.equal(legacyBook.longCoverUrl, webLongUrl);
+  assert.equal(bestCoverExpiryMs(legacyBook), exp168h * 1000);
 });
 
 test('observe.mjs skips exact rank pre-observed books while keeping incomplete, conflict, and expiring books', (t) => {
@@ -44,7 +50,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
   const date = cnDay();
   const now = Date.now();
   const iso = new Date(now).toISOString();
-  const exp7d = `https://p3-fanqiesdk-sign.fanqiesdkpic.com/cover7d.webp?x-expires=${Math.floor((now + 168 * 3600 * 1000) / 1000)}`;
+  const exp7d = `https://p3-reading-sign.fqnovelpic.com/cover7d.webp?x-expires=${Math.floor((now + 168 * 3600 * 1000) / 1000)}`;
   const exp6h = `https://p6-novel-sign.byteimg.com/cover6h.image?x-expires=${Math.floor((now + 6 * 3600 * 1000) / 1000)}`;
 
   const idSkip = '7000000000000000011';
@@ -156,25 +162,26 @@ globalThis.fetch = async (url) => {
   assert.equal(snap.rows[idNoChannel][1], 61000);
 });
 
-test('observe.mjs --covers-only upgrades to 30-day SDK covers without overwriting Web readers and falls back cleanly', (t) => {
+test('observe.mjs --covers-only scrubs legacy fanqiesdkpic.com covers and refreshes directly via Web book/info', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observe-covers-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const date = cnDay();
   const now = Date.now();
-  const exp1h = `https://p6-novel-sign.byteimg.com/old1h.image?x-expires=${Math.floor((now + 3600 * 1000) / 1000)}`;
   const exp720h = Math.floor((now + 720 * 3600 * 1000) / 1000);
+  const exp1h = `https://p6-novel-sign.byteimg.com/old1h.image?x-expires=${Math.floor((now + 3600 * 1000) / 1000)}`;
+  const expSdk = `https://p6-fanqiesdk-sign.fanqiesdkpic.com/legacy.webp?x-expires=${exp720h}`;
   const exp24h = Math.floor((now + 24 * 3600 * 1000) / 1000);
 
-  const idSdk = '7000000000000000021';
-  const idFallback = '7000000000000000022';
+  const idLegacySdk = '7000000000000000021';
+  const idExpiring = '7000000000000000022';
   const idConflict = '7000000000000000023';
 
   const catalog = path.join(dir, 'catalog.gz');
   writeGzJson(catalog, {
     books: [
-      { id: idSdk, title: 'SdkUpgrade', readers: 40000, freshCoverUrl: exp1h },
-      { id: idFallback, title: 'WebFallback', readers: 30000, freshCoverUrl: exp1h },
+      { id: idLegacySdk, title: 'LegacySdk', readers: 40000, longCoverUrl: expSdk },
+      { id: idExpiring, title: 'WebExpiring', readers: 30000, freshCoverUrl: exp1h },
       { id: idConflict, title: 'ConflictBook', readers: 25000, unavailDays: 1, freshCoverUrl: exp1h },
     ],
   });
@@ -191,19 +198,7 @@ import fs from 'node:fs';
 globalThis.fetch = async (url) => {
   const u = new URL(url);
   if (u.pathname.includes('/page/data/v1/')) {
-    const id = u.searchParams.get('book_id');
-    if (id === '${idSdk}') {
-      return Response.json({
-        code: 0,
-        data: {
-          read_count: 88888,
-          visibility_status: 1,
-          thumb_url: 'https://p6-fanqiesdk-sign.fanqiesdkpic.com/sdk.webp?x-expires=${exp720h}',
-          book_score: { average_score: '9.4', score_count: 1234 },
-        },
-      });
-    }
-    return Response.json({ code: 0, data: { visibility_status: 1 } });
+    throw new Error('SDK page/data/v1 must not be called during --covers-only: ' + url);
   }
   if (u.pathname.includes('/api/book/info')) {
     const id = u.searchParams.get('bookId');
@@ -224,30 +219,26 @@ globalThis.fetch = async (url) => {
   );
 
   const script = fileURLToPath(new URL('../observe.mjs', import.meta.url));
-  const out = execFileSync(
+  execFileSync(
     process.execPath,
     ['--import', pathToFileURL(mock).href, script, catalog, '--covers-only', '--max-minutes=1', '--delay=0'],
     { cwd: dir, encoding: 'utf8' }
   );
-  const summary = JSON.parse(out.trim().split(/\r?\n/).pop());
-  assert.equal(summary.sdkCoverUpgrades, 1);
 
   const infoIds = fs.readFileSync(infoCalls, 'utf8').trim().split(/\r?\n/).sort();
-  assert.deepEqual(infoIds, [idFallback, idConflict].sort());
+  assert.deepEqual(infoIds, [idLegacySdk, idExpiring, idConflict].sort());
 
   const updated = new Map(readGzJson(catalog).books.map((b) => [b.id, b]));
-  const bSdk = updated.get(idSdk);
-  assert.equal(bSdk.readers, 40000); // Web readers untouched!
-  assert.equal(bSdk.score, 9.4);
-  assert.equal(bSdk.scoreCount, 1234);
-  assert.match(bSdk.longCoverUrl, /fanqiesdkpic\.com/);
+  const bLegacy = updated.get(idLegacySdk);
+  assert.equal(bLegacy.longCoverUrl, undefined);
+  assert.match(bLegacy.freshCoverUrl, /byteimg\.com/);
 
-  const bFb = updated.get(idFallback);
+  const bFb = updated.get(idExpiring);
   assert.equal(bFb.readers, 31000);
   assert.match(bFb.freshCoverUrl, /byteimg\.com/);
 });
 
-test('backfillScores supports in-memory booksMap, Tier 4 cover renewal, and skips disk catalog write', async (t) => {
+test('backfillScores enriches in-memory booksMap scores without fanqiesdkpic covers or disk catalog writes', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scores-mem-'));
   const prevFetch = globalThis.fetch;
   const prevCwd = process.cwd();
@@ -263,27 +254,26 @@ test('backfillScores supports in-memory booksMap, Tier 4 cover renewal, and skip
   const exp720h = Math.floor((now + 720 * 3600 * 1000) / 1000);
   const exp24h = Math.floor((now + 24 * 3600 * 1000) / 1000);
   const metaFile = path.join(dir, 'book-dates.json.gz');
-  const idTier4 = '7000000000000000031';
+  const idScored = '7000000000000000031';
   const idTier1 = '7000000000000000032';
 
   writeGzJson(metaFile, {
-    [idTier4]: { score: 9.0, sc: 100, su: today },
+    [idScored]: { score: 9.0, sc: 100, su: today },
   });
 
   const booksMap = new Map([
-    [idTier4, { id: idTier4, readers: 12000, freshCoverUrl: `https://p6-novel-sign.byteimg.com/a.image?x-expires=${exp24h}` }],
-    [idTier1, { id: idTier1, readers: 15000 }],
+    [idScored, { id: idScored, readers: 12000, freshCoverUrl: `https://p6-novel-sign.byteimg.com/a.image?x-expires=${exp24h}` }],
+    [idTier1, { id: idTier1, readers: 15000, freshCoverUrl: `https://p6-novel-sign.byteimg.com/b.image?x-expires=${exp24h}` }],
   ]);
   const diskCatalogPath = path.join(dir, 'catalog.gz');
   const catalogObj = { books: [...booksMap.values()] };
 
-  globalThis.fetch = async (url) => {
-    const id = new URL(url).searchParams.get('book_id');
+  globalThis.fetch = async () => {
     return Response.json({
       code: 0,
       data: {
         read_count: 999999,
-        thumb_url: `https://p9-fanqiesdk-sign.fanqiesdkpic.com/${id}.webp?x-expires=${exp720h}`,
+        thumb_url: `https://p9-fanqiesdk-sign.fanqiesdkpic.com/sdk.webp?x-expires=${exp720h}`,
         book_score: { average_score: '9.5', score_count: 555 },
       },
     });
@@ -300,16 +290,16 @@ test('backfillScores supports in-memory booksMap, Tier 4 cover renewal, and skip
     delayMs: 0,
   });
 
-  assert.equal(summary.checked, 2);
-  assert.equal(summary.coversUpgraded, 2);
+  assert.equal(summary.checked, 1);
+  assert.equal(summary.coversUpgraded, 0);
   assert.equal(fs.existsSync(diskCatalogPath), false);
-  assert.equal(booksMap.get(idTier4).readers, 12000);
   assert.equal(booksMap.get(idTier1).readers, 15000);
   assert.equal(booksMap.get(idTier1).score, 9.5);
-  assert.match(booksMap.get(idTier4).longCoverUrl, /fanqiesdkpic\.com/);
+  assert.equal(booksMap.get(idTier1).longCoverUrl, undefined);
+  assert.match(booksMap.get(idTier1).freshCoverUrl, /byteimg\.com/);
 });
 
-test('supplementCatalog Stage A harvests 30-day SDK covers for existing catalog books without changing readers', async () => {
+test('supplementCatalog Stage A fills missing score without changing readers and ignores fanqiesdkpic.com thumb_url', async () => {
   const now = Date.parse('2026-12-03T06:00:00Z');
   const exp720h = Math.floor((now + 720 * 3600 * 1000) / 1000);
   const existingId = '7000000000000000041';
@@ -355,7 +345,7 @@ test('supplementCatalog Stage A harvests 30-day SDK covers for existing catalog 
   const existing = books.get(existingId);
   assert.equal(existing.readers, 22000);
   assert.equal(existing.score, 9.2);
-  assert.match(existing.longCoverUrl, /fanqiesdkpic\.com/);
+  assert.equal(existing.longCoverUrl, undefined);
 });
 
 test('fetchJson throws immediately on HTTP 444 without retrying', async (t) => {

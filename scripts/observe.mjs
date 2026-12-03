@@ -23,6 +23,7 @@ import {
   checkSdkVisibility,
   fetchJson,
   runPool,
+  sanitizeImageUrl,
   updateCoverUrl,
 } from './lib.mjs';
 import { backfillScores } from './backfill-scores.mjs';
@@ -47,6 +48,11 @@ const dayFile = path.join(daysDir, `${today}.json.gz`);
 
 const catalog = readGzJson(catalogPath);
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
+for (const book of books.values()) {
+  if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) delete book.longCoverUrl;
+  if (book.freshCoverUrl && !sanitizeImageUrl(book.freshCoverUrl)) delete book.freshCoverUrl;
+  if (book.coverUrl && !sanitizeImageUrl(book.coverUrl)) delete book.coverUrl;
+}
 
 // Gather today's rank IDs and exact rank batch snapshots so ranked books are pre-observed
 const extraRankIds = new Set();
@@ -185,10 +191,26 @@ if (conflictsOnly) {
     .sort((a, b) => (extraRankIds.has(String(b.id)) ? 1 : 0) - (extraRankIds.has(String(a.id)) ? 1 : 0) || (b.readers ?? 0) - (a.readers ?? 0))
     .map((b) => String(b.id));
 } else if (coversOnly) {
-  // Only refresh books whose best direct cover expires within 16 hours (skip quarantined)
-  queue = [...conflicts, ...catalog.books
+  // Only refresh books whose best valid Web cover expires within 16 hours (skip quarantined),
+  // prioritizing hot.json and ranked/board books first, then readers desc.
+  const hotPos = new Map();
+  if (fs.existsSync('data/hot.json')) {
+    try {
+      const hot = JSON.parse(fs.readFileSync('data/hot.json', 'utf8'));
+      (hot.ids || []).forEach((bid, idx) => hotPos.set(String(bid), idx));
+    } catch {}
+  }
+  const expiringIds = catalog.books
     .filter((b) => (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS && bestCoverExpiryMs(b) - now < COVER_REFRESH_WINDOW_MS)
-    .map((b) => String(b.id)).filter((id) => !priority.has(id))];
+    .sort((a, b) => {
+      const ia = String(a.id), ib = String(b.id);
+      const ha = hotPos.has(ia) ? hotPos.get(ia) : (extraRankIds.has(ia) ? 100000 : 1e9);
+      const hb = hotPos.has(ib) ? hotPos.get(ib) : (extraRankIds.has(ib) ? 100000 : 1e9);
+      return ha - hb || (b.readers ?? 0) - (a.readers ?? 0) || ia.localeCompare(ib);
+    })
+    .map((b) => String(b.id))
+    .filter((id) => !priority.has(id));
+  queue = [...conflicts, ...expiringIds];
 } else {
   const allTargets = [...new Set([...books.keys(), ...extraRankIds])];
   state.targetsCount = allTargets.length;
@@ -227,7 +249,6 @@ console.log(
 
 let done = 0;
 let ok = 0;
-let sdkCoverUpgrades = 0;
 let unavail = 0;
 let transientErrs = 0;
 let consecutiveErrs = 0;
@@ -260,30 +281,6 @@ async function markBookUnavailable(id) {
   return true;
 }
 
-const SDK_HOSTS = ['https://api.fanqiesdk.com', 'https://api-lf.fanqiesdk.com'];
-const MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
-
-async function fetchSdkCoverAndScore(id, idx) {
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const host = SDK_HOSTS[(idx + attempt) % SDK_HOSTS.length];
-    try {
-      const res = await fetch(
-        `${host}/api/novel/book/page/data/v1/?device_platform=android&aid=13&book_id=${encodeURIComponent(id)}`,
-        {
-          signal: AbortSignal.timeout(9000),
-          headers: { 'User-Agent': MOBILE_UA, Accept: 'application/json, text/plain, */*' },
-        }
-      );
-      if ([401, 403, 429].includes(res.status)) return { rateLimited: `HTTP ${res.status}` };
-      if (!res.ok) continue;
-      const json = await res.json();
-      if (json?.code === 0 && json.data) return { data: json.data };
-    } catch {}
-  }
-  return null;
-}
-
 const scoreBudgetMs = maxMs - 180_000;
 const runParallelScores = !coversOnly && !missingUpdate && !conflictsOnly && limit === 0 && scoreBudgetMs > 60_000;
 const scoresPromise = runParallelScores
@@ -305,51 +302,10 @@ const scoresPromise = runParallelScores
 await runPool(
   queue,
   effectiveConcurrency,
-  async (id, idx) => {
+  async (id) => {
     if (rateLimited || Date.now() - startTime > maxMs) return;
     await acquireSlot();
     if (rateLimited || Date.now() - startTime > maxMs) return;
-
-    if (coversOnly && !priority.has(id)) {
-      const sdkRes = await fetchSdkCoverAndScore(id, idx);
-      const payload = sdkRes?.data;
-      if (payload?.visibility_status === 0) {
-        applySdkUnavailable(id);
-        unavail++;
-        consecutiveErrs = 0;
-        done++;
-        return;
-      }
-      const book = books.get(id);
-      if (book && payload?.thumb_url && updateCoverUrl(book, payload.thumb_url, Date.now())) {
-        const bs = payload.book_score || {};
-        const avg = Number(bs.average_score);
-        if (Number.isFinite(avg) && avg > 0 && avg <= 10) {
-          book.score = Math.round(avg * 10) / 10;
-          const sc = Number(bs.score_count);
-          if (Number.isFinite(sc) && sc > 0) book.scoreCount = Math.trunc(sc);
-        }
-        ok++;
-        sdkCoverUpgrades++;
-        consecutiveErrs = 0;
-        if (adaptivePacing) {
-          cleanStreak++;
-          if (cleanStreak >= 500) {
-            cleanStreak = 0;
-            targetRps = Math.min(18, targetRps + 1);
-          }
-        }
-        done++;
-        if (done % 1000 === 0) {
-          const elapsed = Math.round((Date.now() - startTime) / 1000);
-          const rate = (done / Math.max(1, elapsed)).toFixed(1);
-          console.log(
-            `[observe] progress=${done}/${queue.length} ok=${ok} sdkCovers=${sdkCoverUpgrades} unavail=${unavail} err=${transientErrs} rate=${rate}/s`
-          );
-        }
-        return;
-      }
-    }
 
     try {
       const { data } = await fetchJson(
@@ -476,7 +432,6 @@ console.log(
     date: today,
     rankPreObserved,
     effectiveConcurrency,
-    sdkCoverUpgrades,
     done,
     ok,
     unavail,

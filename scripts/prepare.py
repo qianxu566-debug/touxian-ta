@@ -44,13 +44,27 @@ if out.resolve() != cwd:
     if Path('data/hot.json').exists():
         shutil.copyfile('data/hot.json', out / 'data/hot.json')
 
+ALLOWED_COVER_HOSTS = ('byteimg.com', 'fqnovelpic.com', 'bytecdn.cn', 'toutiaoimg.com')
+
+
+def is_allowed_cover_url(u):
+    if not isinstance(u, str) or not u.startswith('https://'):
+        return False
+    host = (urlparse.urlsplit(u).hostname or '').lower()
+    return any(host == h or host.endswith('.' + h) for h in ALLOWED_COVER_HOSTS)
+
+
+def safe_cover_url(u):
+    return u if is_allowed_cover_url(u) else ''
+
+
 # 0. Load catalog_map early so compact history snapshots can omit redundant strings
 def best_cover_url(book_obj, now_s):
     best_u = ''
     best_exp = 0
     for k in ('longCoverUrl', 'freshCoverUrl', 'coverUrl'):
         u = book_obj.get(k) or ''
-        if u.startswith('https://'):
+        if is_allowed_cover_url(u):
             qs = urlparse.parse_qs(urlparse.urlsplit(u).query)
             e = int(qs.get('x-expires', [str(int(now_s) + 86400)])[0])
             if e > now_s and e > best_exp:
@@ -185,7 +199,7 @@ for day_str in kept_rank_dates:
                     'title': r.get('title') or '',
                     'author': r.get('author') or '',
                     'intro': r.get('intro') or '',
-                    'coverUrl': r.get('coverUrl') or '',
+                    'coverUrl': safe_cover_url(r.get('coverUrl')),
                 }
                 if isinstance(r.get('lastUpdate'), int) and r['lastUpdate'] > 946684800:
                     c_row['lastUpdate'] = r['lastUpdate']
@@ -214,6 +228,8 @@ for day_str in kept_rank_dates:
             else:
                 sc_val, sc_cnt = resolve_score(bid, r)
                 b_copy = dict(r)
+                if 'coverUrl' in b_copy:
+                    b_copy['coverUrl'] = safe_cover_url(b_copy.get('coverUrl'))
                 if sc_val is not None:
                     b_copy['score'] = sc_val
                     if sc_cnt > 0:
@@ -556,7 +572,7 @@ for d_str in all_rank_dates:
                     'title': r.get('title') or '',
                     'author': r.get('author') or '',
                     'intro': r.get('intro') or '',
-                    'coverUrl': r.get('coverUrl') or '',
+                    'coverUrl': safe_cover_url(r.get('coverUrl')),
                     'readers': rc if isinstance(rc, int) else None,
                     'words': r.get('words') if isinstance(r.get('words'), int) else None,
                     'lastUpdate': r.get('lastUpdate') if isinstance(r.get('lastUpdate'), int) and r['lastUpdate'] > 946684800 else None,
@@ -573,7 +589,7 @@ for d_str in all_rank_dates:
                     m['author'] = r['author']
                 if r.get('intro'):
                     m['intro'] = r['intro']
-                if r.get('coverUrl'):
+                if is_allowed_cover_url(r.get('coverUrl')):
                     m['coverUrl'] = r['coverUrl']
                 if isinstance(rc, int) and rc >= 0:
                     m['readers'] = rc
@@ -647,7 +663,7 @@ for d_str in all_rank_dates:
                     'title': r.get('title') or '',
                     'author': r.get('author') or '',
                     'intro': r.get('intro') or '',
-                    'coverUrl': r.get('coverUrl') or '',
+                    'coverUrl': safe_cover_url(r.get('coverUrl')),
                     'readers': rc if isinstance(rc, int) else None,
                     'words': None,
                     'status': '',

@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { bestCoverExpiryMs, cnDay, readGzJson, writeGzJson, runPool, updateCoverUrl } from './lib.mjs';
+import { cnDay, readGzJson, writeGzJson, runPool } from './lib.mjs';
 
 const HOSTS = ['https://api.fanqiesdk.com', 'https://api-lf.fanqiesdk.com'];
 const MOBILE_UA =
@@ -86,35 +86,28 @@ export async function backfillScores({
     pushId(b.id);
   }
 
-  const nowMs = Date.now();
-  const COVER_ROLLING_WINDOW_MS = 5 * 86400 * 1000;
   const tier1 = []; // Never checked
   const tier2 = []; // Previously unrated, retry after >= 3 days
   const tier3 = []; // Previously rated, refresh after >= 14 days
-  const tier4 = []; // Cover expiring within 5 days (rolling 30-day cover renewal)
   for (const id of orderedIds) {
     const entry = meta[id];
-    const book = booksMap.get(id);
     if (!entry?.su) {
       tier1.push(id);
     } else if (entry.score == null) {
       if (daysBetween(entry.su, today) >= 3) tier2.push(id);
-      else if (book && bestCoverExpiryMs(book) - nowMs < COVER_ROLLING_WINDOW_MS) tier4.push(id);
     } else if (daysBetween(entry.su, today) >= 14) {
       tier3.push(id);
-    } else if (book && bestCoverExpiryMs(book) - nowMs < COVER_ROLLING_WINDOW_MS) {
-      tier4.push(id);
     }
   }
 
-  const queue = [...tier1, ...tier2, ...tier3, ...tier4].slice(0, limit);
+  const queue = [...tier1, ...tier2, ...tier3].slice(0, limit);
   console.log(
-    `[scores] meta=${Object.keys(meta).length} tier1=${tier1.length} tier2=${tier2.length} tier3=${tier3.length} tier4=${tier4.length} queue=${queue.length}`
+    `[scores] meta=${Object.keys(meta).length} tier1=${tier1.length} tier2=${tier2.length} tier3=${tier3.length} queue=${queue.length}`
   );
 
   let checked = 0;
   let withScore = 0;
-  let coversUpgraded = 0;
+  const coversUpgraded = 0;
   let errs = 0;
   let consecutiveErrs = 0;
   let rateLimited = '';
@@ -188,10 +181,6 @@ export async function backfillScores({
           book.scoreCount = sc;
           catalogDirty = true;
         }
-      }
-      if (book && payload.thumb_url && updateCoverUrl(book, payload.thumb_url, Date.now())) {
-        coversUpgraded++;
-        catalogDirty = true;
       }
 
       if (checked % 400 === 0) {
