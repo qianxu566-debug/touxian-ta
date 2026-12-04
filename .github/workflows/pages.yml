@@ -121,8 +121,11 @@ jobs:
           fi
       - name: 编译静态站与紧凑趋势索引
         if: steps.guard.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          python3 scripts/prepare.py _site catalog.gz
+          gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
+          python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
           python3 - <<'PY'
           import gzip, json
           from pathlib import Path
