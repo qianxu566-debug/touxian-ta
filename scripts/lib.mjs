@@ -120,6 +120,16 @@ export function urlExpiresMs(url) {
   }
 }
 
+export function coverAssetKey(url) {
+  if (!url) return '';
+  try {
+    const u = new URL(url);
+    return u.pathname.split('~')[0] || '';
+  } catch {
+    return '';
+  }
+}
+
 export function bestCoverExpiryMs(book) {
   return Math.max(
     sanitizeImageUrl(book.longCoverUrl) ? urlExpiresMs(book.longCoverUrl) : 0,
@@ -136,12 +146,25 @@ export function updateCoverUrl(book, rawUrl, now = Date.now()) {
   if (!clean) return false;
   const exp = urlExpiresMs(clean);
   if (exp <= now) return false;
-  // Store >3d links in longCoverUrl; store 24h links in freshCoverUrl if longer than existing
+  // Keep valid >3d links stable while >72h remains on the same cover asset to preserve browser image & cover cache
   if (exp - now > 3 * 86400 * 1000) {
-    if (exp > urlExpiresMs(book.longCoverUrl)) {
-      book.longCoverUrl = clean;
-      return true;
+    const existingValid = sanitizeImageUrl(book.longCoverUrl);
+    if (existingValid) {
+      const oldExp = urlExpiresMs(existingValid);
+      const oldAsset = coverAssetKey(existingValid);
+      const newAsset = coverAssetKey(clean);
+      const sameAsset = Boolean(oldAsset) && oldAsset === newAsset;
+      if (oldExp - now > 72 * 3600 * 1000 && sameAsset) {
+        return false;
+      }
+      if (exp > oldExp || !sameAsset) {
+        book.longCoverUrl = clean;
+        return true;
+      }
+      return false;
     }
+    book.longCoverUrl = clean;
+    return true;
   } else if (exp > urlExpiresMs(book.freshCoverUrl)) {
     book.freshCoverUrl = clean;
     return true;
@@ -264,7 +287,8 @@ export async function fetchJson(url, { timeoutMs = 15000, retries = 2 } = {}) {
     } catch (e) {
       lastErr = e;
       if (e.rateLimited || e.status === 404 || e.status === 444 || attempt === retries) throw e;
-      await sleep(500 * (attempt + 1));
+      const baseWait = String(e.message || '').includes('空响应') ? 1500 : 500;
+      await sleep(baseWait * (attempt + 1));
     }
   }
   throw lastErr;

@@ -44,6 +44,7 @@ const initialCount = books.size;
 
 let rateLimited = '';
 let consecutiveErrors = 0;
+let catalogMutated = false;
 
 function absorbBook(row) {
   if (!row || !/^\d+$/.test(String(row.id)) || !row.title) return false;
@@ -309,33 +310,39 @@ async function fetchRanksAndBoards() {
 
           if ((readers ?? 0) >= MIN_READERS || books.has(id)) {
             const hadBook = books.has(id);
-            const added = absorbBook({
-              id,
-              title,
-              author,
-              intro,
-              readers,
-              words,
-              ...(lastUpdate ? { lastUpdate } : {}),
-              status,
-              primary: [job.category],
-              channel: job.gender === '1' ? '男频' : '女频',
-              coverUrl,
-              rankInfo: pos <= 30 ? `${job.category}${job.mold === 2 ? '阅读榜' : '新书榜'} · 第${pos}名 · ${today}` : undefined,
-              observed: entry.observed,
-            });
-            if (hadBook && books.has(id)) {
-              applyExactRankObservation(books.get(id), {
+            if (ranksOnly && hadBook) {
+              const existingBook = books.get(id);
+              if (coverUrl && updateCoverUrl(existingBook, coverUrl, Date.now())) catalogMutated = true;
+            } else {
+              const added = absorbBook({
+                id,
+                title,
+                author,
+                intro,
                 readers,
                 words,
-                lastUpdate,
+                ...(lastUpdate ? { lastUpdate } : {}),
                 status,
+                primary: [job.category],
+                channel: job.gender === '1' ? '男频' : '女频',
                 coverUrl,
+                rankInfo: pos <= 30 ? `${job.category}${job.mold === 2 ? '阅读榜' : '新书榜'} · 第${pos}名 · ${today}` : undefined,
                 observed: entry.observed,
-                now: Date.now(),
               });
+              if (added || !ranksOnly) catalogMutated = true;
+              if (hadBook && books.has(id)) {
+                applyExactRankObservation(books.get(id), {
+                  readers,
+                  words,
+                  lastUpdate,
+                  status,
+                  coverUrl,
+                  observed: entry.observed,
+                  now: Date.now(),
+                });
+              }
+              if (added) rankNewBooks++;
             }
-            if (added) rankNewBooks++;
           }
         }
         entry.rows = rows;
@@ -371,18 +378,24 @@ async function fetchRanksAndBoards() {
           const coverUrl = sanitizeImageUrl(b.thumb_url);
           const primary = [b.category].filter(Boolean);
           if ((readers ?? 0) >= MIN_READERS || books.has(b.book_id)) {
-            absorbBook({
-              id: b.book_id,
-              title: b.book_name,
-              author: b.author,
-              intro: b.abstract,
-              readers,
-              score,
-              coverUrl,
-              primary,
-              tags: [],
-              observed,
-            });
+            const hadBook = books.has(b.book_id);
+            if (ranksOnly && hadBook) {
+              if (coverUrl && updateCoverUrl(books.get(b.book_id), coverUrl, Date.now())) catalogMutated = true;
+            } else {
+              const added = absorbBook({
+                id: b.book_id,
+                title: b.book_name,
+                author: b.author,
+                intro: b.abstract,
+                readers,
+                score,
+                coverUrl,
+                primary,
+                tags: [],
+                observed,
+              });
+              if (added || !ranksOnly) catalogMutated = true;
+            }
           }
           return {
             id: b.book_id,
@@ -435,20 +448,25 @@ async function fetchRanksAndBoards() {
             const statusStr = ({ '0': '已完结', '1': '连载中' })[String(b.creation_status)] || '';
             const isExisting = books.has(b.book_id);
             if ((readers ?? 0) >= MIN_READERS || isExisting) {
-              absorbBook({
-                id: b.book_id,
-                title: b.book_name,
-                author: b.author,
-                intro: b.abstract,
-                ...(!isExisting && readers != null ? { readers } : {}),
-                ...(statusStr ? { status: statusStr } : {}),
-                score,
-                coverUrl,
-                primary: [],
-                tags,
-                channel: chName,
-                observed,
-              });
+              if (ranksOnly && isExisting) {
+                if (coverUrl && updateCoverUrl(books.get(b.book_id), coverUrl, Date.now())) catalogMutated = true;
+              } else {
+                const added = absorbBook({
+                  id: b.book_id,
+                  title: b.book_name,
+                  author: b.author,
+                  intro: b.abstract,
+                  ...(!isExisting && readers != null ? { readers } : {}),
+                  ...(statusStr ? { status: statusStr } : {}),
+                  score,
+                  coverUrl,
+                  primary: [],
+                  tags,
+                  channel: chName,
+                  observed,
+                });
+                if (added || !ranksOnly) catalogMutated = true;
+              }
             }
             const existing = byId.get(b.book_id);
             if (existing) {
@@ -494,11 +512,12 @@ async function watermarkCrawl(taxonomy) {
     nameGenders.get(s.name).add(s.gender);
   }
 
-  // Build slices: every official category x (ongoing=1, finished=0, all=-1)
+  // Build slices: official categories x (deep: ongoing/finished/all, daily: ongoing/finished)
+  const statuses = isDeep ? [1, 0, -1] : [1, 0];
   const slices = [];
   for (const s of taxonomy) {
     const exclusive = nameGenders.get(s.name).size === 1;
-    for (const status of [1, 0, -1]) {
+    for (const status of statuses) {
       slices.push({ ...s, status, exclusive });
     }
   }
@@ -511,7 +530,7 @@ async function watermarkCrawl(taxonomy) {
 
   await runPool(
     slices,
-    6,
+    3,
     async (slice) => {
       if (rateLimited || Date.now() - startTime > maxMs) return;
       let belowStreak = 0;
@@ -521,7 +540,7 @@ async function watermarkCrawl(taxonomy) {
 
       for (let pg = 0; pg < maxPagesPerSlice; pg++) {
         if (rateLimited || Date.now() - startTime > maxMs) break;
-        await sleep(120);
+        await sleep(220);
         try {
           const q = new URLSearchParams({
             page_count: 18,
@@ -608,6 +627,9 @@ async function watermarkCrawl(taxonomy) {
           if (e.rateLimited) {
             rateLimited = e.message;
             break;
+          }
+          if (String(e.message || '').includes('空响应')) {
+            await sleep(4000);
           }
           consecutiveErrors++;
           sliceErrors++;
@@ -753,15 +775,25 @@ const hotIds = await fetchHotOrder();
 await fetchRanksAndBoards();
 if (!ranksOnly && !coverageOnly && !rateLimited) {
   await sweepLongCovers();
-}
-if (!ranksOnly && !rateLimited && !process.argv.includes('--skip-coverage')) {
-  const supplementStart = Date.now();
-  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy);
-  if (supplement.rateLimited) rateLimited = '补漏请求触发上游限流';
-  maxMs += Date.now() - supplementStart;
+  catalogMutated = true;
 }
 if (!ranksOnly && !coverageOnly && !rateLimited) {
   await watermarkCrawl(taxonomy);
+  catalogMutated = true;
+}
+if (!ranksOnly && !rateLimited && !process.argv.includes('--skip-coverage')) {
+  const supplementStart = Date.now();
+  const supplementLimits = isDeep
+    ? { sdkPageLimit: 240, deepPageLimit: 160, midrangePageLimit: 160, pageLimit: 560, delayMs: 220 }
+    : { sdkPageLimit: 120, deepPageLimit: 50, midrangePageLimit: 50, pageLimit: 220, delayMs: 220 };
+  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits: supplementLimits });
+  if (supplement.rateLimited) rateLimited = '补漏请求触发上游限流';
+  maxMs += Date.now() - supplementStart;
+  catalogMutated = true;
+}
+if (isDeep && !rateLimited) {
+  catalog.lastDeepDay = today;
+  catalogMutated = true;
 }
 
 // Save catalog sorted by readers desc, keeping >= MIN_READERS
@@ -769,19 +801,23 @@ const kept = [...books.values()]
   .filter((b) => Number.isFinite(b.readers) && b.readers >= MIN_READERS)
   .sort((a, b) => (b.readers ?? -1) - (a.readers ?? -1) || String(a.id).localeCompare(String(b.id)));
 
-catalog.books = kept;
-catalog.coverage = taxonomy.map((s) => ({
-  category: s.name,
-  channel: s.channel,
-  kind: '主分类',
-}));
-catalog.updated = new Date().toISOString();
-writeGzJson(catalogPath, catalog);
+const shouldWriteCatalog = !ranksOnly || catalogMutated || kept.length !== initialCount;
+if (shouldWriteCatalog) {
+  catalog.books = kept;
+  catalog.coverage = taxonomy.map((s) => ({
+    category: s.name,
+    channel: s.channel,
+    kind: '主分类',
+  }));
+  catalog.updated = new Date().toISOString();
+  writeGzJson(catalogPath, catalog);
+}
 
 const ge10k = kept.filter((b) => b.readers >= 10000).length;
 console.log(
   JSON.stringify({
     mode: ranksOnly ? 'ranks-only' : isDeep ? 'deep' : 'daily',
+    catalogMutated: shouldWriteCatalog,
     before: initialCount,
     after: kept.length,
     ge10k,

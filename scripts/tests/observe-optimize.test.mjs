@@ -8,6 +8,7 @@ import test from 'node:test';
 import {
   bestCoverExpiryMs,
   cnDay,
+  coverAssetKey,
   fetchJson,
   readGzJson,
   sanitizeImageUrl,
@@ -16,6 +17,7 @@ import {
 } from '../lib.mjs';
 import { backfillScores } from '../backfill-scores.mjs';
 import { supplementCatalog } from '../verify-candidates.mjs';
+import { evaluateRunNeeded } from '../check-run-needed.mjs';
 
 test('lib rejects fanqiesdkpic.com covers, strips legacy ones, and prioritizes 7-day fqnovelpic.com over 24h links', () => {
   const now = Date.now();
@@ -364,4 +366,120 @@ test('fetchJson throws immediately on HTTP 444 without retrying', async (t) => {
     (err) => err.status === 444
   );
   assert.equal(calls, 1);
+});
+
+test('updateCoverUrl keeps 7-day fqnovelpic URL stable while >72h remains on same asset and updates when <72h or asset changes', () => {
+  const now = Date.now();
+  const exp96h = Math.floor((now + 96 * 3600 * 1000) / 1000);
+  const exp168h = Math.floor((now + 168 * 3600 * 1000) / 1000);
+  const exp48h = Math.floor((now + 48 * 3600 * 1000) / 1000);
+
+  const uSameOld = `https://p3-reading-sign.fqnovelpic.com/novel-pic/assetA~tplv-a.webp?x-expires=${exp96h}`;
+  const uSameNewSig = `https://p9-reading-sign.fqnovelpic.com/novel-pic/assetA~tplv-b.webp?x-expires=${exp168h}`;
+  const uDiffAsset = `https://p3-reading-sign.fqnovelpic.com/novel-pic/assetB~tplv-a.webp?x-expires=${exp168h}`;
+  const uExpiring = `https://p3-reading-sign.fqnovelpic.com/novel-pic/assetA~tplv-a.webp?x-expires=${exp48h}`;
+
+  assert.equal(coverAssetKey(uSameOld), '/novel-pic/assetA');
+  assert.equal(coverAssetKey(uSameNewSig), '/novel-pic/assetA');
+
+  const book = { id: '7000000000000000051', longCoverUrl: uSameOld };
+  assert.equal(updateCoverUrl(book, uSameNewSig, now), false);
+  assert.equal(book.longCoverUrl, uSameOld);
+
+  // Author changed cover asset -> updates immediately even when >72h remained
+  assert.equal(updateCoverUrl(book, uDiffAsset, now), true);
+  assert.equal(book.longCoverUrl, uDiffAsset);
+
+  // When remaining TTL is <=72h on same asset, fresher >3d URL updates
+  const bookLowTtl = { id: '7000000000000000052', longCoverUrl: uExpiring };
+  assert.equal(updateCoverUrl(bookLowTtl, uSameNewSig, now), true);
+  assert.equal(bookLowTtl.longCoverUrl, uSameNewSig);
+});
+
+test('observe.mjs --covers-only uses 13.5h window and avoids rewriting catalog.updated when queue is empty', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observe-window-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.now();
+  const originalUpdated = '2026-12-01T00:00:00.000Z';
+  const exp15h = `https://p6-novel-sign.byteimg.com/ok15h.image?x-expires=${Math.floor((now + 15 * 3600 * 1000) / 1000)}`;
+  const catalog = path.join(dir, 'catalog.gz');
+  writeGzJson(catalog, {
+    updated: originalUpdated,
+    books: [{ id: '7000000000000000061', title: 'Healthy15h', readers: 20000, freshCoverUrl: exp15h }],
+  });
+
+  const mock = path.join(dir, 'mock-noop.mjs');
+  fs.writeFileSync(
+    mock,
+    `globalThis.fetch = async (url) => { throw new Error('unexpected fetch: ' + url); };`
+  );
+  const script = fileURLToPath(new URL('../observe.mjs', import.meta.url));
+  const out = execFileSync(
+    process.execPath,
+    ['--import', pathToFileURL(mock).href, script, catalog, '--covers-only', '--max-minutes=1', '--delay=0'],
+    { cwd: dir, encoding: 'utf8' }
+  );
+  const summary = JSON.parse(out.trim().split(/\r?\n/).pop());
+  assert.equal(summary.done, 0);
+  assert.equal(summary.catalogChanged, false);
+  assert.equal(readGzJson(catalog).updated, originalUpdated);
+});
+
+test('evaluateRunNeeded enforces idempotent daily/deep schedule checks cleanly', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-needed-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const now = Date.parse('2026-12-04T02:23:00Z'); // 10:23 CST -> today = 2026-12-04
+  const today = cnDay(now);
+  const exp18h = `https://p6-novel-sign.byteimg.com/cov.image?x-expires=${Math.floor((now + 18 * 3600 * 1000) / 1000)}`;
+  const exp6h = `https://p6-novel-sign.byteimg.com/cov-exp.image?x-expires=${Math.floor((now + 6 * 3600 * 1000) / 1000)}`;
+
+  const books = Array.from({ length: 10 }, (_, i) => ({
+    id: `700000000000000010${i}`,
+    readers: 15000 + i,
+    freshCoverUrl: exp18h,
+  }));
+  const catalogPath = path.join(dir, 'catalog.gz');
+  writeGzJson(catalogPath, { books });
+
+  const daysDir = path.join(dir, 'data', 'days');
+  const histDir = path.join(dir, 'history');
+  const completeRows = Object.fromEntries(books.map((b) => [b.id, [Math.floor(now / 1000), b.readers, 100000]]));
+  writeGzJson(path.join(daysDir, `${today}.json.gz`), { date: today, rows: completeRows });
+  writeGzJson(path.join(histDir, `${today}.json.gz`), {
+    date: today,
+    scopes: Array.from({ length: 75 }, (_, i) => ({ ok: true, key: `1/${i}/2`, rows: [{ id: books[0].id }] })),
+  });
+
+  // 1. All complete -> schedule+daily skips
+  const resComplete = evaluateRunNeeded({ catalogPath, event: 'schedule', mode: 'daily', daysDir, historyDir: histDir, now });
+  assert.equal(resComplete.skip, true);
+  assert.equal(resComplete.reason, 'daily-complete');
+
+  // 2. Manual dispatch never skips
+  const resManual = evaluateRunNeeded({ catalogPath, event: 'workflow_dispatch', mode: 'daily', daysDir, historyDir: histDir, now });
+  assert.equal(resManual.skip, false);
+
+  // 3. Deep mode skips only if lastDeepDay === today
+  const resDeep = evaluateRunNeeded({ catalogPath, event: 'schedule', mode: 'deep', daysDir, historyDir: histDir, now });
+  assert.equal(resDeep.skip, false);
+  writeGzJson(catalogPath, { lastDeepDay: today, books });
+  const resDeepDone = evaluateRunNeeded({ catalogPath, event: 'schedule', mode: 'deep', daysDir, historyDir: histDir, now });
+  assert.equal(resDeepDone.skip, true);
+
+  // 4. Expiring covers prevent skip even if snapshots exist
+  const expiringBooks = books.map((b) => ({ ...b, freshCoverUrl: exp6h }));
+  writeGzJson(catalogPath, { books: expiringBooks });
+  const resExp = evaluateRunNeeded({
+    catalogPath,
+    event: 'schedule',
+    mode: 'daily',
+    daysDir,
+    historyDir: histDir,
+    now,
+    maxExpiringCovers: 5,
+  });
+  assert.equal(resExp.skip, false);
+  assert.match(resExp.reason, /covers-expiring/);
 });

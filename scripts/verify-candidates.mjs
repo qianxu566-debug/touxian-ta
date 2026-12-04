@@ -383,9 +383,10 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   }
 
   // Stage B: Web Library deep rotation crawl (all slices, stops at 8,000-reader waterline).
+  let webEmptyStreak = 0;
   if (slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit) {
     const start = (state.sliceOffset ?? 0) % slices.length;
-    for (let i = 0; i < slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit; i++) {
+    for (let i = 0; i < slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit && webEmptyStreak < 5; i++) {
       const slice = slices[(start + i) % slices.length];
       const { gender, cid, status, key } = slice;
       state.sliceOffset = (start + i + 1) % slices.length;
@@ -399,7 +400,8 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         (state.deepBySlice[key] ?? 0) < lim.deepSliceLimit &&
           available() &&
           state.pages < lim.pageLimit &&
-          state.deepPages < lim.deepPageLimit;
+          state.deepPages < lim.deepPageLimit &&
+          webEmptyStreak < 5;
         count++, page++
       ) {
         const query = new URLSearchParams({
@@ -411,6 +413,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         state.deepBySlice[key] = (state.deepBySlice[key] ?? 0) + 1;
         try {
           const res = await get(`https://fanqienovel.com/api/author/library/book_list/v0/?${query}`, 'rotation', key);
+          webEmptyStreak = 0;
           const parsed = parseListResponse(res, state, key, page);
           if (!parsed.ok) {
             if (parsed.reason === 'empty' && count > 0 && parsed.hasMore === false && page > 0) {
@@ -443,6 +446,16 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
           Object.assign(cursor, { next: page + 1, signature: parsed.signature });
         } catch (e) {
           console.log(`[supplement] slice=${key} page=${page} ${e.message}`);
+          if (String(e.message || '').includes('空响应')) {
+            webEmptyStreak++;
+            if (webEmptyStreak >= 5) {
+              console.log('[supplement] web list empty-body streak -> stop web rotation early');
+              break;
+            }
+            await sleep(3000);
+          } else {
+            webEmptyStreak = 0;
+          }
           break;
         }
       }
@@ -453,9 +466,9 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   await verifyDueCandidates();
 
   // Stage C: Midrange rescan (Pages 4..deepest due >= 7d, round-robin across all slices).
-  if (slices.length && getDueIds().length === 0) {
+  if (slices.length && getDueIds().length === 0 && webEmptyStreak < 5) {
     const skippedInRun = new Set();
-    while (available() && state.pages < lim.pageLimit && state.midrangePages < lim.midrangePageLimit) {
+    while (available() && state.pages < lim.pageLimit && state.midrangePages < lim.midrangePageLimit && webEmptyStreak < 5) {
       const dueNow = getDueIds().length;
       if (state.checks + dueNow >= lim.checkLimit) break;
       if (dueNow > 0 && clock() + Math.min(60_000, dueNow * 1000 + 2000) >= deadline) break;
@@ -484,6 +497,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       state.midrangePages++;
       try {
         const res = await get(`https://fanqienovel.com/api/author/library/book_list/v0/?${query}`, 'midrange', key);
+        webEmptyStreak = 0;
         const parsed = parseListResponse(res, state, key, page);
         if (!parsed.ok) {
           console.log(`[supplement-midrange] slice=${key} page=${page} skipped=${parsed.reason}`);
@@ -505,6 +519,17 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         if (e.rateLimited) {
           state.midrangeOffset = idx;
           break;
+        }
+        if (String(e.message || '').includes('空响应')) {
+          webEmptyStreak++;
+          if (webEmptyStreak >= 5) {
+            console.log('[supplement-midrange] web list empty-body streak -> stop midrange early');
+            state.midrangeOffset = idx;
+            break;
+          }
+          await sleep(3000);
+        } else {
+          webEmptyStreak = 0;
         }
         skippedInRun.add(`${key}#${page}`);
         state.midrangeOffset = (idx + 1) % slices.length;

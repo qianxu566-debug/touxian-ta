@@ -48,10 +48,20 @@ const dayFile = path.join(daysDir, `${today}.json.gz`);
 
 const catalog = readGzJson(catalogPath);
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
+let scrubbedAny = false;
 for (const book of books.values()) {
-  if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) delete book.longCoverUrl;
-  if (book.freshCoverUrl && !sanitizeImageUrl(book.freshCoverUrl)) delete book.freshCoverUrl;
-  if (book.coverUrl && !sanitizeImageUrl(book.coverUrl)) delete book.coverUrl;
+  if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) {
+    delete book.longCoverUrl;
+    scrubbedAny = true;
+  }
+  if (book.freshCoverUrl && !sanitizeImageUrl(book.freshCoverUrl)) {
+    delete book.freshCoverUrl;
+    scrubbedAny = true;
+  }
+  if (book.coverUrl && !sanitizeImageUrl(book.coverUrl)) {
+    delete book.coverUrl;
+    scrubbedAny = true;
+  }
 }
 
 // Gather today's rank IDs and exact rank batch snapshots so ranked books are pre-observed
@@ -130,7 +140,8 @@ const conflicts = [...extraRankIds].filter((id) => books.has(id) &&
   books.get(id).detailVerifiedDay !== today);
 const priority = new Set(conflicts);
 const now = Date.now();
-const COVER_REFRESH_WINDOW_MS = 16 * 3600 * 1000;
+const coverWindowHours = argNum('--window-hours=', 13.5);
+const COVER_REFRESH_WINDOW_MS = coverWindowHours * 3600 * 1000;
 
 let rankPreObserved = 0;
 if (!coversOnly && !conflictsOnly && !missingUpdate && state) {
@@ -417,9 +428,12 @@ const updatedBooks = [...books.values()]
   })
   .sort((a, b) => (b.readers ?? -1) - (a.readers ?? -1) || String(a.id).localeCompare(String(b.id)));
 const quarantined = updatedBooks.filter((b) => (b.unavailDays || 0) >= UNAVAIL_HIDE_DAYS).length;
-catalog.books = updatedBooks;
-catalog.updated = new Date().toISOString();
-writeGzJson(catalogPath, catalog);
+const catalogChanged = !coversOnly || done > 0 || purged > 0 || scrubbedAny || updatedBooks.length !== books.size;
+if (catalogChanged) {
+  catalog.books = updatedBooks;
+  catalog.updated = new Date().toISOString();
+  writeGzJson(catalogPath, catalog);
+}
 
 const nowEnd = Date.now();
 const validCovers = updatedBooks.filter((b) => bestCoverExpiryMs(b) > nowEnd).length;
@@ -430,6 +444,8 @@ console.log(
   JSON.stringify({
     mode: coversOnly ? 'covers-only' : 'daily',
     date: today,
+    coverWindowHours,
+    catalogChanged,
     rankPreObserved,
     effectiveConcurrency,
     done,

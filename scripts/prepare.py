@@ -58,6 +58,15 @@ def safe_cover_url(u):
     return u if is_allowed_cover_url(u) else ''
 
 
+def sha10(raw: bytes) -> str:
+    return hashlib.sha1(raw).hexdigest()[:10]
+
+
+def intro_preview(intro):
+    text = (intro or '').strip()
+    return text[:112].rstrip() + '…' if len(text) > 112 else text
+
+
 # 0. Load catalog_map early so compact history snapshots can omit redundant strings
 def best_cover_url(book_obj, now_s):
     best_u = ''
@@ -105,13 +114,13 @@ slim_book_dates = {
     for bid, v in book_dates.items()
     if isinstance(v, dict) and v.get('start')
 }
-(out / 'data' / 'book-dates.json.gz').write_bytes(
-    gzip.compress(
-        json.dumps(slim_book_dates, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
-        compresslevel=6,
-        mtime=0,
-    )
+dates_gz = gzip.compress(
+    json.dumps(slim_book_dates, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
 )
+(out / 'data' / 'book-dates.json.gz').write_bytes(dates_gz)
+dates_ver = sha10(dates_gz)
 
 
 def resolve_score(bid, b_obj=None):
@@ -381,9 +390,10 @@ if latest_date:
             if isinstance(_wn, int) and _wn > 0:
                 word_series_map.setdefault(bid, []).append([idx, _wn])
 
-    all_ids = set(obs_now.keys()) | set(series_map.keys())
+    all_ids = sorted(set(obs_now.keys()) | set(series_map.keys()))
     if catalog_ids:
-        all_ids &= (catalog_ids | set(obs_now.keys()))
+        valid_id_set = catalog_ids | set(obs_now.keys())
+        all_ids = [bid for bid in all_ids if bid in valid_id_set]
 
     for bid in all_ids:
         cur = obs_now.get(bid)
@@ -826,7 +836,7 @@ for bid, ms_list in milestones_map.items():
         milestones_map[bid] = ms_list[:12]
 
 debut_books = {}
-candidate_debut_ids = set(first_mold1_100.keys()) | set(first_hot_100.keys()) | set(cross10k.keys()) | set(catalog_ids)
+candidate_debut_ids = sorted(set(first_mold1_100.keys()) | set(first_hot_100.keys()) | set(cross10k.keys()) | set(catalog_ids))
 obs_and_rank_dates = sorted(set(all_obs_dates) | set(all_rank_dates))
 ref_today = latest_rank_date or latest_date or CATALOG_BASE_DATE
 
@@ -954,7 +964,7 @@ for bid in candidate_debut_ids:
     debut_books[bid] = [debut_date, sources, primary_label, day_num, period_gain, daily_avg, best_pos]
 
 extra_books = {}
-for bid in (set(sweep_books.keys()) | set(debut_books.keys()) | set(badges.keys())) - catalog_ids - quarantined_ids:
+for bid in sorted((set(sweep_books.keys()) | set(debut_books.keys()) | set(badges.keys())) - catalog_ids - quarantined_ids):
     m = rank_meta.get(bid)
     if m and m.get('title'):
         sc_val, sc_cnt = resolve_score(bid, m)
@@ -978,13 +988,13 @@ radar_payload = {
     'extraBooks': extra_books,
 }
 
-(out / 'data' / 'radar.json.gz').write_bytes(
-    gzip.compress(
-        json.dumps(radar_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
-        compresslevel=6,
-        mtime=0,
-    )
+radar_gz = gzip.compress(
+    json.dumps(radar_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
 )
+(out / 'data' / 'radar.json.gz').write_bytes(radar_gz)
+radar_ver = sha10(radar_gz)
 
 # 4. Write slimmed frontend catalog.gz & instant boot payload (data/boot.json.gz)
 m_tag_cnt = {}
@@ -1075,11 +1085,17 @@ for b in cat.get('books', []):
 
 slim_cat_bytes = 0
 if out.resolve() != cwd and catalog_src.exists():
+    fallback_books = []
+    for b in slim_books:
+        fb = {k: v for k, v in b.items() if k != 'events'}
+        if fb.get('intro'):
+            fb['intro'] = intro_preview(fb['intro'])
+        fallback_books.append(fb)
     slim_payload = {
         'updated': cat.get('updated'),
         'coverage': cat.get('coverage'),
         'refresh': cat.get('refresh'),
-        'books': slim_books,
+        'books': fallback_books,
     }
     slim_gz = gzip.compress(
         json.dumps(slim_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
@@ -1088,17 +1104,37 @@ if out.resolve() != cwd and catalog_src.exists():
     )
     (out / 'catalog.gz').write_bytes(slim_gz)
     slim_cat_bytes = len(slim_gz)
+    assert slim_cat_bytes < 25 * 1024 * 1024, f'_site/catalog.gz exceeds 25 MiB: {slim_cat_bytes}'
 elif (out / 'catalog.gz').exists():
     slim_cat_bytes = (out / 'catalog.gz').stat().st_size
 
 hot_ids = []
+hot_observed = ''
 hot_path = Path('data/hot.json')
 if hot_path.exists():
     try:
-        hot_ids = json.loads(hot_path.read_text(encoding='utf-8')).get('ids') or []
+        hot_doc = json.loads(hot_path.read_text(encoding='utf-8'))
+        hot_ids = hot_doc.get('ids') or []
+        hot_observed = hot_doc.get('observed') or ''
     except Exception:
         hot_ids = []
 hot_idx = {str(bid): idx for idx, bid in enumerate(hot_ids)}
+hot_ver = sha10(json.dumps(hot_ids, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+latest_rank_observed = ''
+if latest_rank_date and latest_rank_date in rank_snaps:
+    lr_snap = rank_snaps[latest_rank_date]
+    obs_candidates = [g.get('observed') for g in lr_snap.get('scopes', []) if isinstance(g.get('observed'), str)]
+    obs_candidates.extend(
+        b.get('observed') for b in (lr_snap.get('boards') or {}).values() if isinstance(b.get('observed'), str)
+    )
+    if obs_candidates:
+        latest_rank_observed = max(obs_candidates)
+
+boot_updated = max(
+    [x for x in (cat.get('updated'), hot_observed, latest_rank_observed) if isinstance(x, str) and x],
+    default='',
+)
 
 
 def eff_readers(book_item):
@@ -1110,7 +1146,7 @@ def eff_readers(book_item):
 
 INTRO_CHUNKS = 4
 BOOK_BUCKETS = 100
-ver_sig = f"{cat.get('updated') or ''}|{latest_date or ''}|{latest_rank_date or ''}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
+ver_sig = f"{boot_updated}|{latest_date or ''}|{latest_rank_date or ''}|{latest_rank_observed}|{hot_observed}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
 data_ver = f"{(latest_date or latest_rank_date or '0')}_{hashlib.sha1(ver_sig.encode('utf-8')).hexdigest()[:8]}"
 
 ordered_slim = sorted(
@@ -1118,18 +1154,32 @@ ordered_slim = sorted(
     key=lambda b: (hot_idx.get(b['id'], 10**9), -(eff_readers(b) or 0), b['id']),
 )
 core_books = [{k: v for k, v in b.items() if k not in ('intro', 'coverUrl')} for b in ordered_slim]
-cover_index = {b['id']: b['coverUrl'] for b in ordered_slim if b.get('coverUrl')}
-(out / 'data' / 'catalog-covers.json.gz').write_bytes(gzip.compress(
+core_sig_bytes = json.dumps(
+    {'coverage': cat.get('coverage'), 'books': sorted(core_books, key=lambda b: b['id'])},
+    ensure_ascii=False,
+    separators=(',', ':'),
+).encode('utf-8')
+core_ver = sha10(core_sig_bytes)
+
+cover_index = {
+    b['id']: b['coverUrl']
+    for b in sorted(slim_books, key=lambda b: b['id'])
+    if b.get('coverUrl')
+}
+covers_gz = gzip.compress(
     json.dumps(cover_index, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
     compresslevel=6,
     mtime=0,
-))
+)
+(out / 'data' / 'catalog-covers.json.gz').write_bytes(covers_gz)
+covers_ver = sha10(covers_gz)
+
 core_payload = {
     'dataVer': data_ver,
     'introChunks': INTRO_CHUNKS,
     'bookBuckets': BOOK_BUCKETS,
     'separateCovers': True,
-    'updated': cat.get('updated'),
+    'updated': boot_updated,
     'coverage': cat.get('coverage'),
     'refresh': cat.get('refresh'),
     'books': core_books,
@@ -1141,9 +1191,14 @@ core_gz = gzip.compress(
 )
 (out / 'data' / 'catalog-core.json.gz').write_bytes(core_gz)
 
-intro_pairs = [(b['id'], b['intro']) for b in ordered_slim if b.get('intro')]
+intro_pairs = [
+    (b['id'], b['intro'])
+    for b in sorted(slim_books, key=lambda b: (-(eff_readers(b) or 0), b['id']))
+    if b.get('intro')
+]
 chunk_size = max(1, (len(intro_pairs) + INTRO_CHUNKS - 1) // INTRO_CHUNKS)
 intro_bytes = []
+intro_vers = []
 for chunk_i in range(INTRO_CHUNKS):
     part = dict(intro_pairs[chunk_i * chunk_size : (chunk_i + 1) * chunk_size])
     part_gz = gzip.compress(
@@ -1153,6 +1208,7 @@ for chunk_i in range(INTRO_CHUNKS):
     )
     (out / 'data' / f'intros-{chunk_i}.json.gz').write_bytes(part_gz)
     intro_bytes.append(len(part_gz))
+    intro_vers.append(sha10(part_gz))
 
 
 def book_bucket_id(bid: str) -> str:
@@ -1160,11 +1216,6 @@ def book_bucket_id(bid: str) -> str:
     if s.isdigit():
         return f'{int(s) % BOOK_BUCKETS:02d}'
     return f'{int(hashlib.sha1(s.encode("utf-8")).hexdigest()[:8], 16) % BOOK_BUCKETS:02d}'
-
-
-def intro_preview(intro):
-    text = (intro or '').strip()
-    return text[:112].rstrip() + '…' if len(text) > 112 else text
 
 
 def build_shard_book(item):
@@ -1230,13 +1281,17 @@ bucket_max_bytes = 0
 shard_ref_date = latest_date or latest_rank_date
 card_intros_dir = out / 'data' / 'card-intros'
 card_intros_dir.mkdir(exist_ok=True)
-for bkey, bmap in bucket_maps.items():
-    previews = {bid: intro_preview(book['intro']) for bid, book in bmap.items() if book.get('intro')}
-    (card_intros_dir / f'b{bkey}.json.gz').write_bytes(gzip.compress(
+card_intro_hasher = hashlib.sha1()
+for bkey in sorted(bucket_maps.keys()):
+    bmap = bucket_maps[bkey]
+    previews = {bid: intro_preview(book['intro']) for bid, book in sorted(bmap.items()) if book.get('intro')}
+    card_intro_gz = gzip.compress(
         json.dumps(previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
         compresslevel=6,
         mtime=0,
-    ))
+    )
+    (card_intros_dir / f'b{bkey}.json.gz').write_bytes(card_intro_gz)
+    card_intro_hasher.update(f'{bkey}:'.encode('utf-8') + card_intro_gz)
     b_payload = {
         'v': data_ver,
         'd': shard_ref_date,
@@ -1252,6 +1307,7 @@ for bkey, bmap in bucket_maps.items():
     bucket_bytes_total += len(b_gz)
     if len(b_gz) > bucket_max_bytes:
         bucket_max_bytes = len(b_gz)
+card_intro_ver = card_intro_hasher.hexdigest()[:10]
 
 
 ge8k_books = [
@@ -1378,18 +1434,31 @@ scored_count = sum(1 for b in ge8k_books if isinstance(b.get('score'), (int, flo
 updated_count = sum(1 for b in ge8k_books if isinstance(b.get('lastUpdate'), int) and b['lastUpdate'] > 946684800)
 trends_payload['stats']['scoredBooks'] = scored_count
 trends_payload['stats']['updatedBooks'] = updated_count
-(out / 'data' / 'trends.json.gz').write_bytes(
-    gzip.compress(
-        json.dumps(trends_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
-        compresslevel=6,
-        mtime=0,
-    )
+trends_gz = gzip.compress(
+    json.dumps(trends_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
 )
+(out / 'data' / 'trends.json.gz').write_bytes(trends_gz)
+trends_ver = sha10(trends_gz)
+
+sub_vers = {
+    'core': core_ver,
+    'covers': covers_ver,
+    'trends': trends_ver,
+    'radar': radar_ver,
+    'dates': dates_ver,
+    'hot': hot_ver,
+    'intros': intro_vers,
+    'cardIntros': card_intro_ver,
+}
+
 boot_payload = {
     'dataVer': data_ver,
+    'subVers': sub_vers,
     'introChunks': INTRO_CHUNKS,
     'bookBuckets': BOOK_BUCKETS,
-    'updated': cat.get('updated'),
+    'updated': boot_updated,
     'coverage': cat.get('coverage'),
     'latestDate': latest_date,
     'prevDate': prev_date_str,
@@ -1442,6 +1511,7 @@ print(
             'quarantinedCount': len(quarantined_ids),
             'stats': trends_payload['stats'],
             'dataVer': data_ver,
+            'subVers': sub_vers,
             'trendsBytes': (out / 'data' / 'trends.json.gz').stat().st_size,
             'radarBytes': (out / 'data' / 'radar.json.gz').stat().st_size,
             'bootBytes': (out / 'data' / 'boot.json.gz').stat().st_size,

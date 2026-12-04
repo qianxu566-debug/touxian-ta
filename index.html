@@ -357,8 +357,20 @@ const categoryChannels=new Map(),mainNames=new Set();
 const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
 const activeTaskPromises=new Map();
 let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false;
-let introChunkTotal=0, introsLoaded=0, activeDataVer='', syncingCount=0, introLoadStartedVer='';
+let introChunkTotal=0, introsLoaded=0, activeDataVer='', activeSubVers=null, syncingCount=0, introLoadStartedVer='';
 let activeIntroStream=null, dataSyncStarted=false;
+function verFor(key,idx=-1){
+  if(idx>=0){
+    const arr=activeSubVers?.intros;
+    if(Array.isArray(arr)&&arr[idx])return String(arr[idx]);
+    return activeDataVer||cachedVers.core||'';
+  }
+  const v=activeSubVers?.[key];
+  return (typeof v==='string'&&v)?v:(activeDataVer||cachedVers.core||'');
+}
+function introSetSig(){
+  return Array.isArray(activeSubVers?.intros)?activeSubVers.intros.join(','):(activeDataVer||cachedVers.core||'');
+}
 let activeBookId='', detailStack=[], listReturnState=null, detailIntroExpanded=false, detailSimilarRelaxed=false, detailToastMsg='', detailTrendRange=7, detailRenderTimer=0, lastAutoCoreRetryMs=0;
 let shelfStateFilter='all', shelfConfirmAction='', fattenBannerExpanded=false, backupDraftText='', backupPreviewState=null, backupImportMode='merge', backupReplaceArmed=false, backupErrorMsg='', backupExportMsg='', lastBlockedHiddenCount=0;
 let activeMyPage='', activeModal='', mySubReturnState=null, subPageReturnState=null, listScrollBeforeDrawer=0;
@@ -1093,8 +1105,8 @@ function applyFilters(opts={}){
   results=queryBooks(f);pages=Math.max(1,Math.ceil(results.length/PAGE_SIZE));
   if(!opts.keepPage)page=1;
   renderPage(opts);
-  const introVer=activeDataVer||cachedVers.core;
-  if(f.raw&&coreReady&&introChunkTotal>0&&introLoadStartedVer!==introVer)streamIntros(introVer);
+  const introSig=introSetSig();
+  if(f.raw&&coreReady&&introChunkTotal>0&&introLoadStartedVer!==introSig)streamIntros(introSig);
 }
 const ALLOWED_COVER_HOSTS=['byteimg.com','fqnovelpic.com','bytecdn.cn','toutiaoimg.com'];
 function isAllowedCoverUrl(u){
@@ -1310,7 +1322,7 @@ async function fillCardIntro(btn){
     btn.textContent=immediate;btn.hidden=false;
     return;
   }
-  const bucket=bookBucketId(id), ver=activeDataVer||cachedVers.core;
+  const bucket=bookBucketId(id), ver=verFor('cardIntros');
   const key=ver+':'+bucket;
   if(!cardIntroRequests.has(key)){
     const request=runCardIntroLimited(()=>fetchCached('./data/card-intros/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:15000,stallMs:15000,maxTotalMs:35000,retries:2}))
@@ -3489,21 +3501,22 @@ function runSyncTask(key,fn){
 
 async function streamIntros(targetVer,{onlyFailed=false}={}){
   if(!coreReady||introChunkTotal<=0)return;
+  const sig=targetVer||introSetSig();
   if(activeIntroStream){
-    if(!onlyFailed&&introLoadStartedVer===targetVer)return activeIntroStream;
+    if(!onlyFailed&&introLoadStartedVer===sig)return activeIntroStream;
     await activeIntroStream.catch(()=>{});
   }
-  introLoadStartedVer=targetVer;
+  introLoadStartedVer=sig;
   activeIntroStream=(async()=>{
-    const verKey=targetVer||'';
     for(let i=0;i<introChunkTotal;i++){
       const key='intro:'+i;
+      const chunkVer=verFor('intros',i);
       if(onlyFailed&&!failedTasks.has(key))continue;
-      if(!onlyFailed&&verKey&&loadedIntroChunks.get(i)===verKey)continue;
+      if(!onlyFailed&&chunkVer&&loadedIntroChunks.get(i)===chunkVer)continue;
       try{
-        const res=await fetchCached('./data/intros-'+i+'.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:verKey,forceNetwork:onlyFailed});
+        const res=await fetchCached('./data/intros-'+i+'.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:chunkVer,forceNetwork:onlyFailed});
         const touched=applyIntroMap(res.data);
-        loadedIntroChunks.set(i,verKey||res.ver||'loaded');
+        loadedIntroChunks.set(i,chunkVer||res.ver||'loaded');
         introsLoaded=loadedIntroChunks.size;
         failedTasks.delete(key);
         refreshCoverageUi();
@@ -3541,6 +3554,8 @@ function setHotOrder(ids){
 function applyStartupData(data){
   if(!data)return;
   bootData=data;
+  if(data.subVers&&typeof data.subVers==='object')activeSubVers=data.subVers;
+  if(data.updated)setMetaUpdated(data.updated);
   for(const b of data.books||[]){
     const bid=String(b.id);
     if(b.intro&&!introStore.has(bid))introStore.set(bid,b.intro);
@@ -3588,17 +3603,21 @@ function applyStartupData(data){
 
 async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   const ver=targetVer||'';
-  const need=key=>onlyFailed?failedTasks.has(key):!(ver&&cachedVers[key]===ver);
+  const vOf=key=>{
+    const sv=activeSubVers?.[key];
+    return (typeof sv==='string'&&sv)?sv:ver;
+  };
+  const need=key=>onlyFailed?failedTasks.has(key):!(vOf(key)&&cachedVers[key]===vOf(key));
 
   const startCore=()=>runSyncTask('core',async()=>{
-    let data, usedVer=ver;
+    let data, usedVer=vOf('core');
     try{
-      const res=await fetchCached('./data/catalog-core.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver,forceNetwork:onlyFailed});
-      data=res.data;usedVer=ver||data?.dataVer||'';
+      const res=await fetchCached('./data/catalog-core.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:usedVer,forceNetwork:onlyFailed});
+      data=res.data;usedVer=usedVer||data?.dataVer||'';
     }catch(e){
       if(e?.status===404){
-        const fb=await fetchWithRetry('./catalog.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:120000,retries:1,ver});
-        data=fb.data;usedVer=ver||data?.dataVer||'';
+        const fb=await fetchWithRetry('./catalog.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:120000,retries:1,ver:usedVer});
+        data=fb.data;usedVer=usedVer||data?.dataVer||'';
       }else{throw e;}
     }
     const prevVer=cachedVers.core;
@@ -3606,33 +3625,36 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
     cachedVers.core=usedVer;
     if(usedVer&&!activeDataVer)activeDataVer=usedVer;
     if(data?.introChunks)introChunkTotal=Number(data.introChunks);
-    if(usedVer&&prevVer&&usedVer!==prevVer){
+    if(usedVer&&prevVer&&usedVer!==prevVer&&!Array.isArray(activeSubVers?.intros)){
       loadedIntroChunks.clear();introsLoaded=0;introLoadStartedVer='';
     }
     refreshCategoryIndex();
     hydrateBooks(source?.books||[]);
     coreReady=catalogReady=true;
-    setMetaUpdated(source.updated);
+    setMetaUpdated(bootData?.updated||source.updated);
     el('size').textContent=number.format(books.length);
     refreshViewAfter('all');
   });
   const startTrends=()=>runSyncTask('trends',async()=>{
-    const fullTrends=await loadTrends({ver,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
-    trends=fullTrends;trendsReady=true;cachedVers.trends=ver;
+    const tv=vOf('trends');
+    const fullTrends=await loadTrends({ver:tv,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
+    trends=fullTrends;trendsReady=true;cachedVers.trends=tv;
     hydrateBooks(source?.books||books);
     hydrateExtraBooks();
     refreshViewAfter(mode==='rank'&&mold===8?'rank':'');
   });
   const startRadar=()=>runSyncTask('radar',async()=>{
-    const fullRadar=await loadRadar({ver,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
-    radar=fullRadar;radarReady=true;cachedVers.radar=ver;
+    const rv=vOf('radar');
+    const fullRadar=await loadRadar({ver:rv,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
+    radar=fullRadar;radarReady=true;cachedVers.radar=rv;
     hydrateExtraBooks();
     initDebutDays();
     refreshViewAfter(mode==='sweep'?'sweep':mode==='debut'?'debut':'');
   });
   const startDates=()=>runSyncTask('dates',async()=>{
-    const res=await fetchCached('./data/book-dates.json.gz',{gz:true,timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2,ver,forceNetwork:onlyFailed});
-    starts=res.data||{};datesReady=true;cachedVers.dates=ver;
+    const dv=vOf('dates');
+    const res=await fetchCached('./data/book-dates.json.gz',{gz:true,timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2,ver:dv,forceNetwork:onlyFailed});
+    starts=res.data||{};datesReady=true;cachedVers.dates=dv;
     refreshCoverageUi();
     paintControls();
     if(age||(mode==='rank'&&mold===1)){
@@ -3641,14 +3663,16 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
     }
   });
   const startHot=()=>runSyncTask('hot',async()=>{
-    const res=await fetchCached('./data/hot.json',{gz:false,timeoutMs:12000,stallMs:12000,maxTotalMs:25000,retries:2,ver,forceNetwork:onlyFailed});
+    const hv=vOf('hot');
+    const res=await fetchCached('./data/hot.json',{gz:false,timeoutMs:12000,stallMs:12000,maxTotalMs:25000,retries:2,ver:hv,forceNetwork:onlyFailed});
     setHotOrder(res.data?.ids||[]);
-    hotReady=true;cachedVers.hot=ver;
+    hotReady=true;cachedVers.hot=hv;
     if(mode==='search'&&el('sort').value==='hot')applyFilters({keepPage:true,preserveIfSame:true});
   });
 
   const startCovers=()=>runSyncTask('covers',async()=>{
-    const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver,forceNetwork:onlyFailed});
+    const cv=vOf('covers');
+    const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:cv,forceNetwork:onlyFailed});
     const covMap=res.data||{};
     for(const [bid,url] of Object.entries(covMap)){
       if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
@@ -3661,7 +3685,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
       const u=covMap[bid];
       if(isAllowedCoverUrl(u)&&!isAllowedCoverUrl(book.coverUrl))book.coverUrl=u;
     }
-    cachedVers.covers=ver||cachedVers.core||'loaded';
+    cachedVers.covers=cv||cachedVers.core||'loaded';
     refreshViewAfter('all');
   });
 
@@ -3687,6 +3711,7 @@ async function initBackgroundSync(bootP){
   const renderStartup=bootP.then(data=>{
     if(data&&(cachedCatalog||!coreReady)){
       if(data.dataVer)activeDataVer=data.dataVer;
+      if(data.subVers&&typeof data.subVers==='object')activeSubVers=data.subVers;
       if(data.introChunks)introChunkTotal=Number(data.introChunks);
     }
     applyStartupData(data);
