@@ -1,8 +1,8 @@
 name: 偷闲獭 12 小时封面续命与榜单刷新
 on:
   schedule:
-    # 北京时间每天 18:00（距 06:00 全库采集 12 小时，确保 24h 国内直链全天候有效）
-    - cron: '0 10 * * *'
+    # 北京时间 09:23 / 12:23 / 15:23 / 17:23 / 22:23（白天极速刷榜 + 13.5h 窗口自动续命 24h 封面）
+    - cron: '23 1,4,7,9,14 * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -24,6 +24,7 @@ jobs:
           node-version: '24'
       - uses: actions/configure-pages@v5
       - name: 获取最新书目 catalog.gz
+        id: prep
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -33,6 +34,7 @@ jobs:
             curl -fsSL --retry 3 --max-time 120 "https://qianxu566-debug.github.io/touxian-ta/catalog.gz?t=$GITHUB_RUN_ID" -o catalog.gz
             gzip -t catalog.gz
           fi
+          echo "sha=$(sha256sum catalog.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: 刷新今日榜单与热门顺序
         continue-on-error: true
         run: node scripts/discover.mjs catalog.gz --ranks-only
@@ -43,10 +45,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gzip -t catalog.gz
-          if ! gh release view catalog-latest >/dev/null 2>&1; then
-            gh release create catalog-latest --title "最新书目快照" --notes "自动滚动更新的 catalog.gz"
+          AFTER_SHA=$(sha256sum catalog.gz | awk '{print $1}')
+          if [[ "$AFTER_SHA" != "${{ steps.prep.outputs.sha }}" ]]; then
+            if ! gh release view catalog-latest >/dev/null 2>&1; then
+              gh release create catalog-latest --title "最新书目快照" --notes "自动滚动更新的 catalog.gz"
+            fi
+            gh release upload catalog-latest catalog.gz --clobber
+          else
+            echo "catalog.gz 未发生变更，跳过 Release 重传"
           fi
-          gh release upload catalog-latest catalog.gz --clobber
       - name: 重新打包并部署 Pages
         run: python3 scripts/prepare.py _site catalog.gz
       - uses: actions/upload-pages-artifact@v3
