@@ -55,7 +55,11 @@ jobs:
             echo "catalog.gz 未发生变更，跳过 Release 重传"
           fi
       - name: 重新打包并部署 Pages
-        run: python3 scripts/prepare.py _site catalog.gz
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
+          python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
       - uses: actions/upload-pages-artifact@v3
         with:
           path: _site
