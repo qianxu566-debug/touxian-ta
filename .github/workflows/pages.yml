@@ -7,8 +7,12 @@ on:
       - 'history/**'
       - 'README.md'
   schedule:
-    # 北京时间每天 06:00
-    - cron: '0 22 * * *'
+    # 北京时间每周日 03:53（全平台水线深扫 deep）
+    - cron: '53 19 * * 6'
+    # 北京时间每天 05:23（每日全量快照主槽）
+    - cron: '23 21 * * *'
+    # 北京时间每天 10:23（同日漏跑幂等兜底：已跑完则秒级跳过）
+    - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -31,6 +35,8 @@ jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
+    outputs:
+      skipped: ${{ steps.guard.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -58,11 +64,21 @@ jobs:
             echo "value=deploy-only" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             echo "value=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event.schedule }}" == "53 19 * * 6" ]]; then
+            echo "value=deep" >> "$GITHUB_OUTPUT"
           else
             echo "value=daily" >> "$GITHUB_OUTPUT"
           fi
+      - name: 同日幂等兜底检查
+        id: guard
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" ]]; then
+            node scripts/check-run-needed.mjs catalog.gz --event="${{ github.event_name }}" --mode="${{ steps.mode.outputs.value }}"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: 书库水线发现与榜单采集
-        if: steps.mode.outputs.value != 'deploy-only'
+        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only'
         run: |
           case "${{ steps.mode.outputs.value }}" in
             deep)        node scripts/discover.mjs catalog.gz --deep --max-minutes=40 ;;
@@ -70,20 +86,20 @@ jobs:
             covers-only) node scripts/discover.mjs catalog.gz --ranks-only ;;
           esac
       - name: 全库并发采集在读、字数、标签与国内直链封面
-        if: steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'
+        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
         run: |
           node scripts/observe.mjs catalog.gz --concurrency=10 --delay=60 --max-minutes=55
       - name: 仅刷新即将过期的封面直链
-        if: steps.mode.outputs.value == 'covers-only'
+        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only'
         run: |
           node scripts/observe.mjs catalog.gz --covers-only --concurrency=10 --delay=60 --max-minutes=25
       - name: 分批补齐全库开书日期
-        if: steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'
+        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
         continue-on-error: true
         run: |
           node scripts/backfill-dates.mjs catalog.gz 1500 --concurrency=6
       - name: 更新滚动 Release 书目资产
-        if: steps.mode.outputs.value != 'deploy-only'
+        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -93,7 +109,7 @@ jobs:
           fi
           gh release upload catalog-latest catalog.gz --clobber
       - name: 提交轻量历史快照与元数据
-        if: steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'
+        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
         run: |
           git add data/days data/book-dates.json.gz data/hot.json history
           if ! git diff --cached --quiet; then
@@ -104,20 +120,26 @@ jobs:
             git push
           fi
       - name: 编译静态站与紧凑趋势索引
+        if: steps.guard.outputs.skip != 'true'
         run: |
           python3 scripts/prepare.py _site catalog.gz
           python3 - <<'PY'
           import gzip, json
+          from pathlib import Path
           cat = json.load(gzip.open('_site/catalog.gz'))
           tr = json.load(gzip.open('_site/data/trends.json.gz'))
+          fb_size = Path('_site/catalog.gz').stat().st_size
           assert cat['books'] and len(cat['books']) == len({b['id'] for b in cat['books']})
-          print(f"核验通过: {len(cat['books'])} 本书, 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
+          assert fb_size < 25 * 1024 * 1024, f'_site/catalog.gz exceeds 25 MiB: {fb_size}'
+          print(f"核验通过: {len(cat['books'])} 本书, 备胎包={fb_size / 1024 / 1024:.2f}MB, 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
           PY
       - uses: actions/upload-pages-artifact@v3
+        if: steps.guard.outputs.skip != 'true'
         with:
           path: _site
   publish:
     needs: build
+    if: needs.build.outputs.skipped != 'true'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
