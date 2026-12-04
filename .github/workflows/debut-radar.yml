@@ -1,0 +1,125 @@
+name: 偷闲獭独立首秀雷达（每日全平台新书）
+on:
+  schedule:
+    # 北京时间每天 19:23（全平台 40 分类首秀深扫 + 14 天精测）
+    - cron: '23 11 * * *'
+    # 北京时间每天 23:23（同日幂等兜底：19:23 已完成则秒级跳过）
+    - cron: '23 15 * * *'
+    # 北京时间每天 07:23（12 小时封面续命，仅刷临期 24h 封面）
+    - cron: '23 23 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 运行模式（full=全平台首秀深扫，covers-only=仅续期临期封面）
+        type: choice
+        default: full
+        options:
+          - full
+          - covers-only
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+concurrency:
+  group: public-site
+  cancel-in-progress: false
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      skipped: ${{ steps.guard.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/configure-pages@v5
+      - name: 确定运行模式
+        id: mode
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            echo "value=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.event.schedule }}" == "23 23 * * *" ]]; then
+            echo "value=covers-only" >> "$GITHUB_OUTPUT"
+          else
+            echo "value=full" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 下载滚动书目与首秀池资产
+        id: prep
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download catalog-latest -p catalog.gz -O catalog.gz 2>/dev/null && gzip -t catalog.gz; then
+            echo "已获取 catalog-latest/catalog.gz"
+          else
+            curl -fsSL --retry 3 --max-time 120 "https://qianxu566-debug.github.io/touxian-ta/catalog.gz?t=$GITHUB_RUN_ID" -o catalog.gz
+            gzip -t catalog.gz
+          fi
+          if gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null && gzip -t debut-pool.json.gz; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "sha=$(sha256sum debut-pool.json.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "首次运行，将冷启动新建 debut-pool.json.gz"
+          fi
+      - name: 同日幂等兜底检查
+        id: guard
+        run: |
+          if [[ "${{ github.event_name }}" == "schedule" && "${{ steps.mode.outputs.value }}" == "full" ]]; then
+            node scripts/check-debut-needed.mjs debut-pool.json.gz --event="${{ github.event_name }}" --mode="${{ steps.mode.outputs.value }}"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: 采集全平台首秀新书与 14 天精确走势
+        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'full'
+        run: |
+          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --max-minutes=55 --observe-minutes=22 --concurrency=2 --delay=260 --observe-concurrency=8 --observe-delay=80 --date-limit=400
+      - name: 仅续期首秀池临期封面
+        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only' && steps.prep.outputs.exists == 'true'
+        run: |
+          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --covers-only --window-hours=13.5 --max-minutes=25 --observe-concurrency=8 --observe-delay=80
+      - name: 更新滚动 Release 首秀资产
+        if: steps.guard.outputs.skip != 'true' && hashFiles('debut-pool.json.gz') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gzip -t debut-pool.json.gz
+          AFTER_SHA=$(sha256sum debut-pool.json.gz | awk '{print $1}')
+          if [[ "$AFTER_SHA" != "${{ steps.prep.outputs.sha }}" ]]; then
+            if ! gh release view debut-latest >/dev/null 2>&1; then
+              gh release create debut-latest --title "最新首秀雷达快照" --notes "自动滚动更新的 debut-pool.json.gz（不占 Git 历史体积）"
+            fi
+            gh release upload debut-latest debut-pool.json.gz --clobber
+          else
+            echo "debut-pool.json.gz 未变更，跳过 Release 重传"
+          fi
+      - name: 编译静态站并打包首秀分片
+        if: steps.guard.outputs.skip != 'true'
+        run: |
+          python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
+          python3 - <<'PY'
+          from pathlib import Path
+          fb_size = Path('_site/catalog.gz').stat().st_size
+          dp_size = Path('_site/data/debut-pool.json.gz').stat().st_size
+          assert fb_size < 25 * 1024 * 1024, f'_site/catalog.gz exceeds 25 MiB: {fb_size}'
+          assert dp_size < 15 * 1024 * 1024, f'debut-pool.json.gz exceeds 15 MiB: {dp_size}'
+          print(f"核验通过: 备胎包={fb_size / 1024 / 1024:.2f}MB, 首秀包={dp_size / 1024 / 1024:.2f}MB")
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.guard.outputs.skip != 'true'
+        with:
+          path: _site
+  publish:
+    needs: radar
+    if: needs.radar.outputs.skipped != 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v4
