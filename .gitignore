@@ -1,5 +1,6 @@
 _site/
 catalog.gz
+debut-pool.json.gz
 *.tmp
 node_modules/
 __pycache__/

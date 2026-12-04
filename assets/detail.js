@@ -1,5 +1,5 @@
-import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=32';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=32';
+import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=33';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=33';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });

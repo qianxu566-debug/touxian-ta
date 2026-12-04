@@ -1,4 +1,4 @@
-import { compressed, fetchCached, dayString } from './reader.js?v=32';
+import { compressed, fetchCached, dayString } from './reader.js?v=33';
 
 const nf = new Intl.NumberFormat('zh-CN');
 
@@ -228,35 +228,219 @@ export function evaluateSweepBook(radar, id, opts = {}) {
   };
 }
 
-export function evaluateDebutBook(radar, id, opts = {}) {
-  const row = radar?.debut?.[String(id)];
-  if (!Array.isArray(row)) return null;
-  const [debutDate, kindOrArr, label, dayNum, periodGain, dailyAvg, bestPos] = row;
-  const kinds = Array.isArray(kindOrArr) ? kindOrArr : [kindOrArr];
-
-  if (opts.kind && opts.kind !== 'all') {
-    const targetKind = opts.kind === 'library' ? 'broke10k' : opts.kind;
-    if (!kinds.includes(targetKind)) return null;
+export async function loadDebutPool(opts = {}) {
+  try {
+    const res = await fetchCached('./data/debut-pool.json.gz', {
+      gz: true,
+      timeoutMs: opts.timeoutMs ?? 24000,
+      stallMs: opts.stallMs ?? 20000,
+      maxTotalMs: opts.maxTotalMs ?? 60000,
+      retries: opts.retries ?? 2,
+      ver: opts.ver || '',
+      forceNetwork: Boolean(opts.forceNetwork),
+    });
+    return res.data;
+  } catch (err) {
+    if (err?.status === 404 && !opts.requireExists) return null;
+    throw err;
   }
-  if (opts.day && debutDate !== opts.day) return null;
+}
 
-  const winDays = Number(opts.winDays || 7);
-  const refDate = radar.latestRankDate || radar.rankDates?.[radar.rankDates.length - 1];
-  if (!opts.day && refDate && winDays > 0) {
-    const cutoff = shiftDate(refDate, -(winDays - 1));
-    if (debutDate < cutoff) return null;
+export async function loadDebutPre(opts = {}) {
+  try {
+    const res = await fetchCached('./data/debut-pre.json.gz', {
+      gz: true,
+      timeoutMs: opts.timeoutMs ?? 20000,
+      stallMs: opts.stallMs ?? 18000,
+      maxTotalMs: opts.maxTotalMs ?? 45000,
+      retries: opts.retries ?? 2,
+      ver: opts.ver || '',
+      forceNetwork: Boolean(opts.forceNetwork),
+    });
+    return res.data;
+  } catch (err) {
+    if (err?.status === 404 && !opts.requireExists) return null;
+    throw err;
+  }
+}
+
+function decodeChannelCode(code) {
+  if (code === 1) return '男频';
+  if (code === 0) return '女频';
+  if (code === 2) return '共用';
+  return '';
+}
+
+export function decodeDebutPool(raw) {
+  if (!raw || !Array.isArray(raw.books)) return null;
+  const dates = Array.isArray(raw.dates) ? raw.dates : [];
+  const cats = Array.isArray(raw.cats) ? raw.cats : [];
+  const tags = Array.isArray(raw.tags) ? raw.tags : [];
+  const triggers = Array.isArray(raw.triggers)
+    ? raw.triggers
+    : ['w100k', 'w80k_r1k', 'newrank', 'hotrank', 'broke10k'];
+
+  const books = [];
+  const byId = new Map();
+  for (const r of raw.books) {
+    if (!Array.isArray(r) || !r[0]) continue;
+    const id = String(r[0]);
+    const cat = r[4] >= 0 && cats[r[4]] ? cats[r[4]] : '';
+    const bookTags = Array.isArray(r[5]) ? r[5].map((i) => tags[i]).filter(Boolean) : [];
+    const readers = Number.isFinite(r[7]) ? r[7] : null;
+    const trigMask = Number(r[15] || 0);
+    const kinds = [];
+    for (let i = 0; i < triggers.length; i++) {
+      if ((trigMask & (1 << i)) !== 0) kinds.push(triggers[i]);
+    }
+    const d1 = Number.isFinite(r[22]) ? r[22] : null;
+    const d7 = Number.isFinite(r[23]) ? r[23] : null;
+    const dw1 = Number.isFinite(r[24]) ? r[24] : null;
+    const series = Array.isArray(r[25]) ? r[25] : [];
+    const wordSeries = Array.isArray(r[26]) ? r[26] : [];
+    const base1 = readers !== null && d1 !== null ? readers - d1 : null;
+    const base7 = readers !== null && d7 !== null ? readers - d7 : null;
+
+    const book = {
+      id,
+      title: r[1] || '',
+      author: r[2] || '',
+      channel: decodeChannelCode(r[3]),
+      primary: cat ? [cat] : [],
+      tags: bookTags,
+      words: Number.isFinite(r[6]) ? r[6] : null,
+      readers,
+      status: r[8] === 0 ? '已完结' : '连载中',
+      lastUpdate: Number.isFinite(r[9]) ? r[9] : null,
+      start: r[10] || '',
+      coverUrl: r[11] || '',
+      introPreview: r[12] || '',
+      score: Number.isFinite(r[20]) ? r[20] : null,
+      scoreCount: Number.isFinite(r[21]) ? r[21] : 0,
+      _debutDates: dates,
+      _debutLatestDate: raw.latestDate || '',
+      _wSeries: wordSeries,
+      _t: (readers !== null || series.length) ? {
+        readers,
+        d1,
+        p1: base1 && base1 > 0 ? (100 * d1) / base1 : null,
+        d7,
+        p7: base7 && base7 > 0 ? (100 * d7) / base7 : null,
+        d30: null,
+        p30: null,
+        dw1,
+        series,
+      } : null,
+      _debut: {
+        matched: true,
+        debutDate: r[13] || '',
+        dayNum: Number(r[14] || 1),
+        kinds,
+        label: r[16] || '首秀达标',
+        periodGain: Number.isFinite(r[17]) ? r[17] : null,
+        dailyAvg: Number.isFinite(r[18]) ? r[18] : null,
+        bestPos: Number.isFinite(r[19]) ? r[19] : null,
+        isPre: false,
+      },
+    };
+    books.push(book);
+    byId.set(id, book);
   }
 
   return {
-    matched: true,
-    debutDate,
-    kinds,
-    label,
-    dayNum,
-    periodGain,
-    dailyAvg,
-    bestPos,
+    latestDate: raw.latestDate || '',
+    dates,
+    counts: raw.counts || {},
+    catStats: raw.catStats || {},
+    benchmarks: raw.benchmarks || {},
+    books,
+    byId,
   };
+}
+
+export function decodeDebutPre(raw) {
+  if (!raw || !Array.isArray(raw.books)) return null;
+  const cats = Array.isArray(raw.cats) ? raw.cats : [];
+  const tags = Array.isArray(raw.tags) ? raw.tags : [];
+  const books = [];
+  const byId = new Map();
+  for (const r of raw.books) {
+    if (!Array.isArray(r) || !r[0]) continue;
+    const id = String(r[0]);
+    const cat = r[4] >= 0 && cats[r[4]] ? cats[r[4]] : '';
+    const bookTags = Array.isArray(r[5]) ? r[5].map((i) => tags[i]).filter(Boolean) : [];
+    const lastSeen = r[14] || r[13] || raw.latestDate || '';
+    const book = {
+      id,
+      title: r[1] || '',
+      author: r[2] || '',
+      channel: decodeChannelCode(r[3]),
+      primary: cat ? [cat] : [],
+      tags: bookTags,
+      words: Number.isFinite(r[6]) ? r[6] : null,
+      readers: Number.isFinite(r[7]) ? r[7] : null,
+      status: r[8] === 0 ? '已完结' : '连载中',
+      lastUpdate: Number.isFinite(r[9]) ? r[9] : null,
+      start: r[10] || '',
+      coverUrl: r[11] || '',
+      introPreview: r[12] || '',
+      _debut: {
+        matched: true,
+        debutDate: lastSeen,
+        dayNum: 0,
+        kinds: ['pre'],
+        label: '未满首秀条件（5万～10万字潜伏）',
+        periodGain: null,
+        dailyAvg: null,
+        bestPos: null,
+        isPre: true,
+      },
+    };
+    books.push(book);
+    byId.set(id, book);
+  }
+  return { latestDate: raw.latestDate || '', books, byId };
+}
+
+export function evaluateDebutBook(radarOrPool, id, opts = {}) {
+  let ev = null;
+  if (radarOrPool?._debut) {
+    ev = radarOrPool._debut;
+  } else if (radarOrPool?.byId?.has?.(String(id))) {
+    ev = radarOrPool.byId.get(String(id))._debut;
+  } else {
+    const row = radarOrPool?.debut?.[String(id)];
+    if (!Array.isArray(row)) return null;
+    const [debutDate, kindOrArr, label, dayNum, periodGain, dailyAvg, bestPos] = row;
+    ev = {
+      matched: true,
+      debutDate,
+      kinds: Array.isArray(kindOrArr) ? kindOrArr : [kindOrArr],
+      label,
+      dayNum,
+      periodGain,
+      dailyAvg,
+      bestPos,
+      isPre: false,
+    };
+  }
+  if (!ev) return null;
+  if (ev.isPre && opts.scope !== 'with_pre') return null;
+
+  if (opts.kind && opts.kind !== 'all') {
+    const targetKind = opts.kind === 'library' ? 'broke10k' : opts.kind;
+    if (ev.isPre || !ev.kinds.includes(targetKind)) return null;
+  }
+  if (opts.day && ev.debutDate !== opts.day) return null;
+
+  const winDays = Number(opts.winDays || 7);
+  const refDate = opts.refDate || radarOrPool?.latestDate || radarOrPool?.latestRankDate || radarOrPool?.rankDates?.[radarOrPool.rankDates.length - 1];
+  if (!opts.day && refDate && winDays > 0 && ev.debutDate) {
+    const cutoff = shiftDate(refDate, -(winDays - 1));
+    if (ev.debutDate < cutoff) return null;
+  }
+
+  return ev;
 }
 
 const BADGE_NAMES = {

@@ -1,0 +1,85 @@
+/**
+ * Idempotent schedule guard for .github/workflows/debut-radar.yml.
+ * Allows the 23:23 fallback slot to skip in ~5 seconds when the 19:23 primary run already succeeded today.
+ *
+ * Usage:
+ *   node scripts/check-debut-needed.mjs <debut-pool.json.gz> --event=schedule --mode=full
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { cnDay, readGzJson } from './lib.mjs';
+
+export function evaluateDebutRunNeeded({
+  poolPath = 'debut-pool.json.gz',
+  event = 'schedule',
+  mode = 'full',
+  now = Date.now(),
+  minNewDebuts = 200,
+  minObservedRatio = 0.75,
+} = {}) {
+  const today = cnDay(now);
+  if (event !== 'schedule') {
+    return { date: today, event, mode, skip: false, reason: 'non-schedule' };
+  }
+  if (mode !== 'full') {
+    return { date: today, event, mode, skip: false, reason: `mode-${mode}` };
+  }
+  if (!fs.existsSync(poolPath)) {
+    return { date: today, event, mode, skip: false, reason: 'no-pool-file' };
+  }
+
+  let pool;
+  try {
+    pool = readGzJson(poolPath);
+  } catch {
+    return { date: today, event, mode, skip: false, reason: 'corrupt-pool-file' };
+  }
+
+  if (pool?.lastRunDay !== today) {
+    return { date: today, event, mode, skip: false, reason: 'not-run-today', lastRunDay: pool?.lastRunDay || '' };
+  }
+
+  const last = pool?.stats?.lastRun || {};
+  const newDebuts = Number(last.newDebuts || 0);
+  const observedRatio = Number(last.observedRatio || 0);
+  const completeEnough = newDebuts >= minNewDebuts || observedRatio >= minObservedRatio;
+
+  return {
+    date: today,
+    event,
+    mode,
+    skip: completeEnough,
+    reason: completeEnough ? 'debut-complete' : 'debut-incomplete',
+    newDebuts,
+    observedRatio,
+  };
+}
+
+if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  const args = process.argv.slice(2);
+  const poolPath = args.find((a) => !a.startsWith('--')) || 'debut-pool.json.gz';
+  const argStr = (prefix, fallback) => {
+    const hit = args.find((a) => a.startsWith(prefix));
+    return hit ? hit.slice(prefix.length) : fallback;
+  };
+  const argNum = (prefix, fallback) => {
+    const hit = args.find((a) => a.startsWith(prefix));
+    if (!hit) return fallback;
+    const n = Number(hit.slice(prefix.length));
+    return Number.isFinite(n) ? n : fallback;
+  };
+
+  const result = evaluateDebutRunNeeded({
+    poolPath,
+    event: argStr('--event=', 'schedule'),
+    mode: argStr('--mode=', 'full'),
+    minNewDebuts: argNum('--min-new-debuts=', 200),
+    minObservedRatio: argNum('--min-observed-ratio=', 0.75),
+  });
+
+  if (process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${result.skip ? 'true' : 'false'}\n`);
+  }
+  console.log(JSON.stringify(result));
+}

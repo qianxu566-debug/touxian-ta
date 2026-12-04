@@ -30,6 +30,7 @@ CATALOG_BASE_DATE = '2026-11-26'
 
 out = Path(sys.argv[1])
 catalog_src = Path(sys.argv[2]) if len(sys.argv) > 2 else Path('catalog.gz')
+debut_pool_src = Path(sys.argv[3]) if len(sys.argv) > 3 else Path('debut-pool.json.gz')
 
 out.mkdir(parents=True, exist_ok=True)
 (out / 'history').mkdir(exist_ok=True)
@@ -68,7 +69,7 @@ def intro_preview(intro):
 
 
 # 0. Load catalog_map early so compact history snapshots can omit redundant strings
-def best_cover_url(book_obj, now_s):
+def best_cover_url(book_obj, now_s, min_ttl_s=0):
     best_u = ''
     best_exp = 0
     for k in ('longCoverUrl', 'freshCoverUrl', 'coverUrl'):
@@ -76,7 +77,7 @@ def best_cover_url(book_obj, now_s):
         if is_allowed_cover_url(u):
             qs = urlparse.parse_qs(urlparse.urlsplit(u).query)
             e = int(qs.get('x-expires', [str(int(now_s) + 86400)])[0])
-            if e > now_s and e > best_exp:
+            if e > now_s + min_ttl_s and e > best_exp:
                 best_exp = e
                 best_u = u
     return best_u, best_exp
@@ -1261,10 +1262,12 @@ if books_dir.exists():
 books_dir.mkdir(parents=True, exist_ok=True)
 
 bucket_maps = {f'{i:02d}': {} for i in range(BOOK_BUCKETS)}
+core_preview_ids = set()
 sharded_ids = set()
 for b in ordered_slim:
     bid = str(b['id'])
     sharded_ids.add(bid)
+    core_preview_ids.add(bid)
     bucket_maps[book_bucket_id(bid)][bid] = build_shard_book(b)
 
 for bid, m in extra_books.items():
@@ -1272,19 +1275,564 @@ for bid, m in extra_books.items():
     if bid_s in sharded_ids:
         continue
     sharded_ids.add(bid_s)
+    core_preview_ids.add(bid_s)
     ex_item = dict(m)
     ex_item['id'] = bid_s
     bucket_maps[book_bucket_id(bid_s)][bid_s] = build_shard_book(ex_item)
 
-bucket_bytes_total = 0
-bucket_max_bytes = 0
-shard_ref_date = latest_date or latest_rank_date
+# 4b. Compile Independent Debut Pool (debut-pool.json.gz + debut-pre.json.gz)
+raw_debut_pool = {}
+if debut_pool_src.exists():
+    try:
+        with gzip.open(debut_pool_src, 'rt', encoding='utf-8') as fh:
+            raw_debut_pool = json.load(fh)
+    except Exception:
+        raw_debut_pool = {}
+
+raw_dp_books = raw_debut_pool.get('books') if isinstance(raw_debut_pool.get('books'), dict) else {}
+dp_candidates = [ref_today] if ref_today else []
+if isinstance(raw_debut_pool.get('lastRunDay'), str) and len(raw_debut_pool['lastRunDay']) == 10:
+    dp_candidates.append(raw_debut_pool['lastRunDay'])
+for _entry in raw_dp_books.values():
+    if isinstance(_entry, dict) and _entry.get('state') == 'debut':
+        dd = _entry.get('debutDate')
+        if isinstance(dd, str) and len(dd) == 10:
+            dp_candidates.append(dd)
+debut_latest_date = max(dp_candidates) if dp_candidates else CATALOG_BASE_DATE
+debut_ref_d = date.fromisoformat(debut_latest_date)
+
+DP_TRIGGER_NAMES = ['w100k', 'w80k_r1k', 'newrank', 'hotrank', 'broke10k']
+DP_TRIGGER_IDX = {k: i for i, k in enumerate(DP_TRIGGER_NAMES)}
+
+
+def percentile_val(sorted_vals, pct):
+    n = len(sorted_vals)
+    if n == 0:
+        return None
+    if n == 1:
+        return sorted_vals[0]
+    pos = (n - 1) * pct
+    lo = int(pos)
+    hi = min(n - 1, lo + 1)
+    frac = pos - lo
+    return round(sorted_vals[lo] * (1 - frac) + sorted_vals[hi] * frac)
+
+
+def compute_debut_metrics(bid, debut_date, obs_map, rad_row, fallback_tr):
+    d_debut = date.fromisoformat(debut_date)
+    day_num = (debut_ref_d - d_debut).days + 1
+    end_cap = str(min(debut_ref_d, d_debut + timedelta(days=13)))
+    start_win_end = str(d_debut + timedelta(days=3))
+    sorted_days = sorted(d for d in obs_map.keys() if d <= debut_latest_date)
+
+    r_start, d_start = None, None
+    for d_s in sorted_days:
+        if debut_date <= d_s <= start_win_end:
+            val = obs_map[d_s][0]
+            if val is not None:
+                r_start, d_start = val, d_s
+                break
+    r_end, d_end = None, None
+    for d_e in reversed(sorted_days):
+        if debut_date <= d_e <= end_cap:
+            val = obs_map[d_e][0]
+            if val is not None:
+                r_end, d_end = val, d_e
+                break
+
+    if d_start and d_end and d_end > d_start and r_start is not None and r_end is not None:
+        period_gain = r_end - r_start
+        span_days = max(1, (date.fromisoformat(d_end) - date.fromisoformat(d_start)).days)
+        daily_avg = round(period_gain / span_days)
+    elif rad_row and rad_row[4] is not None:
+        period_gain = rad_row[4]
+        daily_avg = rad_row[5]
+    elif fallback_tr and fallback_tr[1] is not None:
+        period_gain = fallback_tr[1]
+        daily_avg = fallback_tr[1]
+    else:
+        period_gain = None
+        daily_avg = None
+
+    d1, d7, dw1 = None, None, None
+    if sorted_days:
+        last_d = sorted_days[-1]
+        last_rc, last_wn = obs_map[last_d]
+        if len(sorted_days) >= 2:
+            prev_d = sorted_days[-2]
+            prev_rc, prev_wn = obs_map[prev_d]
+            if (date.fromisoformat(last_d) - date.fromisoformat(prev_d)).days <= 3:
+                if last_rc is not None and prev_rc is not None:
+                    d1 = last_rc - prev_rc
+                if last_wn is not None and prev_wn is not None:
+                    dw1 = max(0, last_wn - prev_wn)
+        min_7d = str(date.fromisoformat(last_d) - timedelta(days=7))
+        cands7 = [d for d in sorted_days if min_7d <= d < last_d and obs_map[d][0] is not None]
+        if cands7 and last_rc is not None:
+            d7 = last_rc - obs_map[cands7[0]][0]
+
+    return day_num, period_gain, daily_avg, d1, d7, dw1, sorted_days
+
+
+unified_debut_ids = sorted(
+    {bid for bid, e in raw_dp_books.items() if isinstance(e, dict) and e.get('state') == 'debut'}
+    | set(debut_books.keys())
+)
+debut_items = []
+debut_date_set = set()
+debut_cat_set = set()
+debut_tag_set = set()
+debut_shard_extra = {}
+benchmark_samples = {'男频': {d: [] for d in range(1, 15)}, '女频': {d: [] for d in range(1, 15)}}
+debut_today_male = 0
+debut_today_female = 0
+debut_today_count = 0
+
+for bid in unified_debut_ids:
+    if bid in quarantined_ids:
+        continue
+    dp_e = raw_dp_books.get(bid)
+    if dp_e and dp_e.get('state') == 'baseline':
+        continue
+    cat_b = catalog_map.get(bid)
+    meta_b = rank_meta.get(bid)
+    rad_r = debut_books.get(bid)
+    if not dp_e and not rad_r:
+        continue
+
+    status = (dp_e or {}).get('status') or (cat_b or {}).get('status') or (meta_b or {}).get('status') or ''
+    if status == '已完结':
+        continue
+    words = (dp_e or {}).get('words')
+    if not isinstance(words, int) or words <= 0:
+        words = (cat_b or {}).get('words') or (meta_b or {}).get('words')
+    if isinstance(words, int) and words > 600000:
+        continue
+
+    cand_dates = []
+    if dp_e and isinstance(dp_e.get('debutDate'), str) and len(dp_e['debutDate']) == 10:
+        cand_dates.append(dp_e['debutDate'])
+    if rad_r and isinstance(rad_r[0], str) and len(rad_r[0]) == 10:
+        cand_dates.append(rad_r[0])
+    if not cand_dates:
+        continue
+    debut_date = min(cand_dates)
+    day_num_chk = (debut_ref_d - date.fromisoformat(debut_date)).days + 1
+    if day_num_chk < 1 or day_num_chk > 30:
+        continue
+
+    title = (dp_e or {}).get('title') or (cat_b or {}).get('title') or (meta_b or {}).get('title') or ''
+    if not title:
+        continue
+    author = (dp_e or {}).get('author') or (cat_b or {}).get('author') or (meta_b or {}).get('author') or ''
+    ch = (dp_e or {}).get('ch') or ''
+    if ch not in ('男频', '女频'):
+        if cat_b:
+            ch = resolve_effective_channel(cat_b, bid)
+        elif meta_b:
+            ch = meta_b.get('channel') or ''
+    primary_list = []
+    if dp_e and dp_e.get('cat'):
+        primary_list = [dp_e['cat']]
+    elif cat_b and cat_b.get('primary'):
+        primary_list = list(cat_b['primary'])
+    elif meta_b and meta_b.get('primary'):
+        primary_list = list(meta_b['primary'])
+    cat_name = primary_list[0] if primary_list else ''
+
+    merged_tags = []
+    seen_t = set()
+    for t_src in ((dp_e or {}).get('tags') or [], (cat_b or {}).get('tags') or [], (meta_b or {}).get('tags') or []):
+        for t in t_src:
+            ts = str(t or '').strip()
+            if ts and ts != '全部分类' and ts != cat_name and ts not in seen_t:
+                seen_t.add(ts)
+                merged_tags.append(ts)
+                if len(merged_tags) >= 12:
+                    break
+
+    start_str = (dp_e or {}).get('start') or (book_dates.get(bid) or {}).get('start') or ''
+    lpt = (dp_e or {}).get('lpt') or (cat_b or {}).get('lastUpdate') or (meta_b or {}).get('lastUpdate')
+    sc_val, sc_cnt = resolve_score(bid, cat_b or meta_b)
+
+    # Guarantee >1h durable Web CDN cover URL (filters out 0.2h library URLs & fanqiesdkpic.com)
+    cover_u = ''
+    best_cov_exp = 0
+    for src_obj in (cat_b, dp_e, meta_b):
+        if not isinstance(src_obj, dict):
+            continue
+        cu, ce = best_cover_url(src_obj, now_s, min_ttl_s=3600)
+        if cu and ce > best_cov_exp:
+            best_cov_exp = ce
+            cover_u = cu
+
+    full_intro = ((cat_b or {}).get('intro') or (dp_e or {}).get('intro') or (meta_b or {}).get('intro') or '').strip()
+    intro_prev = intro_preview(full_intro)
+
+    obs_map = {}
+    for d_s in all_obs_dates:
+        if bid in daily_obs[d_s]:
+            obs_map[d_s] = daily_obs[d_s][bid]
+    for (r_bid, r_d), r_rc in rank_readers_by_day.items():
+        if r_bid == bid and r_d not in obs_map:
+            obs_map[r_d] = (r_rc, None)
+    if dp_e and isinstance(dp_e.get('hist'), dict):
+        for h_d, h_arr in dp_e['hist'].items():
+            if isinstance(h_arr, list) and len(h_arr) >= 1 and isinstance(h_arr[0], int):
+                h_wn = h_arr[1] if len(h_arr) >= 2 and isinstance(h_arr[1], int) and h_arr[1] > 0 else None
+                obs_map[h_d] = (h_arr[0], h_wn)
+
+    tr = trends_books.get(bid)
+    day_num, period_gain, daily_avg, d1, d7, dw1, sorted_obs_days = compute_debut_metrics(
+        bid, debut_date, obs_map, rad_r, tr
+    )
+    if tr:
+        if d1 is None and tr[1] is not None:
+            d1 = tr[1]
+        if d7 is None and tr[3] is not None:
+            d7 = tr[3]
+        if dw1 is None and tr[7] is not None:
+            dw1 = tr[7]
+
+    cur_readers = None
+    if sorted_obs_days:
+        cur_readers = obs_map[sorted_obs_days[-1]][0]
+    if cur_readers is None:
+        cur_readers = (tr[0] if tr else None) or (dp_e or {}).get('readers') or (cat_b or {}).get('readers') or (meta_b or {}).get('readers')
+
+    trigs = []
+    seen_tr = set()
+    for t_list in ((dp_e or {}).get('triggers') or [], (rad_r[1] if rad_r else [])):
+        for tk in t_list:
+            if tk in DP_TRIGGER_IDX and tk not in seen_tr:
+                seen_tr.add(tk)
+                trigs.append(tk)
+    trig_mask = 0
+    for tk in trigs:
+        trig_mask |= 1 << DP_TRIGGER_IDX[tk]
+
+    best_pos = (dp_e or {}).get('bestNewPos')
+    if rad_r and rad_r[6] is not None:
+        best_pos = min(best_pos, rad_r[6]) if best_pos is not None else rad_r[6]
+    if rad_r and rad_r[2] and ('newrank' in seen_tr or 'hotrank' in seen_tr):
+        label = rad_r[2]
+    elif dp_e and dp_e.get('bestNewCat') and best_pos is not None:
+        label = f"{dp_e['bestNewCat']}新书榜 · 最高第{best_pos}名"
+    elif 'w80k_r1k' in seen_tr and 'w100k' not in seen_tr:
+        label = '8 万字起量破千'
+    elif 'w100k' in seen_tr:
+        label = '连载突破 10 万字'
+    elif rad_r and rad_r[2]:
+        label = rad_r[2]
+    else:
+        label = '首秀达标'
+
+    if debut_date == debut_latest_date:
+        debut_today_count += 1
+        if ch == '男频':
+            debut_today_male += 1
+        elif ch == '女频':
+            debut_today_female += 1
+
+    # Record 14-day benchmark samples by cohort day
+    if ch in benchmark_samples:
+        d_deb_obj = date.fromisoformat(debut_date)
+        for d_s in sorted_obs_days:
+            n_day = (date.fromisoformat(d_s) - d_deb_obj).days + 1
+            if 1 <= n_day <= 14 and obs_map[d_s][0] is not None:
+                benchmark_samples[ch][n_day].append(obs_map[d_s][0])
+
+    # Keep up to 30 days of observations for series
+    recent_obs_days = sorted_obs_days[-30:]
+    for d_s in recent_obs_days:
+        debut_date_set.add(d_s)
+    if cat_name:
+        debut_cat_set.add(cat_name)
+    for tn in merged_tags:
+        debut_tag_set.add(tn)
+
+    debut_items.append({
+        'id': bid,
+        'title': title,
+        'author': author,
+        'ch': ch,
+        'cat': cat_name,
+        'tags': merged_tags,
+        'words': words,
+        'readers': cur_readers,
+        'status': status or '连载中',
+        'lpt': lpt if isinstance(lpt, int) and lpt > 946684800 else None,
+        'start': start_str,
+        'coverUrl': cover_u,
+        'introPreview': intro_prev,
+        'fullIntro': full_intro,
+        'debutDate': debut_date,
+        'dayNum': day_num,
+        'trigMask': trig_mask,
+        'label': label,
+        'periodGain': period_gain,
+        'dailyAvg': daily_avg,
+        'bestPos': best_pos,
+        'score': sc_val,
+        'scoreCount': sc_cnt if sc_cnt > 0 else None,
+        'd1': d1,
+        'd7': d7,
+        'dw1': dw1,
+        'obsDays': recent_obs_days,
+        'obsMap': obs_map,
+    })
+
+    if bid not in catalog_ids:
+        debut_shard_extra[bid] = {
+            'id': bid,
+            'title': title,
+            'author': author,
+            'intro': full_intro,
+            'status': status or '连载中',
+            'words': words,
+            'readers': cur_readers,
+            'tags': merged_tags,
+            'primary': primary_list,
+            'channel': ch or '共用',
+            'coverUrl': cover_u,
+            'lastUpdate': lpt if isinstance(lpt, int) and lpt > 946684800 else None,
+            'start': start_str,
+            'score': sc_val,
+            'scoreCount': sc_cnt if sc_cnt > 0 else None,
+            'obsDays': recent_obs_days,
+            'obsMap': obs_map,
+            'd1': d1,
+            'd7': d7,
+            'dw1': dw1,
+        }
+
+dp_dates = sorted(debut_date_set)
+dp_date_idx = {d: i for i, d in enumerate(dp_dates)}
+dp_cats = sorted(debut_cat_set)
+dp_cat_idx = {c: i for i, c in enumerate(dp_cats)}
+dp_tags = sorted(debut_tag_set)
+dp_tag_idx = {t: i for i, t in enumerate(dp_tags)}
+
+
+def encode_ch(ch_val):
+    return 1 if ch_val == '男频' else (0 if ch_val == '女频' else (2 if ch_val == '共用' else -1))
+
+
+def encode_dp_rows(items_list):
+    rows_out = []
+    for idx, it in enumerate(sorted(items_list, key=lambda x: (-(x['readers'] or 0), x['id']))):
+        s_pts = [[dp_date_idx[d], it['obsMap'][d][0]] for d in it['obsDays'] if it['obsMap'][d][0] is not None]
+        rows_out.append([
+            it['id'],
+            it['title'],
+            it['author'],
+            encode_ch(it['ch']),
+            dp_cat_idx.get(it['cat'], -1),
+            [dp_tag_idx[t] for t in it['tags'] if t in dp_tag_idx],
+            it['words'],
+            it['readers'],
+            1 if it['status'] != '已完结' else 0,
+            it['lpt'],
+            it['start'] or None,
+            it['coverUrl'] or '',
+            it['introPreview'] if idx < 300 else '',
+            it['debutDate'],
+            it['dayNum'],
+            it['trigMask'],
+            it['label'],
+            it['periodGain'],
+            it['dailyAvg'],
+            it['bestPos'],
+            it['score'],
+            it['scoreCount'],
+            it['d1'],
+            it['d7'],
+            it['dw1'],
+            s_pts,
+            [],
+        ])
+    return rows_out
+
+
+def build_cat_stats(items_list):
+    win7_cut = str(debut_ref_d - timedelta(days=6))
+    out_stats = {'latest': {'男频': [], '女频': []}, 'win7': {'男频': [], '女频': []}}
+    for ch_name in ('男频', '女频'):
+        for scope_k, fn in (('latest', lambda x: x['debutDate'] == debut_latest_date), ('win7', lambda x: x['debutDate'] >= win7_cut)):
+            grp = {}
+            for it in items_list:
+                if it['ch'] == ch_name and it['cat'] and fn(it):
+                    grp.setdefault(it['cat'], []).append(it['readers'])
+            rows_s = []
+            for cname in sorted(grp.keys()):
+                vals = sorted(v for v in grp[cname] if isinstance(v, int))
+                med = percentile_val(vals, 0.5) if vals else None
+                rows_s.append([cname, len(grp[cname]), med])
+            rows_s.sort(key=lambda r: (-r[1], r[0]))
+            out_stats[scope_k][ch_name] = rows_s
+    return out_stats
+
+
+dp_benchmarks = {}
+for ch_name in ('男频', '女频'):
+    b_rows = []
+    for n_day in range(1, 15):
+        vals = sorted(benchmark_samples[ch_name][n_day])
+        if vals:
+            b_rows.append([
+                n_day,
+                len(vals),
+                percentile_val(vals, 0.25),
+                percentile_val(vals, 0.50),
+                percentile_val(vals, 0.75),
+                percentile_val(vals, 0.90),
+            ])
+        else:
+            b_rows.append([n_day, 0, None, None, None, None])
+    dp_benchmarks[ch_name] = b_rows
+
+debut_pool_payload = {
+    'latestDate': debut_latest_date,
+    'dates': dp_dates,
+    'cats': dp_cats,
+    'tags': dp_tags,
+    'triggers': DP_TRIGGER_NAMES,
+    'counts': {
+        'total': len(debut_items),
+        'today': debut_today_count,
+        'todayMale': debut_today_male,
+        'todayFemale': debut_today_female,
+    },
+    'catStats': build_cat_stats(debut_items),
+    'benchmarks': dp_benchmarks,
+    'books': encode_dp_rows(debut_items),
+}
+debut_pool_gz = gzip.compress(
+    json.dumps(debut_pool_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
+)
+assert len(debut_pool_gz) < 15 * 1024 * 1024, f'debut-pool.json.gz exceeds 15 MiB: {len(debut_pool_gz)}'
+(out / 'data' / 'debut-pool.json.gz').write_bytes(debut_pool_gz)
+debut_pool_ver = sha10(debut_pool_gz)
+
+# Encode pre-debut (50k..99.9k) books into separate lazy payload debut-pre.json.gz
+debut_item_ids = {it['id'] for it in debut_items}
+pre_items = []
+pre_cat_set = set()
+pre_tag_set = set()
+for bid in sorted(raw_dp_books.keys()):
+    if bid in debut_item_ids or bid in quarantined_ids:
+        continue
+    dp_e = raw_dp_books[bid]
+    if not isinstance(dp_e, dict) or dp_e.get('state') != 'pre':
+        continue
+    last_seen = dp_e.get('lastSeen') or dp_e.get('firstSeen') or ''
+    if not last_seen or len(last_seen) != 10 or (debut_ref_d - date.fromisoformat(last_seen)).days > 14:
+        continue
+    status = dp_e.get('status') or '连载中'
+    if status == '已完结':
+        continue
+    words = dp_e.get('words')
+    if not isinstance(words, int) or words < 50000 or words >= 100000:
+        continue
+    title = dp_e.get('title') or ''
+    if not title:
+        continue
+    ch = dp_e.get('ch') or ''
+    cat_name = dp_e.get('cat') or ''
+    tags_list = [str(t).strip() for t in (dp_e.get('tags') or []) if t and t != cat_name][:12]
+    if cat_name:
+        pre_cat_set.add(cat_name)
+    for tn in tags_list:
+        pre_tag_set.add(tn)
+    cover_u, _ = best_cover_url(dp_e, now_s, min_ttl_s=3600)
+    full_intro = (dp_e.get('intro') or '').strip()
+    intro_prev = intro_preview(full_intro)
+    pre_items.append({
+        'id': bid,
+        'title': title,
+        'author': dp_e.get('author') or '',
+        'ch': ch,
+        'cat': cat_name,
+        'tags': tags_list,
+        'words': words,
+        'readers': dp_e.get('readers'),
+        'status': status,
+        'lpt': dp_e.get('lpt'),
+        'start': dp_e.get('start') or (book_dates.get(bid) or {}).get('start') or '',
+        'coverUrl': cover_u,
+        'introPreview': intro_prev,
+        'firstSeen': dp_e.get('firstSeen') or last_seen,
+        'lastSeen': last_seen,
+    })
+    if bid not in sharded_ids and bid not in debut_shard_extra:
+        debut_shard_extra[bid] = {
+            'id': bid,
+            'title': title,
+            'author': dp_e.get('author') or '',
+            'intro': full_intro,
+            'status': status,
+            'words': words,
+            'readers': dp_e.get('readers'),
+            'tags': tags_list,
+            'primary': [cat_name] if cat_name else [],
+            'channel': ch or '共用',
+            'coverUrl': cover_u,
+            'lastUpdate': dp_e.get('lpt'),
+            'start': dp_e.get('start') or (book_dates.get(bid) or {}).get('start') or '',
+        }
+
+pre_cats = sorted(pre_cat_set)
+pre_cat_idx = {c: i for i, c in enumerate(pre_cats)}
+pre_tags = sorted(pre_tag_set)
+pre_tag_idx = {t: i for i, t in enumerate(pre_tags)}
+pre_rows = []
+for idx, it in enumerate(sorted(pre_items, key=lambda x: (-(x['readers'] or 0), -(x['words'] or 0), x['id']))):
+    pre_rows.append([
+        it['id'],
+        it['title'],
+        it['author'],
+        encode_ch(it['ch']),
+        pre_cat_idx.get(it['cat'], -1),
+        [pre_tag_idx[t] for t in it['tags'] if t in pre_tag_idx],
+        it['words'],
+        it['readers'],
+        1,
+        it['lpt'],
+        it['start'] or None,
+        it['coverUrl'] or '',
+        it['introPreview'] if idx < 200 else '',
+        it['firstSeen'],
+        it['lastSeen'],
+    ])
+
+debut_pre_payload = {
+    'latestDate': debut_latest_date,
+    'cats': pre_cats,
+    'tags': pre_tags,
+    'count': len(pre_rows),
+    'books': pre_rows,
+}
+debut_pre_gz = gzip.compress(
+    json.dumps(debut_pre_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
+)
+(out / 'data' / 'debut-pre.json.gz').write_bytes(debut_pre_gz)
+debut_pre_ver = sha10(debut_pre_gz)
+
+# Build card-intros BEFORE overlaying debut_shard_extra so subVers.cardIntros stays 100% invariant
 card_intros_dir = out / 'data' / 'card-intros'
 card_intros_dir.mkdir(exist_ok=True)
 card_intro_hasher = hashlib.sha1()
 for bkey in sorted(bucket_maps.keys()):
     bmap = bucket_maps[bkey]
-    previews = {bid: intro_preview(book['intro']) for bid, book in sorted(bmap.items()) if book.get('intro')}
+    previews = {
+        bid: intro_preview(book['intro'])
+        for bid, book in sorted(bmap.items())
+        if book.get('intro')
+    }
     card_intro_gz = gzip.compress(
         json.dumps(previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
         compresslevel=6,
@@ -1292,6 +1840,66 @@ for bkey in sorted(bucket_maps.keys()):
     )
     (card_intros_dir / f'b{bkey}.json.gz').write_bytes(card_intro_gz)
     card_intro_hasher.update(f'{bkey}:'.encode('utf-8') + card_intro_gz)
+card_intro_ver = card_intro_hasher.hexdigest()[:10]
+
+# Build dedicated debut-intros buckets for lazy preview loading on deeper pages (>300)
+debut_intro_buckets = {f'{i:02d}': {} for i in range(BOOK_BUCKETS)}
+for it in debut_items:
+    if it.get('introPreview'):
+        debut_intro_buckets[book_bucket_id(it['id'])][it['id']] = it['introPreview']
+for it in pre_items:
+    if it.get('introPreview'):
+        debut_intro_buckets[book_bucket_id(it['id'])].setdefault(it['id'], it['introPreview'])
+
+debut_intros_dir = out / 'data' / 'debut-intros'
+debut_intros_dir.mkdir(exist_ok=True)
+debut_intro_hasher = hashlib.sha1()
+for bkey in sorted(debut_intro_buckets.keys()):
+    d_previews = {bid: txt for bid, txt in sorted(debut_intro_buckets[bkey].items())}
+    d_intro_gz = gzip.compress(
+        json.dumps(d_previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+        compresslevel=6,
+        mtime=0,
+    )
+    (debut_intros_dir / f'b{bkey}.json.gz').write_bytes(d_intro_gz)
+    debut_intro_hasher.update(f'{bkey}:'.encode('utf-8') + d_intro_gz)
+debut_intros_ver = debut_intro_hasher.hexdigest()[:10]
+
+# Add non-main-catalog debut & pre books into books/b00..b99.json.gz for full-intro expansion & detail pages
+d_idxs = {d: idx for idx, d in enumerate(series_dates)}
+for bid_s, dex in sorted(debut_shard_extra.items()):
+    if bid_s in catalog_ids:
+        continue
+    sharded_ids.add(bid_s)
+    s_entry = build_shard_book(dex)
+    if dex.get('start'):
+        s_entry['start'] = dex['start']
+    if dex.get('obsDays'):
+        obs_days = dex['obsDays']
+        if all(d in d_idxs for d in obs_days):
+            o_pts = [[d_idxs[d], dex['obsMap'][d][0]] for d in obs_days if dex['obsMap'][d][0] is not None]
+            w_pts = [[d_idxs[d], dex['obsMap'][d][1]] for d in obs_days if dex['obsMap'][d][1] is not None]
+        else:
+            local_idxs = {d: idx for idx, d in enumerate(obs_days)}
+            o_pts = [[local_idxs[d], dex['obsMap'][d][0]] for d in obs_days if dex['obsMap'][d][0] is not None]
+            w_pts = [[local_idxs[d], dex['obsMap'][d][1]] for d in obs_days if dex['obsMap'][d][1] is not None]
+            s_entry['td'] = obs_days
+        if o_pts:
+            s_entry['t'] = [dex.get('readers'), dex.get('d1'), None, dex.get('d7'), None, None, None, dex.get('dw1'), o_pts]
+        if w_pts:
+            s_entry['w'] = w_pts
+    b_bucket = bucket_maps[book_bucket_id(bid_s)]
+    if bid_s in b_bucket and b_bucket[bid_s].get('badges') and not s_entry.get('badges'):
+        s_entry['badges'] = b_bucket[bid_s]['badges']
+    if bid_s in b_bucket and b_bucket[bid_s].get('ms') and not s_entry.get('ms'):
+        s_entry['ms'] = b_bucket[bid_s]['ms']
+    b_bucket[bid_s] = s_entry
+
+bucket_bytes_total = 0
+bucket_max_bytes = 0
+shard_ref_date = latest_date or latest_rank_date
+for bkey in sorted(bucket_maps.keys()):
+    bmap = bucket_maps[bkey]
     b_payload = {
         'v': data_ver,
         'd': shard_ref_date,
@@ -1307,7 +1915,6 @@ for bkey in sorted(bucket_maps.keys()):
     bucket_bytes_total += len(b_gz)
     if len(b_gz) > bucket_max_bytes:
         bucket_max_bytes = len(b_gz)
-card_intro_ver = card_intro_hasher.hexdigest()[:10]
 
 
 ge8k_books = [
@@ -1451,6 +2058,9 @@ sub_vers = {
     'hot': hot_ver,
     'intros': intro_vers,
     'cardIntros': card_intro_ver,
+    'debutPool': debut_pool_ver,
+    'debutPre': debut_pre_ver,
+    'debutIntros': debut_intros_ver,
 }
 
 boot_payload = {
@@ -1477,6 +2087,12 @@ boot_payload = {
         'rankDays': len(win_dates),
         'sweepCount': len(sweep_books),
         'debutCount': len(debut_books),
+        'debutPoolCount': len(debut_items),
+        'debutPreCount': len(pre_rows),
+        'debutTodayCount': debut_today_count,
+        'debutTodayMale': debut_today_male,
+        'debutTodayFemale': debut_today_female,
+        'debutLatestDate': debut_latest_date,
         'datedBooks': len(slim_book_dates),
         'scoredBooks': scored_count,
         'updatedBooks': updated_count,
@@ -1500,12 +2116,15 @@ print(
         {
             'latestDate': latest_date,
             'latestRankDate': latest_rank_date,
+            'debutLatestDate': debut_latest_date,
             'seriesDays': len(series_dates),
             'rankDays': len(all_rank_dates),
             'rankArchiveWeeks': len(kept_rank_dates),
             'trendsBooks': len(trends_books),
             'sweepBooks': len(sweep_books),
             'debutBooks': len(debut_books),
+            'debutPoolBooks': len(debut_items),
+            'debutPreBooks': len(pre_rows),
             'badgesBooks': len(badges),
             'extraBooks': len(extra_books),
             'quarantinedCount': len(quarantined_ids),
@@ -1514,6 +2133,8 @@ print(
             'subVers': sub_vers,
             'trendsBytes': (out / 'data' / 'trends.json.gz').stat().st_size,
             'radarBytes': (out / 'data' / 'radar.json.gz').stat().st_size,
+            'debutPoolBytes': len(debut_pool_gz),
+            'debutPreBytes': len(debut_pre_gz),
             'bootBytes': (out / 'data' / 'boot.json.gz').stat().st_size,
             'coreBytes': len(core_gz),
             'introBytes': intro_bytes,
