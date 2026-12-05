@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=42">
+<link rel="stylesheet" href="./assets/site.css?v=43">
 </head>
 <body>
 <header>
@@ -273,7 +273,7 @@
 import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=33';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
-import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=33';
+import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=34';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
 import {accountHost} from './assets/account-client.js?v=42';
 import {createAccountController} from './assets/account-controller.js?v=42';
@@ -360,9 +360,10 @@ let books=[], byBook=new Map(), belowSearchCutoff=new Map(), extraById=new Map()
 let debutPool=null, debutPoolById=new Map(), debutPre=null, debutPreById=new Map();
 let bootData=null, catalogReady=false;
 const categoryChannels=new Map(),mainNames=new Set();
-const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:'',debutPool:'',debutPre:'',debutIntros:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
-const activeTaskPromises=new Map();
-let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false, debutPoolReady=false, debutPreReady=false;
+const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:'',introsHot:'',debutPool:'',debutPre:'',debutIntros:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
+const activeTaskPromises=new Map(), introLoadingIds=new Set(), prefetchedShardBuckets=new Set();
+const isIntrosHotInFlight=()=>activeTaskPromises.has('introsHot');
+let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false, introsHotReady=false, debutPoolReady=false, debutPreReady=false;
 let introChunkTotal=0, introsLoaded=0, activeDataVer='', activeSubVers=null, syncingCount=0, introLoadStartedVer='';
 let activeIntroStream=null, dataSyncStarted=false;
 function verFor(key,idx=-1){
@@ -454,14 +455,22 @@ const warmCacheRows=await Promise.all([
   readCachedData('./data/radar.json.gz',{gz:true}),
   readCachedData('./data/book-dates.json.gz',{gz:true}),
   readCachedData('./data/hot.json',{gz:false}),
-  readCachedData('./data/catalog-covers.json.gz',{gz:true})
+  readCachedData('./data/catalog-covers.json.gz',{gz:true}),
+  readCachedData('./data/intros-hot.json.gz',{gz:true})
 ]);
-const [warmCore,warmTrends,warmRadar,warmDates,warmHot,warmCovers]=warmCacheRows;
+const [warmCore,warmTrends,warmRadar,warmDates,warmHot,warmCovers,warmIntrosHot]=warmCacheRows;
 if(warmCovers?.data&&typeof warmCovers.data==='object'){
   for(const [bid,url] of Object.entries(warmCovers.data)){
     if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
   }
   cachedVers.covers=warmCovers.ver||'';
+}
+if(warmIntrosHot?.data&&typeof warmIntrosHot.data==='object'){
+  for(const [bid,text] of Object.entries(warmIntrosHot.data)){
+    if(typeof text==='string'&&text)introStore.set(String(bid),text);
+  }
+  cachedVers.introsHot=warmIntrosHot.ver||'';
+  introsHotReady=true;
 }
 if(warmCore?.data?.books?.length){
   source=warmCore.data;
@@ -1412,7 +1421,8 @@ const cardIntroRequests=new Map();
 const MAX_CARD_INTRO_CONC=4;
 let cardIntroActive=0;
 const cardIntroWaiters=[];
-function runCardIntroLimited(fn){
+function runCardIntroLimited(fn,{priority=false}={}){
+  if(priority)return Promise.resolve().then(fn);
   if(cardIntroActive<MAX_CARD_INTRO_CONC){
     cardIntroActive++;
     return Promise.resolve().then(fn).finally(()=>{
@@ -1423,49 +1433,99 @@ function runCardIntroLimited(fn){
   }
   return new Promise(resolve=>cardIntroWaiters.push(()=>resolve(runCardIntroLimited(fn))));
 }
-async function fillCardIntro(btn){
-  const card=btn.closest('article.book');
-  const id=card?.dataset.id||'';
-  if(!id)return;
-  const immediate=knownCardPreview(lookupBook(id)||{id});
-  if(immediate){
-    btn.textContent=immediate;btn.hidden=false;
-    return;
+function introBucketDirFor(id){
+  const bid=String(id||'').trim();
+  const inMain=byBook.has(bid)||belowSearchCutoff.has(bid)||extraById.has(bid);
+  return (!inMain&&(mode==='debut'||debutPoolById.has(bid)||debutPreById.has(bid)))?'debut-intros':'card-intros';
+}
+function hydrateVisibleCardIntros(){
+  if(!listing)return;
+  for(const card of listing.querySelectorAll('article.book:not(.skelCard)')){
+    const id=card.dataset.id||'';
+    if(!id)continue;
+    const book=lookupBook(id)||{id};
+    const preview=knownCardPreview(book);
+    const blurbBtn=card.querySelector('.blurb');
+    if(preview&&blurbBtn&&blurbBtn.hidden){
+      blurbBtn.textContent=preview;blurbBtn.hidden=false;
+    }
+    const full=knownCardIntro(book);
+    if(full&&card.classList.contains('introOpen')){
+      const box=card.querySelector('.blurbFull');
+      if(box&&box.dataset.loading==='1'&&!box.hidden){
+        delete box.dataset.loading;
+        renderInlineIntro(box,full);
+      }
+    }
   }
-  const isDebutExtra=mode==='debut'&&!byBook.has(id);
-  const dir=isDebutExtra?'debut-intros':'card-intros';
-  const bucket=bookBucketId(id), ver=verFor(isDebutExtra?'debutIntros':'cardIntros');
+}
+function fetchIntroBucket(dir,bucket,{priority=false}={}){
+  const ver=verFor(dir==='debut-intros'?'debutIntros':'cardIntros');
   const key=dir+':'+ver+':'+bucket;
   if(!cardIntroRequests.has(key)){
-    const request=runCardIntroLimited(()=>fetchCached('./data/'+dir+'/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:15000,stallMs:15000,maxTotalMs:35000,retries:2}))
+    const request=runCardIntroLimited(()=>fetchCached('./data/'+dir+'/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:15000,stallMs:15000,maxTotalMs:35000,retries:2}),{priority})
       .then(res=>{
         const map=res.data;
         if(map&&typeof map==='object'){
-          for(const [k,v] of Object.entries(map)){
-            if(typeof v==='string'&&v)cardIntroPreviews.set(String(k),v);
-          }
+          applyIntroMap(map);
+          hydrateVisibleCardIntros();
         }
         return map;
       }).catch(()=>{cardIntroRequests.delete(key);return null;});
     cardIntroRequests.set(key,request);
   }
-  const previews=await cardIntroRequests.get(key);
-  const text=(typeof previews?.[id]==='string'&&previews[id])||knownCardPreview(lookupBook(id)||{id});
-  const liveBtn=btn.isConnected?btn:[...listing.querySelectorAll('article.book')].find(a=>a.dataset.id===id)?.querySelector('.blurb[hidden]');
-  if(text&&liveBtn&&liveBtn.hidden){
-    liveBtn.textContent=text;liveBtn.hidden=false;
+  return cardIntroRequests.get(key);
+}
+async function ensureFullIntro(id,{priority=false}={}){
+  const bid=String(id||'').trim();
+  if(!bid)return '';
+  const immediate=knownCardIntro(lookupBook(bid)||{id:bid});
+  if(immediate)return immediate;
+  if(!priority&&isIntrosHotInFlight()){
+    await activeTaskPromises.get('introsHot')?.catch(()=>{});
+    const afterHot=knownCardIntro(lookupBook(bid)||{id:bid});
+    if(afterHot)return afterHot;
+  }
+  const primaryDir=introBucketDirFor(bid);
+  const bucket=bookBucketId(bid);
+  await fetchIntroBucket(primaryDir,bucket,{priority});
+  let found=knownCardIntro(lookupBook(bid)||{id:bid});
+  if(!found&&priority){
+    const altDir=primaryDir==='debut-intros'?'card-intros':'debut-intros';
+    const hasAlt=altDir==='debut-intros'?(debutPoolById.has(bid)||debutPreById.has(bid)):(byBook.has(bid)||belowSearchCutoff.has(bid)||extraById.has(bid));
+    if(hasAlt){
+      await fetchIntroBucket(altDir,bucket,{priority});
+      found=knownCardIntro(lookupBook(bid)||{id:bid});
+    }
+  }
+  return found||'';
+}
+async function fillCardIntro(cardOrBtn){
+  const card=cardOrBtn?.matches?.('article.book')?cardOrBtn:cardOrBtn?.closest?.('article.book');
+  const id=card?.dataset.id||'';
+  if(!id)return;
+  const btn=card.querySelector('.blurb');
+  if(knownCardIntro(lookupBook(id)||{id})){
+    const preview=knownCardPreview(lookupBook(id)||{id});
+    if(preview&&btn&&btn.hidden){btn.textContent=preview;btn.hidden=false;}
     return;
   }
-  if(!previews&&card.isConnected){
-    const tries=Number(card.dataset.introRetry||0);
+  const text=await ensureFullIntro(id,{priority:false});
+  const preview=text||knownCardPreview(lookupBook(id)||{id});
+  const liveCard=card.isConnected?card:[...listing.querySelectorAll('article.book')].find(a=>a.dataset.id===id);
+  const liveBtn=liveCard?.querySelector('.blurb');
+  if(preview&&liveBtn&&liveBtn.hidden){
+    liveBtn.textContent=preview;liveBtn.hidden=false;
+  }
+  if(!text&&liveCard?.isConnected){
+    const tries=Number(liveCard.dataset.introRetry||0);
     if(tries<2){
-      card.dataset.introRetry=String(tries+1);
+      liveCard.dataset.introRetry=String(tries+1);
       setTimeout(()=>{
-        if(!card.isConnected)return;
-        const curBtn=card.querySelector('.blurb[hidden]');
-        if(!curBtn)return;
-        if(cardIntroObserver)cardIntroObserver.observe(card);
-        else void fillCardIntro(curBtn);
+        if(!liveCard.isConnected)return;
+        if(knownCardIntro(lookupBook(id)||{id}))return;
+        if(cardIntroObserver)cardIntroObserver.observe(liveCard);
+        else void fillCardIntro(liveCard);
       },2500);
     }
   }
@@ -1474,16 +1534,17 @@ const cardIntroObserver=typeof IntersectionObserver==='function'?new Intersectio
   for(const {target,isIntersecting} of entries){
     if(!isIntersecting)continue;
     cardIntroObserver.unobserve(target);
-    const btn=target.querySelector('.blurb[hidden]');
-    if(btn)void fillCardIntro(btn);
+    void fillCardIntro(target);
   }
-},{rootMargin:'320px 0px'}):null;
+},{rootMargin:'420px 0px'}):null;
 function watchCardIntros(){
   cardIntroObserver?.disconnect();
   if(listing.classList.contains('dense'))return;
-  for(const btn of listing.querySelectorAll('.blurb[hidden]')){
-    if(cardIntroObserver)cardIntroObserver.observe(btn.closest('article'));
-    else void fillCardIntro(btn);
+  for(const card of listing.querySelectorAll('article.book:not(.skelCard)')){
+    const id=card.dataset.id||'';
+    if(!id||knownCardIntro(lookupBook(id)||{id}))continue;
+    if(cardIntroObserver)cardIntroObserver.observe(card);
+    else void fillCardIntro(card);
   }
 }
 function renderInlineIntro(box,raw,message=''){
@@ -1521,10 +1582,13 @@ async function openInlineIntro(card,btn){
   renderInlineIntro(box,preview,'正在加载完整简介…');
   box.dataset.loading='1';
   try{
-    const shard=await loadBookShard(id,activeDataVer||'',{timeoutMs:9000,stallMs:9000,maxTotalMs:20000,retries:1});
-    const text=shard?.books?.[id]?.intro;
+    let text=await ensureFullIntro(id,{priority:true});
+    if(!text){
+      const shard=await loadBookShard(id,activeDataVer||'',{timeoutMs:9000,stallMs:9000,maxTotalMs:20000,retries:1});
+      text=shard?.books?.[id]?.intro||'';
+      if(typeof text==='string'&&text&&!introStore.has(id))introStore.set(id,text);
+    }
     if(typeof text==='string'&&text){
-      if(!introStore.has(id))introStore.set(id,text);
       if(!box.hidden)renderInlineIntro(box,text);
     }else if(!box.hidden)renderInlineIntro(box,preview);
   }catch{
@@ -1689,6 +1753,11 @@ async function hideSingleBookWithUndo(book){
   });
 }
 listing.addEventListener('touchstart',e=>{
+  const blurbTap=e.target.closest('.blurb');
+  if(blurbTap){
+    const tapId=blurbTap.closest('article.book')?.dataset.id||'';
+    if(tapId&&!knownCardIntro(lookupBook(tapId)||{id:tapId}))void ensureFullIntro(tapId,{priority:true});
+  }
   clearCardLongPress();
   if(e.touches.length!==1||window.innerWidth>680)return;
   const card=e.target.closest('article.book');
@@ -1713,6 +1782,55 @@ listing.addEventListener('touchmove',e=>{
 },{passive:true});
 listing.addEventListener('touchend',clearCardLongPress,{passive:true});
 listing.addEventListener('touchcancel',clearCardLongPress,{passive:true});
+let hoverPrefetchTimer=0, hoverPrefetchId='';
+function clearHoverPrefetch(){
+  if(hoverPrefetchTimer){clearTimeout(hoverPrefetchTimer);hoverPrefetchTimer=0;}
+  hoverPrefetchId='';
+}
+function bindBookIntentPrefetch(root,{includeCardHover=false}={}){
+  if(!root)return;
+  root.addEventListener('pointerover',e=>{
+    if(e.pointerType!=='mouse')return;
+    const openEl=e.target.closest('[data-open-book]');
+    const card=includeCardHover?e.target.closest('article.book:not(.skelCard)'):null;
+    const bid=(openEl?.dataset.openBook||card?.dataset.id||'').trim();
+    if(!bid){clearHoverPrefetch();return;}
+    const wantShard=Boolean(openEl||(includeCardHover&&listing.classList.contains('dense')));
+    const key=bid+(wantShard?'|s':'');
+    if(hoverPrefetchId===key)return;
+    clearHoverPrefetch();
+    hoverPrefetchId=key;
+    hoverPrefetchTimer=setTimeout(()=>{
+      hoverPrefetchTimer=0;
+      void ensureFullIntro(bid,{priority:false});
+      if(wantShard)prefetchBookShard(bid);
+    },120);
+  });
+  root.addEventListener('pointerout',e=>{
+    if(e.pointerType!=='mouse')return;
+    const rel=e.relatedTarget;
+    if(!rel||!root.contains(rel))clearHoverPrefetch();
+    else if(!rel.closest('[data-open-book],article.book:not(.skelCard)'))clearHoverPrefetch();
+  });
+  root.addEventListener('pointerdown',e=>{
+    if(e.pointerType!=='mouse'||e.button!==0)return;
+    const openEl=e.target.closest('[data-open-book]');
+    if(openEl){
+      const bid=openEl.dataset.openBook||'';
+      if(bid){
+        void ensureFullIntro(bid,{priority:true});
+        prefetchBookShard(bid);
+      }
+      return;
+    }
+    const blurbBtn=e.target.closest('.blurb');
+    if(blurbBtn){
+      const bid=blurbBtn.closest('article.book')?.dataset.id||'';
+      if(bid)void ensureFullIntro(bid,{priority:true});
+    }
+  });
+}
+bindBookIntentPrefetch(listing,{includeCardHover:true});
 listing.addEventListener('contextmenu',e=>{
   if(window.innerWidth<=680&&e.target.closest('article.book')&&!e.target.closest('.blurbFull'))e.preventDefault();
 });
@@ -2512,6 +2630,9 @@ function renderActiveDetail({preserveScroll=false}={}){
   const shard=shardByBook.get(bid);
   const wordSeries=Array.isArray(shard?.w)?shard.w:[];
   const milestones=Array.isArray(shard?.ms)?shard.ms:[];
+  const fullIntro=(book?.intro||'').trim();
+  const introPreview=!fullIntro&&book?knownCardPreview(book):'';
+  const introLoading=!fullIntro&&(introLoadingIds.has(bid)||shardMeta.loadingId===bid||isIntrosHotInFlight());
   const subLabels={history:'浏览足迹',blocks:'屏蔽管理',backup:'备份与恢复'};
   const customBackLabel=subPageReturnState?('返回'+(subLabels[subPageReturnState.myPage]||'我的')):'';
   view.innerHTML=renderDetailMarkup({
@@ -2538,6 +2659,8 @@ function renderActiveDetail({preserveScroll=false}={}){
     pool:poolList,
     similarRelaxed:detailSimilarRelaxed,
     introExpanded:detailIntroExpanded,
+    introPreview,
+    introLoading,
     toastMsg:detailToastMsg,
     wordSeries,
     milestones,
@@ -2562,6 +2685,27 @@ function ingestShardPayload(payload){
     const sid=String(item.id||id);
     shardByBook.set(sid,item);
     if(item.intro&&!introStore.has(sid))introStore.set(sid,item.intro);
+  }
+}
+function prefetchBookShard(id){
+  const bid=String(id||'').trim();
+  if(!bid||shardByBook.has(bid))return;
+  const bucket=bookBucketId(bid);
+  if(prefetchedShardBuckets.has(bucket))return;
+  prefetchedShardBuckets.add(bucket);
+  void loadBookShard(bid,activeDataVer||'').then(ingestShardPayload).catch(()=>{prefetchedShardBuckets.delete(bucket);});
+}
+async function ensureDetailIntro(id){
+  const bid=String(id||'').trim();
+  if(!bid||knownCardIntro(lookupBook(bid)||{id:bid}))return;
+  introLoadingIds.add(bid);
+  try{
+    await ensureFullIntro(bid,{priority:true});
+  }finally{
+    introLoadingIds.delete(bid);
+    if(activeBookId===bid&&document.body.classList.contains('detailMode')){
+      renderActiveDetail({preserveScroll:true});
+    }
   }
 }
 async function ensureBookShard(id,{force=false,preloadedPromise=null}={}){
@@ -2913,6 +3057,7 @@ function openBookDetail(id,opts={}){
   }else if(!opts.preserveScroll){
     window.scrollTo(0,0);
   }
+  void ensureDetailIntro(bid);
   ensureBookShard(bid,{preloadedPromise:opts.preloadedPromise||null});
   if(!coreReady&&failedTasks.has('core')&&!activeTaskPromises.has('core')&&(Date.now()-lastAutoCoreRetryMs)>=5000){
     lastAutoCoreRetryMs=Date.now();
@@ -3147,6 +3292,7 @@ el('bookDetailView').addEventListener('click',async e=>{
   }
 });
 el('bookDetailView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
+bindBookIntentPrefetch(el('bookDetailView'));
 
 el('shelfView').addEventListener('click',async e=>{
   if(e.target.closest('#shelfExploreBtn')){changeMode('search');return;}
@@ -3609,8 +3755,14 @@ function applyIntroMap(chunkObj){
     introStore.set(bid,text);
     const b=byBook.get(bid);
     if(b&&b.intro!==text){b.intro=text;textIndex.delete(b);touched=true;}
+    const below=belowSearchCutoff.get(bid);
+    if(below&&below.intro!==text){below.intro=text;textIndex.delete(below);}
     const eb=extraById.get(bid);
     if(eb&&eb.intro!==text){eb.intro=text;textIndex.delete(eb);}
+    const db=debutPoolById.get(bid);
+    if(db&&db.intro!==text){db.intro=text;textIndex.delete(db);}
+    const pb=debutPreById.get(bid);
+    if(pb&&pb.intro!==text){pb.intro=text;textIndex.delete(pb);}
   }
   if(touched)introTotal=books.filter(b=>b.intro?.trim()).length;
   return touched;
@@ -3877,6 +4029,18 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
     refreshViewAfter('all');
   });
 
+  const startIntrosHot=()=>runSyncTask('introsHot',async()=>{
+    const ihv=activeSubVers?.introsHot?(typeof activeSubVers.introsHot==='string'?activeSubVers.introsHot:''):'';
+    if(!ihv){introsHotReady=true;return;}
+    const res=await fetchCached('./data/intros-hot.json.gz',{gz:true,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,ver:ihv,forceNetwork:onlyFailed});
+    const touched=applyIntroMap(res.data);
+    cachedVers.introsHot=ihv;
+    introsHotReady=true;
+    hydrateVisibleCardIntros();
+    if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
+    if(touched&&filters().raw)applyFilters({keepPage:true,preserveIfSame:true});
+  });
+
   const wave1=[], queued=new Set();
   if((mode==='sweep'||mode==='debut'||priorityMode==='radar')&&need('radar')){wave1.push(startRadar());queued.add('radar');}
   if(need('core')){wave1.push(startCore());queued.add('core');}
@@ -3890,6 +4054,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   if(!queued.has('trends')&&need('trends'))wave2.push(startTrends());
   if(!queued.has('radar')&&need('radar'))wave2.push(startRadar());
   if(!queued.has('covers')&&need('covers')&&coreReady&&source?.separateCovers!==false)wave2.push(startCovers());
+  if(onlyFailed?failedTasks.has('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))wave2.push(startIntrosHot());
   if(wave2.length)await Promise.allSettled(wave2);
   if(mode==='debut'){
     if(onlyFailed?failedTasks.has('debutPool'):need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});

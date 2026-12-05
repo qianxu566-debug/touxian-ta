@@ -531,6 +531,8 @@ export function renderDetailMarkup(ctx) {
     pool = [],
     similarRelaxed = false,
     introExpanded = false,
+    introPreview = '',
+    introLoading = false,
     toastMsg = '',
     wordSeries = [],
     milestones = [],
@@ -573,9 +575,23 @@ export function renderDetailMarkup(ctx) {
   const m1 = trendObj ? windowMetric(trendObj, 1, trendsPayload?.dates) : { d: null };
   const m7 = trendObj ? windowMetric(trendObj, 7, trendsPayload?.dates) : { d: null };
 
+  const renderIntroParas = (paras) => paras.map((p, i) => `<p${i === 0 && (p.startsWith('【') || p.includes('｜') || p.includes('|')) ? ' class="blurbHook"' : ''}>${esc(p)}</p>`).join('');
   const introText = (book.intro || '').trim();
   const introParas = introText ? introText.split(/\n+/).map((s) => s.trim()).filter(Boolean) : [];
   const isLongIntro = introText.length > 150 || introParas.length > 3;
+  const previewText = !introText ? String(introPreview || '').trim() : '';
+  const previewParas = previewText ? previewText.split(/\n+/).map((s) => s.trim()).filter(Boolean) : [];
+  let introSectionHtml = '';
+  if (introParas.length) {
+    introSectionHtml = `<div class="dIntroBody${isLongIntro && !introExpanded ? ' clamped' : ''}" id="detailIntroBody">${renderIntroParas(introParas)}</div>
+             ${isLongIntro ? `<button type="button" class="dIntroToggle" id="detailIntroToggle" aria-expanded="${introExpanded}">${introExpanded ? '收起简介 ▴' : '展开全部简介 ▾'}</button>` : ''}`;
+  } else if (previewParas.length) {
+    introSectionHtml = `<div class="dIntroBody" id="detailIntroBody">${renderIntroParas(previewParas)}</div>${introLoading ? '<p class="dIntroStatus" role="status">正在加载完整简介…</p>' : ''}`;
+  } else if (introLoading) {
+    introSectionHtml = '<p class="dIntroStatus dIntroStatusSolo" role="status">正在加载作品简介…</p>';
+  } else {
+    introSectionHtml = '<p class="dIntroMissing">当前暂无简介（资料待补），可直接前往番茄官方查看最新章节与导读。</p>';
+  }
 
   const badgeHtml = renderRankBadges(radarPayload, book.id, book._badges || book.badges);
   const milestoneHtml = renderMilestonesTimeline(milestones);
@@ -678,10 +694,7 @@ export function renderDetailMarkup(ctx) {
           <h2>作品简介</h2>
           <a href="#detailSimilar" class="dJumpSimBtn" id="detailJumpSimilar">找相似 ↓</a>
         </div>
-        ${introParas.length
-          ? `<div class="dIntroBody${isLongIntro && !introExpanded ? ' clamped' : ''}" id="detailIntroBody">${introParas.map((p, i) => `<p${i === 0 && (p.startsWith('【') || p.includes('｜') || p.includes('|')) ? ' class="blurbHook"' : ''}>${esc(p)}</p>`).join('')}</div>
-             ${isLongIntro ? `<button type="button" class="dIntroToggle" id="detailIntroToggle" aria-expanded="${introExpanded}">${introExpanded ? '收起简介 ▴' : '展开全部简介 ▾'}</button>` : ''}`
-          : '<p class="dIntroMissing">当前暂无简介（资料待补），可直接前往番茄官方查看最新章节与导读。</p>'}
+        ${introSectionHtml}
       </section>
 
       <section class="dCard dActCard" aria-label="阅读与收藏操作">

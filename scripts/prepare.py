@@ -11,7 +11,8 @@ Outputs in _site/:
   - index.html, assets/*, catalog.gz
   - data/trends.json.gz  (same-origin compact 1d/7d/30d trends + single-day word diff + 30d sparkline series)
   - data/radar.json.gz   (precompiled index for 「扫榜」, 「首秀」, and全站名片榜单履历)
-  - data/card-intros/bNN.json.gz (short previews for visible book cards)
+  - data/card-intros/bNN.json.gz (full intros by book-id bucket)
+  - data/intros-hot.json.gz (top hot/ranked/debut full-intro pack)
   - data/book-dates.json.gz, data/hot.json
   - history/index.json, history/YYYY-MM-DD.json.gz (full Top-100 compact snapshots for 「排行榜」)
 """
@@ -1797,6 +1798,7 @@ for bid in sorted(raw_dp_books.keys()):
         'start': dp_e.get('start') or (book_dates.get(bid) or {}).get('start') or '',
         'coverUrl': cover_u,
         'introPreview': intro_prev,
+        'fullIntro': full_intro,
         'firstSeen': dp_e.get('firstSeen') or last_seen,
         'lastSeen': last_seen,
     })
@@ -1862,13 +1864,13 @@ card_intros_dir.mkdir(exist_ok=True)
 card_intro_hasher = hashlib.sha1()
 for bkey in sorted(bucket_maps.keys()):
     bmap = bucket_maps[bkey]
-    previews = {
-        bid: intro_preview(book['intro'])
+    full_intros = {
+        bid: book['intro']
         for bid, book in sorted(bmap.items())
         if book.get('intro')
     }
     card_intro_gz = gzip.compress(
-        json.dumps(previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+        json.dumps(full_intros, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
         compresslevel=6,
         mtime=0,
     )
@@ -1876,22 +1878,24 @@ for bkey in sorted(bucket_maps.keys()):
     card_intro_hasher.update(f'{bkey}:'.encode('utf-8') + card_intro_gz)
 card_intro_ver = card_intro_hasher.hexdigest()[:10]
 
-# Build dedicated debut-intros buckets for lazy preview loading on deeper pages (>300)
+# Build dedicated debut-intros buckets for full-intro lazy preload on deeper debut pages
 debut_intro_buckets = {f'{i:02d}': {} for i in range(BOOK_BUCKETS)}
 for it in debut_items:
-    if it.get('introPreview'):
-        debut_intro_buckets[book_bucket_id(it['id'])][it['id']] = it['introPreview']
+    d_txt = it.get('fullIntro') or it.get('introPreview')
+    if d_txt:
+        debut_intro_buckets[book_bucket_id(it['id'])][it['id']] = d_txt
 for it in pre_items:
-    if it.get('introPreview'):
-        debut_intro_buckets[book_bucket_id(it['id'])].setdefault(it['id'], it['introPreview'])
+    d_txt = it.get('fullIntro') or it.get('introPreview')
+    if d_txt:
+        debut_intro_buckets[book_bucket_id(it['id'])].setdefault(it['id'], d_txt)
 
 debut_intros_dir = out / 'data' / 'debut-intros'
 debut_intros_dir.mkdir(exist_ok=True)
 debut_intro_hasher = hashlib.sha1()
 for bkey in sorted(debut_intro_buckets.keys()):
-    d_previews = {bid: txt for bid, txt in sorted(debut_intro_buckets[bkey].items())}
+    d_intros = {bid: txt for bid, txt in sorted(debut_intro_buckets[bkey].items())}
     d_intro_gz = gzip.compress(
-        json.dumps(d_previews, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+        json.dumps(d_intros, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
         compresslevel=6,
         mtime=0,
     )
@@ -2084,6 +2088,75 @@ trends_gz = gzip.compress(
 (out / 'data' / 'trends.json.gz').write_bytes(trends_gz)
 trends_ver = sha10(trends_gz)
 
+discovery_preview = build_discovery_preview()
+full_intro_by_id = {}
+for bmap in bucket_maps.values():
+    for bid, item in bmap.items():
+        txt = (item.get('intro') or '').strip()
+        if txt:
+            full_intro_by_id[bid] = txt
+
+INTROS_HOT_CAP = 3500
+hot_intro_ids = []
+hot_intro_seen = set()
+
+
+def add_hot_intro(bid):
+    bid_s = str(bid or '').strip()
+    if not bid_s or bid_s in hot_intro_seen or bid_s not in full_intro_by_id:
+        return False
+    if len(hot_intro_ids) >= INTROS_HOT_CAP:
+        return False
+    hot_intro_seen.add(bid_s)
+    hot_intro_ids.append(bid_s)
+    return True
+
+
+for b in boot_books:
+    add_hot_intro(b['id'])
+for bid in sorted(discovery_preview.get('books', {}).keys()):
+    add_hot_intro(bid)
+
+if win_dates and latest_rank_date in win_dates:
+    today_bit = 1 << win_dates.index(latest_rank_date)
+    on_rank_ids = [
+        bid
+        for bid, row in sweep_books.items()
+        if any(lane[3] & today_bit for lane in row[0])
+    ]
+    on_rank_ids.sort(
+        key=lambda bid: (-(eff_readers(catalog_map.get(bid) or extra_books.get(bid) or {}) or 0), bid)
+    )
+    for bid in on_rank_ids[:1500]:
+        if not add_hot_intro(bid) and len(hot_intro_ids) >= INTROS_HOT_CAP:
+            break
+
+recent_debut_items = sorted(
+    debut_items,
+    key=lambda x: (
+        -(int(x['debutDate'].replace('-', '')) if x.get('debutDate') else 0),
+        -(x.get('readers') or 0),
+        x['id'],
+    ),
+)
+for it in recent_debut_items[:800]:
+    if not add_hot_intro(it['id']) and len(hot_intro_ids) >= INTROS_HOT_CAP:
+        break
+
+for b in ordered_slim:
+    if len(hot_intro_ids) >= INTROS_HOT_CAP:
+        break
+    add_hot_intro(b['id'])
+
+intros_hot_payload = {bid: full_intro_by_id[bid] for bid in sorted(hot_intro_ids)}
+intros_hot_gz = gzip.compress(
+    json.dumps(intros_hot_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6,
+    mtime=0,
+)
+(out / 'data' / 'intros-hot.json.gz').write_bytes(intros_hot_gz)
+intros_hot_ver = sha10(intros_hot_gz)
+
 sub_vers = {
     'core': core_ver,
     'covers': covers_ver,
@@ -2092,6 +2165,7 @@ sub_vers = {
     'dates': dates_ver,
     'hot': hot_ver,
     'intros': intro_vers,
+    'introsHot': intros_hot_ver,
     'cardIntros': card_intro_ver,
     'debutPool': debut_pool_ver,
     'debutPre': debut_pre_ver,
@@ -2135,7 +2209,7 @@ boot_payload = {
     'catCounts': cat_counts,
     'tagCounts': tag_counts,
     'books': boot_books,
-    'discovery': build_discovery_preview(),
+    'discovery': discovery_preview,
 }
 
 (out / 'data' / 'boot.json.gz').write_bytes(
@@ -2174,6 +2248,8 @@ print(
             'bootBytes': (out / 'data' / 'boot.json.gz').stat().st_size,
             'coreBytes': len(core_gz),
             'introBytes': intro_bytes,
+            'introsHotBytes': len(intros_hot_gz),
+            'introsHotCount': len(hot_intro_ids),
             'bookBucketBytesTotal': bucket_bytes_total,
             'bookBucketMaxBytes': bucket_max_bytes,
             'slimCatalogBytes': slim_cat_bytes,
