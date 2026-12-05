@@ -1,8 +1,8 @@
 name: 偷闲獭 12 小时封面续命与榜单刷新
 on:
   schedule:
-    # 北京时间 09:23 / 12:23 / 15:23 / 17:23 / 22:23（白天极速刷榜 + 13.5h 窗口自动续命 24h 封面）
-    - cron: '23 1,4,7,9,14 * * *'
+    # 北京时间 01:23 / 05:23 / 09:23 / 13:23 / 17:23 / 21:23（每 4 小时刷榜 + 16h 窗口自动续命 24h 封面）
+    - cron: '23 1,5,9,13,17,21 * * *'
   workflow_dispatch:
 permissions:
   contents: write
@@ -39,7 +39,7 @@ jobs:
         continue-on-error: true
         run: node scripts/discover.mjs catalog.gz --ranks-only
       - name: 仅续期即将到期的国内 CDN 封面直链（不写 Git 历史）
-        run: node scripts/observe.mjs catalog.gz --covers-only --concurrency=10 --delay=60 --max-minutes=25
+        run: node scripts/observe.mjs catalog.gz --covers-only --window-hours=16 --concurrency=10 --delay=60 --max-minutes=30
       - name: 更新滚动 Release 书目资产
         env:
           GH_TOKEN: ${{ github.token }}
