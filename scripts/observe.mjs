@@ -140,8 +140,12 @@ const conflicts = [...extraRankIds].filter((id) => books.has(id) &&
   books.get(id).detailVerifiedDay !== today);
 const priority = new Set(conflicts);
 const now = Date.now();
-const coverWindowHours = argNum('--window-hours=', 13.5);
+const coverWindowHours = argNum('--window-hours=', 16);
 const COVER_REFRESH_WINDOW_MS = coverWindowHours * 3600 * 1000;
+const needsCoverRefresh = (book) =>
+  Boolean(book) &&
+  (book.unavailDays || 0) < UNAVAIL_HIDE_DAYS &&
+  bestCoverExpiryMs(book) - now < COVER_REFRESH_WINDOW_MS;
 
 let rankPreObserved = 0;
 if (!coversOnly && !conflictsOnly && !missingUpdate && state) {
@@ -212,7 +216,7 @@ if (conflictsOnly) {
     } catch {}
   }
   const expiringIds = catalog.books
-    .filter((b) => (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS && bestCoverExpiryMs(b) - now < COVER_REFRESH_WINDOW_MS)
+    .filter((b) => needsCoverRefresh(b))
     .sort((a, b) => {
       const ia = String(a.id), ib = String(b.id);
       const ha = hotPos.has(ia) ? hotPos.get(ia) : (extraRankIds.has(ia) ? 100000 : 1e9);
@@ -225,7 +229,19 @@ if (conflictsOnly) {
 } else {
   const allTargets = [...new Set([...books.keys(), ...extraRankIds])];
   state.targetsCount = allTargets.length;
-  queue = [...conflicts, ...allTargets.filter((id) => !priority.has(id) && !state.rows[id] && !unavailableSet.has(id))];
+  const missingObs = [];
+  const refreshOnly = [];
+  for (const id of allTargets) {
+    if (priority.has(id) || unavailableSet.has(id)) continue;
+    if (!state.rows[id]) {
+      missingObs.push(id);
+    } else if (needsCoverRefresh(books.get(id))) {
+      refreshOnly.push(id);
+    }
+  }
+  // Refresh already-expired covers first, then soonest-expiring covers within the window.
+  refreshOnly.sort((a, b) => bestCoverExpiryMs(books.get(a)) - bestCoverExpiryMs(books.get(b)));
+  queue = [...conflicts, ...missingObs, ...refreshOnly];
 }
 
 if (limit > 0) queue = queue.slice(0, limit);
@@ -437,6 +453,9 @@ if (catalogChanged) {
 
 const nowEnd = Date.now();
 const validCovers = updatedBooks.filter((b) => bestCoverExpiryMs(b) > nowEnd).length;
+const expiredCovers = updatedBooks.filter(
+  (b) => (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS && bestCoverExpiryMs(b) <= nowEnd
+).length;
 const observedTotal = state ? Object.keys(state.rows).length : ok;
 const targetTotal = state ? state.targetsCount : queue.length;
 
@@ -459,6 +478,7 @@ console.log(
     coveragePct: targetTotal ? Number(((100 * observedTotal) / targetTotal).toFixed(1)) : 100,
     catalogBooks: updatedBooks.length,
     validCovers,
+    expiredCovers,
     validCoverPct: updatedBooks.length
       ? Number(((100 * validCovers) / updatedBooks.length).toFixed(1))
       : 0,

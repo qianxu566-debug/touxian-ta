@@ -59,6 +59,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
   const idNoChannel = '7000000000000000012';
   const idConflict = '7000000000000000013';
   const idExpiring = '7000000000000000014';
+  const idAlreadyObsExpiring = '7000000000000000015';
 
   const catalog = path.join(dir, 'catalog.gz');
   writeGzJson(catalog, {
@@ -111,7 +112,24 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
         rankObservedDay: date,
         freshCoverUrl: exp6h,
       },
+      {
+        id: idAlreadyObsExpiring,
+        title: 'AlreadyObservedTodayButExpiringCover',
+        readers: 18000,
+        words: 110000,
+        lastUpdate: 1750000000,
+        status: '已完结',
+        observed: iso,
+        channelChecked: iso,
+        detailVerifiedDay: date,
+        freshCoverUrl: exp6h,
+      },
     ],
+  });
+  writeGzJson(path.join(dir, 'data', 'days', `${date}.json.gz`), {
+    date,
+    rows: { [idAlreadyObsExpiring]: [Math.floor(now / 1000) - 3600, 18000, 110000] },
+    unavailable: [],
   });
   writeGzJson(path.join(dir, 'history', `${date}.json.gz`), {
     scopes: [{ ok: true, rows: [{ id: idConflict }] }],
@@ -156,7 +174,7 @@ globalThis.fetch = async (url) => {
   assert.equal(summary.rankPreObserved, 1);
 
   const calledIds = fs.readFileSync(callsLog, 'utf8').trim().split(/\r?\n/).sort();
-  assert.deepEqual(calledIds, [idNoChannel, idConflict, idExpiring].sort());
+  assert.deepEqual(calledIds, [idNoChannel, idConflict, idExpiring, idAlreadyObsExpiring].sort());
 
   const snap = readGzJson(path.join(dir, 'data', 'days', `${date}.json.gz`));
   assert.equal(snap.rows[idSkip][1], 50000);
@@ -396,17 +414,17 @@ test('updateCoverUrl keeps 7-day fqnovelpic URL stable while >72h remains on sam
   assert.equal(bookLowTtl.longCoverUrl, uSameNewSig);
 });
 
-test('observe.mjs --covers-only uses 13.5h window and avoids rewriting catalog.updated when queue is empty', (t) => {
+test('observe.mjs --covers-only uses 16h window and avoids rewriting catalog.updated when queue is empty', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'observe-window-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const now = Date.now();
   const originalUpdated = '2026-12-01T00:00:00.000Z';
-  const exp15h = `https://p6-novel-sign.byteimg.com/ok15h.image?x-expires=${Math.floor((now + 15 * 3600 * 1000) / 1000)}`;
+  const exp18h = `https://p6-novel-sign.byteimg.com/ok18h.image?x-expires=${Math.floor((now + 18 * 3600 * 1000) / 1000)}`;
   const catalog = path.join(dir, 'catalog.gz');
   writeGzJson(catalog, {
     updated: originalUpdated,
-    books: [{ id: '7000000000000000061', title: 'Healthy15h', readers: 20000, freshCoverUrl: exp15h }],
+    books: [{ id: '7000000000000000061', title: 'Healthy18h', readers: 20000, freshCoverUrl: exp18h }],
   });
 
   const mock = path.join(dir, 'mock-noop.mjs');
@@ -433,7 +451,7 @@ test('evaluateRunNeeded enforces idempotent daily/deep schedule checks cleanly',
   const now = Date.parse('2026-12-04T02:23:00Z'); // 10:23 CST -> today = 2026-12-04
   const today = cnDay(now);
   const exp18h = `https://p6-novel-sign.byteimg.com/cov.image?x-expires=${Math.floor((now + 18 * 3600 * 1000) / 1000)}`;
-  const exp6h = `https://p6-novel-sign.byteimg.com/cov-exp.image?x-expires=${Math.floor((now + 6 * 3600 * 1000) / 1000)}`;
+  const exp14h = `https://p6-novel-sign.byteimg.com/cov-exp.image?x-expires=${Math.floor((now + 14 * 3600 * 1000) / 1000)}`;
 
   const books = Array.from({ length: 10 }, (_, i) => ({
     id: `700000000000000010${i}`,
@@ -468,8 +486,8 @@ test('evaluateRunNeeded enforces idempotent daily/deep schedule checks cleanly',
   const resDeepDone = evaluateRunNeeded({ catalogPath, event: 'schedule', mode: 'deep', daysDir, historyDir: histDir, now });
   assert.equal(resDeepDone.skip, true);
 
-  // 4. Expiring covers prevent skip even if snapshots exist
-  const expiringBooks = books.map((b) => ({ ...b, freshCoverUrl: exp6h }));
+  // 4. Expiring covers (<15h default window) prevent skip even if snapshots exist
+  const expiringBooks = books.map((b) => ({ ...b, freshCoverUrl: exp14h }));
   writeGzJson(catalogPath, { books: expiringBooks });
   const resExp = evaluateRunNeeded({
     catalogPath,

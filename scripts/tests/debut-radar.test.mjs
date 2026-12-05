@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { writeGzJson } from '../lib.mjs';
+import { readGzJson, writeGzJson } from '../lib.mjs';
 import {
+  createListRateController,
   evaluateDebutTransition,
   pruneDebutPool,
   sanitizeDurableCover,
@@ -267,4 +269,101 @@ test('decodeDebutPool, decodeDebutPre, and evaluateDebutBook support new trigger
   const preB = preDecoded.books[0];
   assert.equal(evaluateDebutBook(preB, preB.id, { scope: 'debuted', winDays: 7, refDate: '2026-12-05' }), null);
   assert.ok(evaluateDebutBook(preB, preB.id, { scope: 'with_pre', winDays: 7, refDate: '2026-12-05' }));
+});
+
+test('createListRateController backs off through cooldown rounds and resets after recovery', async () => {
+  let fakeNow = 1000;
+  const sleeps = [];
+  const ctrl = createListRateController({
+    baseDelayMs: 550,
+    maxDelayMs: 1150,
+    emptyThreshold: 2,
+    maxCooldownRounds: 2,
+    cooldownDurationsMs: [5000, 10000],
+    shortBackoffMs: 100,
+    sleepFn: async (ms) => {
+      sleeps.push(ms);
+      fakeNow += ms;
+    },
+    nowFn: () => fakeNow,
+  });
+
+  const deadline = 200000;
+  // Empty #1 -> short backoff, no cooldown
+  const e1 = await ctrl.onError(new Error('空响应'), deadline);
+  assert.equal(e1.retry, true);
+  assert.equal(e1.cooled, false);
+  // Empty #2 -> triggers cooldown round 1 (5000ms) and bumps delay to 750ms
+  const e2 = await ctrl.onError(new Error('空响应'), deadline);
+  assert.equal(e2.retry, true);
+  assert.equal(e2.cooled, true);
+  assert.equal(ctrl.state.currentDelayMs, 750);
+  assert.equal(ctrl.state.cooldownRounds, 1);
+
+  // 3 consecutive successes reset cooldownRounds back to 0
+  ctrl.onSuccess();
+  ctrl.onSuccess();
+  ctrl.onSuccess();
+  assert.equal(ctrl.state.cooldownRounds, 0);
+
+  // Explicit HTTP 429 breaks immediately
+  const r429 = await ctrl.onError(Object.assign(new Error('HTTP 429'), { rateLimited: true }), deadline);
+  assert.equal(r429.broken, true);
+  assert.match(ctrl.state.brokenReason, /429/);
+});
+
+test('prepare.py exchanges fresher covers bidirectionally between catalog.gz and debut-pool.json.gz', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'prep-cov-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const now = Math.floor(Date.now() / 1000);
+  const expiredUrl = `https://p6-novel-sign.byteimg.com/old.image?x-expires=${now - 3600}`;
+  const freshDebutUrl = `https://p6-novel-sign.byteimg.com/fresh.image?x-expires=${now + 20 * 3600}`;
+  const longMainUrl = `https://p3-reading-sign.fqnovelpic.com/long.webp?x-expires=${now + 160 * 3600}`;
+
+  const idHealMain = '7700000000000000101';
+  const idHealDebut = '7700000000000000102';
+
+  const catPath = path.join(dir, 'catalog.gz');
+  const poolPath = path.join(dir, 'debut-pool.json.gz');
+  const siteDir = path.join(dir, '_site');
+
+  writeGzJson(catPath, {
+    updated: new Date().toISOString(),
+    books: [
+      { id: idHealMain, title: '主库过期首秀救活', author: '甲', status: '连载中', words: 120000, readers: 12000, freshCoverUrl: expiredUrl },
+      { id: idHealDebut, title: '主库7天封面同步首秀', author: '乙', status: '连载中', words: 130000, readers: 15000, longCoverUrl: longMainUrl },
+    ],
+  });
+  writeGzJson(poolPath, {
+    version: 1,
+    baseDate: '2026-12-05',
+    lastRunDay: '2026-12-05',
+    books: {
+      [idHealMain]: { state: 'debut', debutDate: '2026-12-05', title: '主库过期首秀救活', status: '连载中', words: 120000, readers: 12000, freshCoverUrl: freshDebutUrl, triggers: ['w100k'] },
+      [idHealDebut]: { state: 'debut', debutDate: '2026-12-05', title: '主库7天封面同步首秀', status: '连载中', words: 130000, readers: 15000, freshCoverUrl: expiredUrl, triggers: ['w100k'] },
+    },
+  });
+
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '../..');
+  fs.copyFileSync(path.join(repoRoot, 'index.html'), path.join(dir, 'index.html'));
+  fs.cpSync(path.join(repoRoot, 'assets'), path.join(dir, 'assets'), { recursive: true });
+
+  const pyCmd = process.platform === 'win32' ? 'python' : 'python3';
+  const out = execFileSync(pyCmd, [path.join(repoRoot, 'scripts', 'prepare.py'), siteDir, catPath, poolPath], {
+    cwd: dir,
+    encoding: 'utf8',
+  });
+  const stats = JSON.parse(out.trim().split(/\r?\n/).pop());
+  assert.equal(stats.coverHealth.valid, 2);
+  assert.equal(stats.coverHealth.expired, 0);
+
+  const mainCovers = readGzJson(path.join(siteDir, 'data', 'catalog-covers.json.gz'));
+  assert.equal(mainCovers[idHealMain], freshDebutUrl);
+  assert.equal(mainCovers[idHealDebut], longMainUrl);
+
+  const compiledPool = readGzJson(path.join(siteDir, 'data', 'debut-pool.json.gz'));
+  const byId = new Map(compiledPool.books.map((r) => [r[0], r]));
+  assert.equal(byId.get(idHealMain)[11], freshDebutUrl);
+  assert.equal(byId.get(idHealDebut)[11], longMainUrl);
 });

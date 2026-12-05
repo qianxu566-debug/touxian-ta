@@ -26,7 +26,7 @@ export function evaluateRunNeeded({
   now = Date.now(),
   minCoverage = 0.92,
   minRankScopes = 70,
-  coverWindowHours = 12,
+  coverWindowHours = 15,
   maxExpiringCovers = 200,
 } = {}) {
   const today = cnDay(now);
@@ -113,7 +113,7 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     mode: argStr('--mode=', 'daily'),
     minCoverage: argNum('--min-coverage=', 0.92),
     minRankScopes: argNum('--min-rank-scopes=', 70),
-    coverWindowHours: argNum('--cover-window-hours=', 12),
+    coverWindowHours: argNum('--cover-window-hours=', 15),
     maxExpiringCovers: argNum('--max-expiring-covers=', 200),
   });
 

@@ -1,0 +1,24 @@
+{
+  "name": "touxianta-cron-dispatcher",
+  "main": "src/index.mjs",
+  "compatibility_date": "2026-12-05",
+  "workers_dev": true,
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "triggers": {
+    "crons": [
+      "23 1,2,5,9,11,13,15,17,21,23 * * *",
+      "53 19 * * 6"
+    ]
+  },
+  "vars": {
+    "GITHUB_OWNER": "qianxu566-debug",
+    "GITHUB_REPO": "touxian-ta",
+    "GITHUB_REF": "main"
+  }
+}

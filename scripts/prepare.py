@@ -72,14 +72,32 @@ def intro_preview(intro):
 def best_cover_url(book_obj, now_s, min_ttl_s=0):
     best_u = ''
     best_exp = 0
+    if not isinstance(book_obj, dict):
+        return best_u, best_exp
     for k in ('longCoverUrl', 'freshCoverUrl', 'coverUrl'):
         u = book_obj.get(k) or ''
         if is_allowed_cover_url(u):
             qs = urlparse.parse_qs(urlparse.urlsplit(u).query)
-            e = int(qs.get('x-expires', [str(int(now_s) + 86400)])[0])
+            try:
+                e = int(qs.get('x-expires', [str(int(now_s) + 86400)])[0])
+            except (TypeError, ValueError):
+                continue
             if e > now_s + min_ttl_s and e > best_exp:
                 best_exp = e
                 best_u = u
+    return best_u, best_exp
+
+
+def best_cover_across(sources, now_s, min_ttl_s=0):
+    best_u = ''
+    best_exp = 0
+    for src_obj in sources:
+        if not isinstance(src_obj, dict):
+            continue
+        u, exp = best_cover_url(src_obj, now_s, min_ttl_s=min_ttl_s)
+        if u and exp > best_exp:
+            best_exp = exp
+            best_u = u
     return best_u, best_exp
 
 
@@ -100,6 +118,15 @@ if catalog_src.exists():
             valid_covers += 1
 
 catalog_ids = set(catalog_map.keys())
+
+raw_debut_pool = {}
+if debut_pool_src.exists():
+    try:
+        with gzip.open(debut_pool_src, 'rt', encoding='utf-8') as fh:
+            raw_debut_pool = json.load(fh)
+    except Exception:
+        raw_debut_pool = {}
+raw_dp_books = raw_debut_pool.get('books') if isinstance(raw_debut_pool.get('books'), dict) else {}
 
 book_dates = {}
 bd_path = Path('data/book-dates.json.gz')
@@ -1047,12 +1074,21 @@ def resolve_effective_channel(b, bid):
 
 slim_books = []
 seen_slim = set()
+slim_valid_covers = 0
+slim_expiring_6h_covers = 0
+slim_expired_covers = 0
 for b in cat.get('books', []):
     bid = str(b.get('id') or '')
     if not bid or bid in seen_slim or bid in quarantined_ids:
         continue
     seen_slim.add(bid)
-    cover_u, _ = best_cover_url(b, now_s)
+    cover_u, cover_exp = best_cover_across((b, raw_dp_books.get(bid), rank_meta.get(bid)), now_s)
+    if cover_u and cover_exp > now_s:
+        slim_valid_covers += 1
+        if cover_exp <= now_s + 6 * 3600:
+            slim_expiring_6h_covers += 1
+    else:
+        slim_expired_covers += 1
     eff_ch = resolve_effective_channel(b, bid)
     item = {
         'id': bid,
@@ -1084,6 +1120,18 @@ for b in cat.get('books', []):
             item['scoreCount'] = sc_cnt
     slim_books.append(item)
 
+valid_covers = slim_valid_covers
+cover_health = {
+    'total': len(slim_books),
+    'valid': slim_valid_covers,
+    'expiring6h': slim_expiring_6h_covers,
+    'expired': slim_expired_covers,
+}
+print(
+    f"[prepare] cover_health total={cover_health['total']} valid={cover_health['valid']} "
+    f"expiring_6h={cover_health['expiring6h']} expired={cover_health['expired']}",
+    file=sys.stderr,
+)
 slim_cat_bytes = 0
 if out.resolve() != cwd and catalog_src.exists():
     fallback_books = []
@@ -1278,18 +1326,12 @@ for bid, m in extra_books.items():
     core_preview_ids.add(bid_s)
     ex_item = dict(m)
     ex_item['id'] = bid_s
+    ex_cov, _ = best_cover_across((m, raw_dp_books.get(bid_s)), now_s)
+    if ex_cov:
+        ex_item['coverUrl'] = ex_cov
     bucket_maps[book_bucket_id(bid_s)][bid_s] = build_shard_book(ex_item)
 
 # 4b. Compile Independent Debut Pool (debut-pool.json.gz + debut-pre.json.gz)
-raw_debut_pool = {}
-if debut_pool_src.exists():
-    try:
-        with gzip.open(debut_pool_src, 'rt', encoding='utf-8') as fh:
-            raw_debut_pool = json.load(fh)
-    except Exception:
-        raw_debut_pool = {}
-
-raw_dp_books = raw_debut_pool.get('books') if isinstance(raw_debut_pool.get('books'), dict) else {}
 dp_candidates = [ref_today] if ref_today else []
 if isinstance(raw_debut_pool.get('lastRunDay'), str) and len(raw_debut_pool['lastRunDay']) == 10:
     dp_candidates.append(raw_debut_pool['lastRunDay'])
@@ -1456,15 +1498,7 @@ for bid in unified_debut_ids:
     sc_val, sc_cnt = resolve_score(bid, cat_b or meta_b)
 
     # Guarantee >1h durable Web CDN cover URL (filters out 0.2h library URLs & fanqiesdkpic.com)
-    cover_u = ''
-    best_cov_exp = 0
-    for src_obj in (cat_b, dp_e, meta_b):
-        if not isinstance(src_obj, dict):
-            continue
-        cu, ce = best_cover_url(src_obj, now_s, min_ttl_s=3600)
-        if cu and ce > best_cov_exp:
-            best_cov_exp = ce
-            cover_u = cu
+    cover_u, _ = best_cover_across((cat_b, dp_e, meta_b), now_s, min_ttl_s=3600)
 
     full_intro = ((cat_b or {}).get('intro') or (dp_e or {}).get('intro') or (meta_b or {}).get('intro') or '').strip()
     intro_prev = intro_preview(full_intro)
@@ -1746,7 +1780,7 @@ for bid in sorted(raw_dp_books.keys()):
         pre_cat_set.add(cat_name)
     for tn in tags_list:
         pre_tag_set.add(tn)
-    cover_u, _ = best_cover_url(dp_e, now_s, min_ttl_s=3600)
+    cover_u, _ = best_cover_across((dp_e, catalog_map.get(bid), rank_meta.get(bid)), now_s, min_ttl_s=3600)
     full_intro = (dp_e.get('intro') or '').strip()
     intro_prev = intro_preview(full_intro)
     pre_items.append({
@@ -2039,6 +2073,7 @@ ge10k_count = sum(1 for b in ge8k_books if (eff_readers(b) or 0) >= 10000)
 intro_total_count = sum(1 for b in ge8k_books if b.get('intro'))
 scored_count = sum(1 for b in ge8k_books if isinstance(b.get('score'), (int, float)) and b['score'] > 0)
 updated_count = sum(1 for b in ge8k_books if isinstance(b.get('lastUpdate'), int) and b['lastUpdate'] > 946684800)
+trends_payload['stats']['validCovers'] = slim_valid_covers
 trends_payload['stats']['scoredBooks'] = scored_count
 trends_payload['stats']['updatedBooks'] = updated_count
 trends_gz = gzip.compress(
@@ -2129,6 +2164,7 @@ print(
             'extraBooks': len(extra_books),
             'quarantinedCount': len(quarantined_ids),
             'stats': trends_payload['stats'],
+            'coverHealth': cover_health,
             'dataVer': data_ver,
             'subVers': sub_vers,
             'trendsBytes': (out / 'data' / 'trends.json.gz').stat().st_size,

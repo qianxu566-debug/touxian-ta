@@ -7,8 +7,8 @@
  *
  * Usage:
  *   node scripts/debut-radar.mjs <debut-pool.json.gz> [--catalog=catalog.gz] [--covers-only]
- *     [--window-hours=13.5] [--max-minutes=55] [--observe-minutes=22] [--concurrency=2]
- *     [--observe-concurrency=8] [--delay=260] [--observe-delay=80] [--date-limit=400]
+ *     [--window-hours=16] [--max-minutes=65] [--observe-minutes=22] [--concurrency=1]
+ *     [--observe-concurrency=8] [--delay=550] [--observe-delay=80] [--date-limit=400]
  *     [--max-slices=0] [--skip-observe]
  */
 import fs from 'node:fs';
@@ -304,6 +304,124 @@ export function pruneDebutPool(pool, today = cnDay()) {
   return removed;
 }
 
+export function createListRateController({
+  baseDelayMs = 550,
+  maxDelayMs = 1500,
+  emptyThreshold = 3,
+  maxCooldownRounds = 3,
+  cooldownDurationsMs = [25_000, 45_000, 60_000],
+  shortBackoffMs = 3000,
+  sleepFn = sleep,
+  nowFn = Date.now,
+} = {}) {
+  let currentDelayMs = baseDelayMs;
+  let emptyStreak = 0;
+  let successStreak = 0;
+  let cooldownRounds = 0;
+  let cooldownTotal = 0;
+  let cooldownUntil = 0;
+  let brokenReason = '';
+  let cooldownLock = Promise.resolve();
+
+  const waitForCooldown = async (deadlineMs) => {
+    while (!brokenReason) {
+      const rem = cooldownUntil - nowFn();
+      if (rem <= 0) return true;
+      if (nowFn() + rem >= deadlineMs) {
+        brokenReason = '预算不足停止冷静';
+        return false;
+      }
+      await sleepFn(Math.min(rem, 1000));
+    }
+    return false;
+  };
+
+  return {
+    get state() {
+      return {
+        currentDelayMs,
+        emptyStreak,
+        successStreak,
+        cooldownRounds,
+        cooldownTotal,
+        brokenReason,
+      };
+    },
+    async waitSlot(deadlineMs) {
+      if (brokenReason || nowFn() >= deadlineMs) return false;
+      if (!(await waitForCooldown(deadlineMs))) return false;
+      if (currentDelayMs > 0) await sleepFn(currentDelayMs);
+      return !brokenReason && nowFn() < deadlineMs;
+    },
+    onSuccess() {
+      emptyStreak = 0;
+      successStreak++;
+      if (successStreak >= 3) {
+        cooldownRounds = 0;
+      }
+      if (successStreak >= 20 && currentDelayMs > baseDelayMs) {
+        currentDelayMs = Math.max(baseDelayMs, currentDelayMs - 100);
+        successStreak = 0;
+      }
+    },
+    async onError(err, deadlineMs) {
+      if (err?.rateLimited) {
+        brokenReason = err.message || 'HTTP rate-limited';
+        return { retry: false, cooled: false, broken: true };
+      }
+      if (String(err?.message || '').includes('空响应')) {
+        successStreak = 0;
+        emptyStreak++;
+        if (emptyStreak < emptyThreshold) {
+          if (nowFn() + shortBackoffMs < deadlineMs) {
+            await sleepFn(shortBackoffMs);
+          }
+          return { retry: true, cooled: false, broken: false };
+        }
+        let result;
+        const next = cooldownLock.then(async () => {
+          if (brokenReason) {
+            result = { retry: false, cooled: false, broken: true };
+            return;
+          }
+          if (cooldownUntil > nowFn()) {
+            const ok = await waitForCooldown(deadlineMs);
+            result = ok ? { retry: true, cooled: true, broken: false } : { retry: false, cooled: false, broken: true };
+            return;
+          }
+          emptyStreak = 0;
+          cooldownRounds++;
+          if (cooldownRounds > maxCooldownRounds) {
+            brokenReason = '空响应熔断';
+            result = { retry: false, cooled: false, broken: true };
+            return;
+          }
+          cooldownTotal++;
+          currentDelayMs = Math.min(maxDelayMs, currentDelayMs + 200);
+          const cdMs = cooldownDurationsMs[Math.min(cooldownRounds - 1, cooldownDurationsMs.length - 1)];
+          if (nowFn() + cdMs >= deadlineMs) {
+            brokenReason = '预算不足停止冷静';
+            result = { retry: false, cooled: false, broken: true };
+            return;
+          }
+          cooldownUntil = nowFn() + cdMs;
+          console.log(
+            `[debut-radar] library cooldown #${cooldownTotal} (round ${cooldownRounds}/${maxCooldownRounds}) sleeping ${Math.round(cdMs / 1000)}s, delay->${currentDelayMs}ms`
+          );
+          await sleepFn(cdMs);
+          result = { retry: true, cooled: true, cooldownMs: cdMs, broken: false };
+        });
+        cooldownLock = next.catch(() => {});
+        await next;
+        return result;
+      }
+      emptyStreak = 0;
+      successStreak = 0;
+      return { retry: false, cooled: false, broken: false };
+    },
+  };
+}
+
 async function loadScopes(maxSlices = 0) {
   let scopes = [];
   try {
@@ -369,12 +487,12 @@ async function main() {
   const catalogPath = argVal('--catalog=', 'catalog.gz');
   const coversOnly = args.includes('--covers-only');
   const skipObserve = args.includes('--skip-observe');
-  const windowHours = argNum('--window-hours=', 13.5);
-  const maxMinutes = argNum('--max-minutes=', coversOnly ? 25 : 55);
+  const windowHours = argNum('--window-hours=', 16);
+  const maxMinutes = argNum('--max-minutes=', coversOnly ? 25 : 65);
   const observeMinutes = argNum('--observe-minutes=', 22);
-  const listConcurrency = Math.max(1, Math.min(4, Math.trunc(argNum('--concurrency=', 2))));
+  const listConcurrency = Math.max(1, Math.min(4, Math.trunc(argNum('--concurrency=', 1))));
   const observeConcurrency = Math.max(1, Math.min(12, Math.trunc(argNum('--observe-concurrency=', 8))));
-  const listDelayMs = Math.max(80, Math.trunc(argNum('--delay=', 260)));
+  const listDelayMs = Math.max(80, Math.trunc(argNum('--delay=', 550)));
   const observeDelayMs = Math.max(40, Math.trunc(argNum('--observe-delay=', 80)));
   const maxSlices = Math.max(0, Math.trunc(argNum('--max-slices=', 0)));
   const dateLimit = Math.max(0, Math.trunc(argNum('--date-limit=', 400)));
@@ -446,6 +564,9 @@ async function main() {
   let rankNewDebuts = 0;
   let sort0Pages = 0;
   let sort1Pages = 0;
+  let channelBNew = 0;
+  let channelCNew = 0;
+  let listCtrl = null;
   let listCircuitBroken = '';
 
   const upsertBook = (incoming) => {
@@ -544,194 +665,152 @@ async function main() {
     );
     console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
 
-    // Reserve observeMinutes for Channel D + start-date lookup
+    // Reserve observeMinutes for Channel D + start-date lookup; split discovery budget 50/50 between B and C
     const discoveryDeadline = startTime + Math.max(60_000, maxMs - (skipObserve ? 0 : (observeMinutes + 4) * 60 * 1000));
-    let emptyStreak = 0;
+    const remDiscoveryMs = Math.max(30_000, discoveryDeadline - Date.now());
+    const channelBDeadline = Math.min(discoveryDeadline, Date.now() + Math.floor(remDiscoveryMs * 0.5));
+    listCtrl = createListRateController({ baseDelayMs: listDelayMs });
 
-    // Channel B: Web library sort=0 & word_count=0 (<=300k words) down to 1,000 readers waterline
-    await runPool(
-      scopes,
-      listConcurrency,
-      async (scope) => {
-        if (rateLimited || listCircuitBroken || Date.now() > discoveryDeadline) return;
-        let belowStreak = 0;
-        let sliceErrors = 0;
-        let lastSig = '';
-        for (let pg = 0; pg <= 100; pg++) {
-          if (rateLimited || listCircuitBroken || Date.now() > discoveryDeadline) break;
-          await sleep(listDelayMs);
-          try {
-            const q = new URLSearchParams({
-              page_count: 18,
-              page_index: pg,
-              gender: scope.gender,
-              category_id: scope.cid,
-              creation_status: 1,
-              word_count: 0,
-              book_type: -1,
-              sort: 0,
-            });
-            const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`);
-            emptyStreak = 0;
-            if (data.code === -100) break;
-            if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
-            const rows = data.data.book_list;
-            if (!rows.length) break;
-            const sig = rows.map((r) => r.book_id).join(',');
-            if (sig === lastSig) break;
-            lastSig = sig;
-            sort0Pages++;
-
-            const font = headers.get('x-tt-zhal') || '';
-            let hasGe1k = false;
-            for (const b of rows) {
-              const id = String(b.book_id || '');
-              if (!/^\d+$/.test(id)) continue;
-              const readers = parseCount(decodeLibrary(b.read_count, font));
-              if (readers !== null && readers >= 1000) hasGe1k = true;
-              const words = parseCount(decodeLibrary(b.word_count, font));
-              const rawLpt = Number(b.last_chapter_time);
-              const lpt = Number.isSafeInteger(rawLpt) && rawLpt > 946684800 ? rawLpt : null;
-              upsertBook({
-                id,
-                title: decodeLibrary(b.book_name, font),
-                author: decodeLibrary(b.author, font),
-                intro: decodeLibrary(b.abstract, font),
-                ch: scope.channel,
-                cat: scope.name,
-                status: b.creation_status === 0 ? '已完结' : '连载中',
-                words,
-                readers,
-                lpt,
-                coverUrl: b.thumb_url || b.thumb_uri, // 0.2h URLs automatically rejected by sanitizeDurableCover
-              });
-            }
-            if (!hasGe1k) {
-              belowStreak++;
-              if (belowStreak >= 2) break;
-            } else {
-              belowStreak = 0;
-            }
-            if (!data.data.has_more) break;
-          } catch (e) {
-            if (e.rateLimited) {
-              rateLimited = e.message;
-              listCircuitBroken = e.message;
+    const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows }) => {
+      await runPool(
+        scopes,
+        listConcurrency,
+        async (scope) => {
+          if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) return;
+          let stopStreak = 0;
+          let sliceErrors = 0;
+          let lastSig = '';
+          let pg = 0;
+          let pageRetries = 0;
+          while (pg <= maxPage) {
+            if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) break;
+            if (!(await listCtrl.waitSlot(deadlineMs))) {
+              if (listCtrl.state.brokenReason) listCircuitBroken = listCtrl.state.brokenReason;
               break;
             }
-            if (String(e.message || '').includes('空响应')) {
-              emptyStreak++;
-              if (emptyStreak >= 8) {
-                listCircuitBroken = '空响应熔断';
+            try {
+              const q = new URLSearchParams({
+                page_count: 18,
+                page_index: pg,
+                gender: scope.gender,
+                category_id: scope.cid,
+                creation_status: 1,
+                word_count: 0,
+                book_type: -1,
+                sort,
+              });
+              const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`);
+              listCtrl.onSuccess();
+              if (data.code === -100) break;
+              if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
+              const rows = data.data.book_list;
+              if (!rows.length) break;
+              const sig = rows.map((r) => r.book_id).join(',');
+              if (sig === lastSig) break;
+              lastSig = sig;
+              pageRetries = 0;
+              pg++;
+
+              const font = headers.get('x-tt-zhal') || '';
+              const { shouldBreakStreak } = onRows(rows, font, scope);
+              if (shouldBreakStreak) {
+                stopStreak++;
+                if (stopStreak >= 2) break;
+              } else {
+                stopStreak = 0;
+              }
+              if (!data.data.has_more) break;
+            } catch (e) {
+              const res = await listCtrl.onError(e, deadlineMs);
+              if (res.broken) {
+                if (e.rateLimited) rateLimited = e.message;
+                listCircuitBroken = listCtrl.state.brokenReason || e.message || '列表熔断';
                 break;
               }
-              await sleep(4000);
-            } else {
-              emptyStreak = 0;
+              if (res.retry && pageRetries < 2) {
+                pageRetries++;
+                continue;
+              }
+              pageRetries = 0;
+              pg++;
+              sliceErrors++;
+              if (sliceErrors >= 3) break;
             }
-            sliceErrors++;
-            if (sliceErrors >= 3) break;
           }
+        },
+        { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs }
+      );
+    };
+
+    const parseLibraryRows = (rows, font, scope) => {
+      const items = [];
+      for (const b of rows) {
+        const id = String(b.book_id || '');
+        if (!/^\d+$/.test(id)) continue;
+        const readers = parseCount(decodeLibrary(b.read_count, font));
+        const words = parseCount(decodeLibrary(b.word_count, font));
+        const rawLpt = Number(b.last_chapter_time);
+        const lpt = Number.isSafeInteger(rawLpt) && rawLpt > 946684800 ? rawLpt : null;
+        const upRes = upsertBook({
+          id,
+          title: decodeLibrary(b.book_name, font),
+          author: decodeLibrary(b.author, font),
+          intro: decodeLibrary(b.abstract, font),
+          ch: scope.channel,
+          cat: scope.name,
+          status: b.creation_status === 0 ? '已完结' : '连载中',
+          words,
+          readers,
+          lpt,
+          coverUrl: b.thumb_url || b.thumb_uri, // 0.2h URLs automatically rejected by sanitizeDurableCover
+        });
+        items.push({ readers, lpt, becameDebut: upRes.becameDebut });
+      }
+      return items;
+    };
+
+    // Channel B: Web library sort=0 & word_count=0 (<=300k words) down to 1,000 readers waterline
+    await runLibraryChannel({
+      sort: 0,
+      maxPage: 100,
+      deadlineMs: channelBDeadline,
+      onRows: (rows, font, scope) => {
+        sort0Pages++;
+        let hasGe1k = false;
+        for (const it of parseLibraryRows(rows, font, scope)) {
+          if (it.readers !== null && it.readers >= 1000) hasGe1k = true;
+          if (it.becameDebut) channelBNew++;
         }
+        return { shouldBreakStreak: !hasGe1k };
       },
-      { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() > discoveryDeadline }
+    });
+    console.log(
+      `[channel-B sort=0] pages=${sort0Pages} newDebuts=${channelBNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
     );
-    console.log(`[channel-B sort=0] pages=${sort0Pages} circuit=${listCircuitBroken || 'ok'}`);
 
     // Channel C: Web library sort=1 (latest updates) & word_count=0 over last 26h
     const cutoffSec = Math.floor(Date.now() / 1000) - 26 * 3600;
-    await runPool(
-      scopes,
-      listConcurrency,
-      async (scope) => {
-        if (rateLimited || listCircuitBroken || Date.now() > discoveryDeadline) return;
-        let staleStreak = 0;
-        let sliceErrors = 0;
-        let lastSig = '';
-        for (let pg = 0; pg <= 300; pg++) {
-          if (rateLimited || listCircuitBroken || Date.now() > discoveryDeadline) break;
-          await sleep(listDelayMs + 20);
-          try {
-            const q = new URLSearchParams({
-              page_count: 18,
-              page_index: pg,
-              gender: scope.gender,
-              category_id: scope.cid,
-              creation_status: 1,
-              word_count: 0,
-              book_type: -1,
-              sort: 1,
-            });
-            const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`);
-            emptyStreak = 0;
-            if (data.code === -100) break;
-            if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
-            const rows = data.data.book_list;
-            if (!rows.length) break;
-            const sig = rows.map((r) => r.book_id).join(',');
-            if (sig === lastSig) break;
-            lastSig = sig;
-            sort1Pages++;
-
-            const font = headers.get('x-tt-zhal') || '';
-            let validLpt = 0;
-            let recentHits = 0;
-            for (const b of rows) {
-              const id = String(b.book_id || '');
-              if (!/^\d+$/.test(id)) continue;
-              const rawLpt = Number(b.last_chapter_time);
-              const lpt = Number.isSafeInteger(rawLpt) && rawLpt > 946684800 ? rawLpt : null;
-              if (lpt !== null) {
-                validLpt++;
-                if (lpt >= cutoffSec) recentHits++;
-              }
-              const readers = parseCount(decodeLibrary(b.read_count, font));
-              const words = parseCount(decodeLibrary(b.word_count, font));
-              upsertBook({
-                id,
-                title: decodeLibrary(b.book_name, font),
-                author: decodeLibrary(b.author, font),
-                intro: decodeLibrary(b.abstract, font),
-                ch: scope.channel,
-                cat: scope.name,
-                status: b.creation_status === 0 ? '已完结' : '连载中',
-                words,
-                readers,
-                lpt,
-                coverUrl: b.thumb_url || b.thumb_uri,
-              });
-            }
-            if (validLpt > 0 && recentHits === 0) {
-              staleStreak++;
-              if (staleStreak >= 2) break;
-            } else {
-              staleStreak = 0;
-            }
-            if (!data.data.has_more) break;
-          } catch (e) {
-            if (e.rateLimited) {
-              rateLimited = e.message;
-              listCircuitBroken = e.message;
-              break;
-            }
-            if (String(e.message || '').includes('空响应')) {
-              emptyStreak++;
-              if (emptyStreak >= 8) {
-                listCircuitBroken = '空响应熔断';
-                break;
-              }
-              await sleep(4000);
-            } else {
-              emptyStreak = 0;
-            }
-            sliceErrors++;
-            if (sliceErrors >= 3) break;
+    await runLibraryChannel({
+      sort: 1,
+      maxPage: 300,
+      deadlineMs: discoveryDeadline,
+      onRows: (rows, font, scope) => {
+        sort1Pages++;
+        let validLpt = 0;
+        let recentHits = 0;
+        for (const it of parseLibraryRows(rows, font, scope)) {
+          if (it.lpt !== null) {
+            validLpt++;
+            if (it.lpt >= cutoffSec) recentHits++;
           }
+          if (it.becameDebut) channelCNew++;
         }
+        return { shouldBreakStreak: validLpt > 0 && recentHits === 0 };
       },
-      { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() > discoveryDeadline }
+    });
+    console.log(
+      `[channel-C sort=1] pages=${sort1Pages} newDebuts=${channelCNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
     );
-    console.log(`[channel-C sort=1] pages=${sort1Pages} circuit=${listCircuitBroken || 'ok'}`);
   }
 
   // Channel D: Exact /api/book/info observation & durable 24h cover renewal
@@ -950,6 +1029,10 @@ async function main() {
     rankRequests,
     sort0Pages,
     sort1Pages,
+    channelBNew,
+    channelCNew,
+    cooldowns: listCtrl?.state.cooldownTotal || 0,
+    finalDelayMs: listCtrl?.state.currentDelayMs || listDelayMs,
     observed: obsOk,
     obsErrs,
     dateOk,
