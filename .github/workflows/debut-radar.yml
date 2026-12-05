@@ -16,6 +16,10 @@ on:
         options:
           - full
           - covers-only
+      only_if_needed:
+        description: 仅在今日未完成时执行（外部准点调度器专用，手动强跑请保持 false）
+        type: boolean
+        default: false
 permissions:
   contents: write
   pages: write
@@ -69,19 +73,19 @@ jobs:
       - name: 同日幂等兜底检查
         id: guard
         run: |
-          if [[ "${{ github.event_name }}" == "schedule" && "${{ steps.mode.outputs.value }}" == "full" ]]; then
-            node scripts/check-debut-needed.mjs debut-pool.json.gz --event="${{ github.event_name }}" --mode="${{ steps.mode.outputs.value }}"
+          if [[ ( "${{ github.event_name }}" == "schedule" || "${{ inputs.only_if_needed }}" == "true" ) && "${{ steps.mode.outputs.value }}" == "full" ]]; then
+            node scripts/check-debut-needed.mjs debut-pool.json.gz --event="schedule" --mode="${{ steps.mode.outputs.value }}"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
       - name: 采集全平台首秀新书与 14 天精确走势
         if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'full'
         run: |
-          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --max-minutes=55 --observe-minutes=22 --concurrency=2 --delay=260 --observe-concurrency=8 --observe-delay=80 --date-limit=400
+          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --window-hours=16 --max-minutes=65 --observe-minutes=22 --concurrency=1 --delay=550 --observe-concurrency=8 --observe-delay=80 --date-limit=400
       - name: 仅续期首秀池临期封面
         if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only' && steps.prep.outputs.exists == 'true'
         run: |
-          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --covers-only --window-hours=13.5 --max-minutes=25 --observe-concurrency=8 --observe-delay=80
+          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --covers-only --window-hours=16 --max-minutes=25 --observe-concurrency=8 --observe-delay=80
       - name: 更新滚动 Release 首秀资产
         if: steps.guard.outputs.skip != 'true' && hashFiles('debut-pool.json.gz') != ''
         env:

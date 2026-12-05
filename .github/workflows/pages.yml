@@ -24,6 +24,10 @@ on:
           - deep
           - covers-only
           - deploy-only
+      only_if_needed:
+        description: 仅在今日未完成/封面临期时执行（外部准点调度器专用，手动强跑请保持 false）
+        type: boolean
+        default: false
 permissions:
   contents: write
   pages: write
@@ -72,8 +76,8 @@ jobs:
       - name: 同日幂等兜底检查
         id: guard
         run: |
-          if [[ "${{ github.event_name }}" == "schedule" ]]; then
-            node scripts/check-run-needed.mjs catalog.gz --event="${{ github.event_name }}" --mode="${{ steps.mode.outputs.value }}"
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.only_if_needed }}" == "true" ]]; then
+            node scripts/check-run-needed.mjs catalog.gz --event="schedule" --mode="${{ steps.mode.outputs.value }}"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
@@ -131,10 +135,16 @@ jobs:
           from pathlib import Path
           cat = json.load(gzip.open('_site/catalog.gz'))
           tr = json.load(gzip.open('_site/data/trends.json.gz'))
+          boot = json.load(gzip.open('_site/data/boot.json.gz'))
           fb_size = Path('_site/catalog.gz').stat().st_size
           assert cat['books'] and len(cat['books']) == len({b['id'] for b in cat['books']})
           assert fb_size < 25 * 1024 * 1024, f'_site/catalog.gz exceeds 25 MiB: {fb_size}'
-          print(f"核验通过: {len(cat['books'])} 本书, 备胎包={fb_size / 1024 / 1024:.2f}MB, 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
+          total = boot.get('stats', {}).get('totalBooks', len(cat['books']))
+          valid = boot.get('stats', {}).get('validCovers', 0)
+          expired = max(0, len(cat['books']) - valid)
+          if expired > 500:
+              print(f"::warning::主库存在 {expired} 本过期或缺失封面（有效 {valid}/{len(cat['books'])}），请检查刷新工作流")
+          print(f"核验通过: {len(cat['books'])} 本书, 备胎包={fb_size / 1024 / 1024:.2f}MB, 有效封面={valid}/{len(cat['books'])} (总库>8k={total}), 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
           PY
       - uses: actions/upload-pages-artifact@v3
         if: steps.guard.outputs.skip != 'true'
