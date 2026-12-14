@@ -28,16 +28,16 @@ import {
   runPool,
   sanitizeImageUrl,
   updateCoverUrl,
+  urlExpiresMs,
 } from './lib.mjs';
 import { backfillScores } from './backfill-scores.mjs';
 
 import {qualitySummary, readerWindow, reviewIds} from './reader-quality.mjs';
-import {spawnSync} from 'node:child_process';
 const scheduled = process.env.GITHUB_ACTIONS === 'true' || process.argv.includes('--scheduled');
-const diagnostic = process.argv.includes('--diagnostic-only');
-const review = diagnostic || process.env.TX_REVIEW_ONLY === 'true' || process.argv.includes('--review-only');
-const catalogPath = process.argv[2] || 'catalog.gz';
 const coversOnly = process.argv.includes('--covers-only');
+const diagnostic = !coversOnly && process.argv.includes('--diagnostic-only');
+const review = !coversOnly && (diagnostic || process.env.TX_REVIEW_ONLY === 'true' || process.argv.includes('--review-only'));
+const catalogPath = process.argv[2] || 'catalog.gz';
 const conflictsOnly = process.argv.includes('--conflicts-only');
 const missingUpdate = process.argv.includes('--missing-update');
 const argNum = (prefix, fallback) => {
@@ -175,13 +175,13 @@ if (!coversOnly) {
 
 const unavailableSet = new Set(state?.unavailable || []);
 const recentUnavailable = new Set(unavailableSet);
-const priorSnapshot = fs.existsSync(daysDir)
+const priorSnapshot = !coversOnly && fs.existsSync(daysDir)
   ? fs.readdirSync(daysDir).filter((name) => /^\d{4}-\d{2}-\d{2}\.json\.gz$/.test(name) && name < path.basename(dayFile)).sort().pop()
   : null;
 if (priorSnapshot) {
   for (const id of readGzJson(path.join(daysDir, priorSnapshot)).unavailable || []) recentUnavailable.add(String(id));
 }
-const conflicts = [...extraRankIds].filter((id) => books.has(id) &&
+const conflicts = coversOnly ? [] : [...extraRankIds].filter((id) => books.has(id) &&
   (recentUnavailable.has(id) || books.get(id).unavailDays > 0) && !state?.rows[id] &&
   currentSample(books.get(id))?.source !== 'detail');
 const priority = new Set(conflicts);
@@ -236,11 +236,12 @@ if (!review && !coversOnly && !conflictsOnly && !missingUpdate && state) {
 }
 
 let queue = [];
+const coverOnlyIds = new Set();
 if (review) {
   queue=reviewIds(state.rows,previous,diagnostic?100:300);
-} else if (conflictsOnly) {
+} else if (!coversOnly && conflictsOnly) {
   queue = conflicts;
-} else if (missingUpdate) {
+} else if (!coversOnly && missingUpdate) {
   queue = [...books.values()]
     .filter((b) => !Number.isFinite(b.lastUpdate))
     .sort((a, b) => (extraRankIds.has(String(b.id)) ? 1 : 0) - (extraRankIds.has(String(a.id)) ? 1 : 0) || (b.readers ?? 0) - (a.readers ?? 0))
@@ -263,9 +264,8 @@ if (review) {
       const hb = hotPos.has(ib) ? hotPos.get(ib) : (extraRankIds.has(ib) ? 100000 : 1e9);
       return ha - hb || (b.readers ?? 0) - (a.readers ?? 0) || ia.localeCompare(ib);
     })
-    .map((b) => String(b.id))
-    .filter((id) => !priority.has(id));
-  queue = [...conflicts, ...expiringIds];
+    .map((b) => String(b.id));
+  queue = expiringIds;
 } else {
   const allTargets = [...new Set([...books.keys(), ...extraRankIds])];
   state.targetsCount = allTargets.length;
@@ -277,6 +277,7 @@ if (review) {
       missingObs.push(id);
     } else if (needsCoverRefresh(books.get(id))) {
       refreshOnly.push(id);
+      coverOnlyIds.add(id);
     }
   }
   // Refresh already-expired covers first, then soonest-expiring covers within the window.
@@ -317,6 +318,9 @@ console.log(
 let done = 0;
 let ok = 0;
 let unavail = 0;
+let coversOk = 0;
+let coversFailed = 0;
+let coversUpdated = 0;
 let transientErrs = 0;
 let consecutiveErrs = 0;
 let rateLimited = '';
@@ -376,11 +380,27 @@ await runPool(
     await acquireSlot();
     if (rateLimited || Date.now() - startTime > maxMs) return;
 
+    const coverRequest = coversOnly || coverOnlyIds.has(id);
     try {
       const { data } = await fetchJson(
         `https://fanqienovel.com/api/book/info?bookId=${id}`,
         { timeoutMs: 14000, retries: 1 }
       );
+      if (coverRequest) {
+        const detail = data?.data;
+        const book = books.get(id);
+        if (data?.code !== 0 || !book || String(detail?.bookId) !== id) {
+          throw new Error('invalid cover response');
+        }
+        const coverUrl = sanitizeImageUrl(detail.thumbUrl || detail.thumbUri);
+        const receivedAt = Date.now();
+        if (!coverUrl || urlExpiresMs(coverUrl) <= receivedAt) throw new Error('missing or expired cover');
+        if (updateCoverUrl(book, coverUrl, receivedAt)) coversUpdated++;
+        coversOk++;
+        consecutiveErrs = 0;
+        done++;
+        return;
+      }
       if (data.code === -1 || String(data.message || '').includes('查无此书')) {
         if (await markBookUnavailable(id)) unavail++;
         else transientErrs++;
@@ -438,7 +458,8 @@ await runPool(
         );
       }
     } catch (e) {
-      if (e.status === 404) {
+      if (coverRequest) coversFailed++;
+      if (e.status === 404 && !coverRequest) {
         if (await markBookUnavailable(id)) unavail++;
         else transientErrs++;
         consecutiveErrs = 0;
@@ -503,8 +524,9 @@ checkpoint();
 
 // Save updated catalog.gz (keeping >= MIN_READERS, purging unavailable >= UNAVAIL_PURGE_DAYS)
 let purged = 0;
-const updatedBooks = [...books.values()]
+const updatedBooks = coversOnly ? catalog.books : [...books.values()]
   .filter((b) => {
+    if (coverOnlyIds.has(String(b.id))) return true;
     if (!Number.isFinite(b.readers) || b.readers < MIN_READERS) {
       if(Number.isFinite(b.readers)) {
         catalog.exitsV1 ??= {};
@@ -533,7 +555,7 @@ const validCovers = updatedBooks.filter((b) => bestCoverExpiryMs(b) > nowEnd).le
 const expiredCovers = updatedBooks.filter(
   (b) => (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS && bestCoverExpiryMs(b) <= nowEnd
 ).length;
-const observedTotal = state ? Object.keys(state.rows).length : ok;
+const observedTotal = state ? Object.keys(state.rows).length : coversOk;
 const targetTotal = state ? state.targetsCount : queue.length;
 
 console.log(
@@ -545,7 +567,10 @@ console.log(
     rankPreObserved,
     effectiveConcurrency,
     done,
-    ok,
+    ok: coversOnly ? coversOk : ok,
+    coversOk,
+    coversFailed,
+    coversUpdated,
     unavail,
     quarantined,
     purged,
@@ -565,12 +590,3 @@ console.log(
   })
 );
 
-if (scheduled && coversOnly && new Date(startTime+8*3600000).getUTCHours()===13 && fs.existsSync(dayFile)) {
-  try {
-    if (readGzJson(dayFile).quality?.suspect) {
-      const probe=spawnSync(process.execPath,[process.argv[1],catalogPath,'--diagnostic-only','--max-minutes=2'],
-        {stdio:'inherit',timeout:150000});
-      if(probe.status!==0) console.warn('::warning::Reader diagnostic did not complete');
-    }
-  } catch (err) { console.warn('::warning::Reader diagnostic failed:',err.message); }
-}

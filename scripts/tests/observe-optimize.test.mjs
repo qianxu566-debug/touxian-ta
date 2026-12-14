@@ -193,7 +193,8 @@ globalThis.fetch = async (url) => {
       data: {
         bookId: id,
         bookName: 'Book ' + id,
-        readCount: '61000',
+        readCount: id === '${idAlreadyObsExpiring}' ? '7999' : '61000',
+        thumbUrl: 'https://p3-reading-sign.fqnovelpic.com/cover.jpg',
         wordNumber: '250000',
         lastPublishTime: '1750001000',
         creationStatus: '1',
@@ -224,6 +225,11 @@ globalThis.fetch = async (url) => {
   assert.equal(readGzJson(catalog).books.find(book => book.id === idSkip).detailVerifiedDay, undefined);
   assert.equal(snap.rows[idSkip][2], 300000);
   assert.equal(snap.rows[idNoChannel][1], 61000);
+  assert.deepEqual(snap.rows[idAlreadyObsExpiring], [Math.floor(now / 1000) - 3600, 18000, 110000]);
+  assert.equal(snap.sourceById[idAlreadyObsExpiring], 'detail');
+  const refreshOnlyBook = readGzJson(catalog).books.find(book => book.id === idAlreadyObsExpiring);
+  assert.equal(refreshOnlyBook.readers, 18000);
+  assert.equal(refreshOnlyBook.longCoverUrl, 'https://p3-reading-sign.fqnovelpic.com/cover.jpg');
 });
 
 test('observe.mjs --covers-only scrubs legacy fanqiesdkpic.com covers and refreshes directly via Web book/info', (t) => {
@@ -240,19 +246,25 @@ test('observe.mjs --covers-only scrubs legacy fanqiesdkpic.com covers and refres
   const idLegacySdk = '7000000000000000021';
   const idExpiring = '7000000000000000022';
   const idConflict = '7000000000000000023';
+  const idBadCover = '7000000000000000024';
 
   const catalog = path.join(dir, 'catalog.gz');
   writeGzJson(catalog, {
     books: [
       { id: idLegacySdk, title: 'LegacySdk', readers: 40000, longCoverUrl: expSdk },
-      { id: idExpiring, title: 'WebExpiring', readers: 30000, freshCoverUrl: exp1h },
+      { id: idExpiring, title: 'WebExpiring', readers: 9001, freshCoverUrl: exp1h },
       { id: idConflict, title: 'ConflictBook', readers: 25000, unavailDays: 1, freshCoverUrl: exp1h },
+      { id: idBadCover, title: 'Invalid image', readers: 27000, freshCoverUrl: exp1h },
     ],
   });
   writeGzJson(path.join(dir, 'history', `${date}.json.gz`), {
     scopes: [{ ok: true, rows: [{ id: idConflict }] }],
   });
 
+  const dayFile = path.join(dir, 'data', 'days', date + '.json.gz');
+  writeGzJson(dayFile, {date, rows: {[idConflict]: [Math.floor(now / 1000), 25000, 1]}, unavailable: []});
+  const dayBefore = fs.readFileSync(dayFile);
+  const before = readGzJson(catalog);
   const infoCalls = path.join(dir, 'info-calls.log');
   const mock = path.join(dir, 'mock-covers.mjs');
   fs.writeFileSync(
@@ -267,13 +279,15 @@ globalThis.fetch = async (url) => {
   if (u.pathname.includes('/api/book/info')) {
     const id = u.searchParams.get('bookId');
     fs.appendFileSync(${JSON.stringify(infoCalls)}, id + '\\n');
+    if (id === '${idConflict}') return new Response('', {status: 404});
     return Response.json({
       code: 0,
       data: {
         bookId: id,
         bookName: 'Book ' + id,
-        readCount: '31000',
-        thumbUrl: 'https://p9-novel-sign.byteimg.com/' + id + '.image?x-expires=${exp24h}',
+        readCount: id === '${idExpiring}' ? '7999' : null,
+        thumbUrl: id === '${idBadCover}' ? 'https://example.com/invalid.jpg'
+          : 'https://p9-novel-sign.byteimg.com/' + id + '.image?x-expires=${exp24h}',
       },
     });
   }
@@ -290,7 +304,7 @@ globalThis.fetch = async (url) => {
   );
 
   const infoIds = fs.readFileSync(infoCalls, 'utf8').trim().split(/\r?\n/).sort();
-  assert.deepEqual(infoIds, [idLegacySdk, idExpiring, idConflict].sort());
+  assert.deepEqual(infoIds, [idLegacySdk, idExpiring, idConflict, idBadCover].sort());
 
   const updated = new Map(readGzJson(catalog).books.map((b) => [b.id, b]));
   const bLegacy = updated.get(idLegacySdk);
@@ -298,8 +312,13 @@ globalThis.fetch = async (url) => {
   assert.match(bLegacy.freshCoverUrl, /byteimg\.com/);
 
   const bFb = updated.get(idExpiring);
-  assert.equal(bFb.readers, 31000);
+  assert.equal(bFb.readers, 9001);
   assert.match(bFb.freshCoverUrl, /byteimg\.com/);
+  assert.deepEqual(fs.readFileSync(dayFile), dayBefore);
+  const withoutCover = ({coverUrl, freshCoverUrl, longCoverUrl, ...business}) => business;
+  assert.deepEqual([...updated.values()].map(withoutCover), before.books.map(withoutCover));
+  assert.equal(updated.get(idBadCover).freshCoverUrl, exp1h);
+  assert.equal(readGzJson(catalog).exitsV1, undefined);
 });
 
 test('backfillScores enriches in-memory booksMap scores without fanqiesdkpic covers or disk catalog writes', async (t) => {

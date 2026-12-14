@@ -528,9 +528,12 @@ async function main() {
   const phases = selectDebutPhases(pool,today,slot);
   const recentFirst=slot==='fallback' && phases.includes('debutC') && pool.healthV1?.[today]?.debutB;
   if (recentFirst) phases.splice(0,phases.length,'debutC','debutD');
-  const ledger = pool.healthV1 ??= {};
-  const health = ledger[today] ??= {};
-  for (const d of Object.keys(ledger).sort().slice(0,-14)) delete ledger[d];
+  let health;
+  if (!coversOnly) {
+    const ledger = pool.healthV1 ??= {};
+    health = ledger[today] ??= {};
+    for (const d of Object.keys(ledger).sort().slice(0,-14)) delete ledger[d];
+  }
   const mark = (key,ok,reason,extra={})=>{
     health[key]={status:ok?'complete':'partial',reason:ok?'complete':reason,
       attempts:(health[key]?.attempts||0)+1,updatedAt:new Date().toISOString(),...extra};
@@ -542,7 +545,7 @@ async function main() {
     if(prior && (prior.attempts>=2 || startTime-prior.at<1800000)) return;
     health[slot]={at:startTime,attempts:(prior?.attempts||0)+1};
   }
-  pool.baseDate ||= today;
+  if (!coversOnly) pool.baseDate ||= today;
   const isBootstrapDay = !pool.lastRunDay || pool.baseDate === today;
 
   // Read-only lookups from main catalog, today's daily snapshot, and cached book-dates
@@ -555,7 +558,7 @@ async function main() {
   }
   const mainDayRows = new Map();
   const mainDayFile = path.join('data', 'days', `${today}.json.gz`);
-  if (fs.existsSync(mainDayFile)) {
+  if (!coversOnly && fs.existsSync(mainDayFile)) {
     try {
       const snap = readGzJson(mainDayFile);
       const provisional = new Set(snap?.provisional || []);
@@ -570,22 +573,23 @@ async function main() {
       }
     } catch {}
   }
-  const bookDatesMeta = fs.existsSync('data/book-dates.json.gz') ? readGzJson('data/book-dates.json.gz') : {};
+  const bookDatesMeta = !coversOnly && fs.existsSync('data/book-dates.json.gz') ? readGzJson('data/book-dates.json.gz') : {};
 
   let scrubbed = 0;
   const preObsNow = Date.now();
   for (const [id, entry] of Object.entries(pool.books)) {
     if (sanitizeDurableCover(entry, '', preObsNow)) scrubbed++;
     if (entry.state === 'debut' || entry.state === 'pre') {
-      if (!entry.start && bookDatesMeta[id]?.start) entry.start = bookDatesMeta[id].start;
       const mb = mainBooks.get(id);
       if (mb) {
         for (const k of ['longCoverUrl', 'freshCoverUrl', 'coverUrl']) {
-          if (mb[k]) sanitizeDurableCover(entry, mb[k], preObsNow);
+          if (mb[k] && sanitizeDurableCover(entry, mb[k], preObsNow)) scrubbed++;
         }
-        if (!entry.intro && mb.intro) entry.intro = trimIntro(mb.intro);
-        if (!entry.tags?.length && mb.tags?.length) entry.tags = mergeTags(entry.tags, mb.tags, entry.cat);
       }
+      if (coversOnly) continue;
+      if (!entry.start && bookDatesMeta[id]?.start) entry.start = bookDatesMeta[id].start;
+      if (!entry.intro && mb?.intro) entry.intro = trimIntro(mb.intro);
+      if (!entry.tags?.length && mb?.tags?.length) entry.tags = mergeTags(entry.tags, mb.tags, entry.cat);
       const dr = mainDayRows.get(id);
       if (dr && !entry.hist?.[today]) {
         entry.readers = dr.readers;
@@ -900,7 +904,7 @@ async function main() {
     } else if (entry.state === 'pre') {
       const needsCover = bestCoverExpiryMs(entry) < minCoverExpMs;
       const needsMeta = !entry.intro || !entry.tags?.length;
-      if ((needsCover || needsMeta) && ((entry.words || 0) >= 80000 || (entry.readers || 0) >= 500 || !entry.intro)) {
+      if ((needsCover || (!coversOnly && needsMeta)) && ((entry.words || 0) >= 80000 || (entry.readers || 0) >= 500 || !entry.intro)) {
         tier4.push(id);
       }
     }
@@ -930,6 +934,7 @@ async function main() {
 
   let obsOk = 0;
   let obsErrs = 0;
+  let coversUpdated = 0;
   let consecutiveErrs = 0;
   let cooldownUntil = 0;
   let obsRateLimited = '';
@@ -952,10 +957,21 @@ async function main() {
             timeoutMs: 12000,
             retries: 1,
           });
-          if (cnDay() !== today) { obsRateLimited='day-rollover'; return; }
+          if (!coversOnly && cnDay() !== today) { obsRateLimited='day-rollover'; return; }
           const d = data?.data;
           if (data?.code !== 0 || String(d?.bookId) !== id) {
             throw new Error(`code=${data?.code}`);
+          }
+          if (coversOnly) {
+            const receivedAt = Date.now();
+            const cover = sanitizeImageUrl(d.thumbUrl || d.thumbUri);
+            if (!cover || urlExpiresMs(cover) - receivedAt <= MIN_DURABLE_COVER_TTL_MS) {
+              throw new Error('missing or expired cover');
+            }
+            if (sanitizeDurableCover(pool.books[id], cover, receivedAt)) coversUpdated++;
+            obsOk++;
+            consecutiveErrs = 0;
+            return;
           }
           consecutiveErrs = 0;
           const rc = Number(d.readCount);
@@ -1006,9 +1022,21 @@ async function main() {
     console.log(`[channel-D done] ok=${obsOk} errs=${obsErrs} stopped=${obsRateLimited || 'ok'}`);
   }
 
+  if (coversOnly) {
+    const summary = {
+      date: today, coversOnly, attempted: obsOk + obsErrs, observed: obsOk, obsErrs,
+      coversUpdated, scrubbed, stopped: obsRateLimited || 'complete',
+    };
+    pool.updated = new Date().toISOString();
+    pool.stats.lastCovers = summary;
+    writeGzJson(poolPath, pool);
+    console.log(`[debut-radar done] ${JSON.stringify(summary)}`);
+    return;
+  }
+
   // Lightweight first-chapter start-date lookup ONLY inside debut-pool.json.gz (never touches data/book-dates.json.gz)
   let dateOk = 0;
-  if (!coversOnly && !skipObserve && dateLimit > 0 && !obsRateLimited) {
+  if (!skipObserve && dateLimit > 0 && !obsRateLimited) {
     const dateDeadline = Math.min(startTime + maxMs - 15_000, Date.now() + 4 * 60 * 1000);
     const dateQueue = Object.entries(pool.books)
       .filter(([, b]) => b.state === 'debut' && !b.start && ((b.readers || 0) >= 1000 || b.bestNewPos))
@@ -1074,7 +1102,7 @@ async function main() {
     }
   }
 
-  if (!coversOnly) pool.lastRunDay = today;
+  pool.lastRunDay = today;
   pool.updated = new Date().toISOString();
   const summary = {
     date: today,
@@ -1100,13 +1128,10 @@ async function main() {
     stopped: obsRateLimited || rateLimited || listCircuitBroken || 'complete',
   };
 
-  if (coversOnly) pool.stats.lastCovers=summary;
-  else {
-    mark('debutD',!skipObserve && !obsRateLimited && summary.observedRatio>=0.75,'observations-incomplete',{obsOk,obsErrs});
-    pool.stats.lastRun=summary;
-    const pending=selectDebutPhases(pool,today,'fallback');
-    if (pending.length) console.warn('::warning::首秀尚待完成 '+pending.join(','));
-  }
+  mark('debutD',!skipObserve && !obsRateLimited && summary.observedRatio>=0.75,'observations-incomplete',{obsOk,obsErrs});
+  pool.stats.lastRun=summary;
+  const pending=selectDebutPhases(pool,today,'fallback');
+  if (pending.length) console.warn('::warning::首秀尚待完成 '+pending.join(','));
   writeGzJson(poolPath, pool);
   console.log(`[debut-radar done] ${JSON.stringify(summary)}`);
 }

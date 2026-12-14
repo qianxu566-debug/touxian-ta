@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readGzJson, writeGzJson } from '../lib.mjs';
 import {
   createListRateController,
@@ -366,4 +367,52 @@ test('prepare.py exchanges fresher covers bidirectionally between catalog.gz and
   const byId = new Map(compiledPool.books.map((r) => [r[0], r]));
   assert.equal(byId.get(idHealMain)[11], freshDebutUrl);
   assert.equal(byId.get(idHealDebut)[11], longMainUrl);
+});
+
+
+test('debut cover renewals leave pool history, business metadata, and completion status intact', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'debut-cover-only-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const today = '2026-12-15';
+  const now = Date.parse(today + 'T07:23:00+08:00');
+  const id = '7700000000000000301';
+  const staleId = '7700000000000000302';
+  const cover = 'https://p6-novel-sign.byteimg.com/debut.image?x-expires=' + (now / 1000 + 24 * 3600);
+  const poolFile = path.join(dir, 'debut-pool.json.gz');
+  const pool = {
+    baseDate: '2026-12-10', lastRunDay: '2026-12-14', stats: {lastRun: {observed: 22}},
+    healthV1: {'2026-12-14': {debutB: {status:'partial'}}},
+    books: {
+      [id]: {state:'debut', debutDate:'2026-12-14', readers:1100, words:100100, exactDay:'2026-12-14',
+        hist:{'2026-12-14':[1100,100100]}, histSource:{'2026-12-14':'detail'}},
+      [staleId]: {state:'debut', debutDate:'2025-01-01', readers:100, words:100020},
+    },
+  };
+  writeGzJson(poolFile, pool);
+  writeGzJson(path.join(dir, 'data', 'days', today + '.json.gz'), {
+    date: today, rows: {[id]: [now / 1000, 18000, 900000]}, sourceById: {[id]:'detail'},
+  });
+  writeGzJson(path.join(dir, 'data', 'book-dates.json.gz'), {[id]: {start:'2026-12-01'}});
+  writeGzJson(path.join(dir, 'catalog.gz'), {books:[{id, intro:'Main intro', tags:['new tag']}]});
+  const mock = path.join(dir, 'mock.mjs');
+  fs.writeFileSync(mock, `Date.now=()=>${now};
+globalThis.fetch=async(url)=>{
+  if(new URL(url).searchParams.get('bookId')!=='${id}') throw Error('Unexpected request: '+url);
+  return Response.json({code:0,data:{bookId:'${id}',readCount:null,thumbUrl:'${cover}',abstract:'Changed intro'}});
+};`);
+  const script = fileURLToPath(new URL('../debut-radar.mjs', import.meta.url));
+  const run = () => execFileSync(process.execPath,
+    ['--import', pathToFileURL(mock).href, script, poolFile, '--covers-only', '--max-minutes=2'],
+    {cwd:dir, encoding:'utf8'});
+  run();
+  const after = readGzJson(poolFile);
+  assert.equal(after.books[id].freshCoverUrl, cover);
+  assert.equal(after.stats.lastCovers.observed, 1);
+  delete after.updated;
+  delete after.stats.lastCovers;
+  delete after.books[id].freshCoverUrl;
+  assert.deepEqual(after, pool);
+  const bytes = fs.readFileSync(poolFile);
+  run();
+  assert.deepEqual(fs.readFileSync(poolFile), bytes);
 });
