@@ -52,6 +52,7 @@ export function getTrend(trends, id) {
   if (!Array.isArray(row)) return null;
   return {
     readers: row[0],
+    state: row[9],
     d1: row[1],
     p1: row[2],
     d7: row[3],
@@ -61,6 +62,17 @@ export function getTrend(trends, id) {
     dw1: row[7],
     series: Array.isArray(row[8]) ? row[8] : [],
   };
+}
+
+export function dailyLabel(t,ready) {
+  const kind=deltaClass(t?.d1);
+  if (!ready && !t) return {kind,text:'趋势加载中'};
+  const reason={pending:'在读待更新',no_today:'今日未采到',no_yesterday:'暂无昨日数据',mixed:'统计口径变化'}[t?.state];
+  if (reason || !Number.isFinite(t?.d1)) return {kind,text:reason || '暂无昨日数据'};
+  const arrow=kind==='up'?'▲ ':'▼ ';
+  const pct=Number.isFinite(t.p1)?' · '+formatPct(t.p1):'';
+  const label=t.d1===0?'与昨日持平':arrow+shortDelta(Math.abs(t.d1)).replace('+','')+pct;
+  return {kind,text:label+(t.state==='legacy'?' · 来源待确认':'')};
 }
 
 export function shortDelta(delta) {

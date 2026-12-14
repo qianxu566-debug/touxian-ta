@@ -28,6 +28,11 @@ import {
 } from './lib.mjs';
 import { backfillScores } from './backfill-scores.mjs';
 
+import {qualitySummary, readerWindow, reviewIds} from './reader-quality.mjs';
+import {spawnSync} from 'node:child_process';
+const scheduled = process.env.GITHUB_ACTIONS === 'true' || process.argv.includes('--scheduled');
+const diagnostic = process.argv.includes('--diagnostic-only');
+const review = diagnostic || process.env.TX_REVIEW_ONLY === 'true' || process.argv.includes('--review-only');
 const catalogPath = process.argv[2] || 'catalog.gz';
 const coversOnly = process.argv.includes('--covers-only');
 const conflictsOnly = process.argv.includes('--conflicts-only');
@@ -46,6 +51,13 @@ const today = cnDay();
 const daysDir = 'data/days';
 const dayFile = path.join(daysDir, `${today}.json.gz`);
 
+const dayStart = Date.parse(today+'T05:23:00+08:00')/1000;
+if (!coversOnly && readerWindow({nowMs:startTime,scheduled})==='defer') {
+  console.log('[observe] too early for daily readership');
+  process.exit(0);
+}
+const yesterdayFile = path.join(daysDir, cnDay(startTime-86400000)+'.json.gz');
+const previous = !coversOnly && fs.existsSync(yesterdayFile) ? readGzJson(yesterdayFile).rows || {} : {};
 const catalog = readGzJson(catalogPath);
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
 let scrubbedAny = false;
@@ -105,6 +117,8 @@ if (fs.existsSync(histFile)) {
 }
 
 let state = null;
+const forceDetail = new Set();
+const verified = new Set();
 if (!coversOnly) {
   fs.mkdirSync(daysDir, { recursive: true });
   state = fs.existsSync(dayFile)
@@ -117,12 +131,25 @@ if (!coversOnly) {
         unavailable: [],
       };
   state.rows ??= {};
+  state.sourceById ??= {};
+  if (review && (!Object.keys(state.rows).length || (!diagnostic &&
+    (state.quality?.phase !== 'suspect' || state.quality?.attempts)))) {
+    console.log('[observe] no outstanding quality review');
+    process.exit(0);
+  }
+  if (scheduled && !review) {
+    for (const book of [...books.values()].sort((a,b)=>b.readers-a.readers).slice(0,100)) {
+      if (!state.rows[book.id]) forceDetail.add(String(book.id));
+    }
+    for (const [id,row] of Object.entries(state.rows)) if (row[0]<dayStart) forceDetail.add(id);
+  }
   state.unavailable ??= [];
   for (const book of books.values()) {
-    if (!book.discoveredVia || book.detailVerifiedDay !== today || state.rows[book.id]) continue;
+    if (review || forceDetail.has(String(book.id)) || !book.discoveredVia || book.detailVerifiedDay !== today || state.rows[book.id]) continue;
     const observed = Date.parse(book.observed);
     if (!Number.isFinite(observed) || cnDay(observed) !== today) continue;
     state.rows[book.id] = [Math.floor(observed / 1000), book.readers, book.words ?? null];
+    state.sourceById[book.id] = book.rankObservedDay===today ? 'rank' : 'detail';
     state.unavailable = state.unavailable.filter((id) => String(id) !== String(book.id));
   }
 }
@@ -148,12 +175,12 @@ const needsCoverRefresh = (book) =>
   bestCoverExpiryMs(book) - now < COVER_REFRESH_WINDOW_MS;
 
 let rankPreObserved = 0;
-if (!coversOnly && !conflictsOnly && !missingUpdate && state) {
+if (!review && !coversOnly && !conflictsOnly && !missingUpdate && state) {
   for (const book of books.values()) {
     const id = String(book.id);
     if (
       state.rows[id] ||
-      priority.has(id) ||
+      forceDetail.has(id) || priority.has(id) ||
       recentUnavailable.has(id) ||
       (book.unavailDays || 0) > 0 ||
       unavailableSet.has(id) ||
@@ -187,6 +214,7 @@ if (!coversOnly && !conflictsOnly && !missingUpdate && state) {
     if (bestCoverExpiryMs(book) <= now + 24 * 3600 * 1000) continue;
     const obsMs = Date.parse(book.observed);
     if (!Number.isFinite(obsMs) || cnDay(obsMs) !== today) continue;
+    state.sourceById[id] = 'rank';
     state.rows[id] = [Math.floor(obsMs / 1000), book.readers, book.words];
     delete book.unavailDays;
     delete book.unavailSince;
@@ -198,7 +226,9 @@ if (!coversOnly && !conflictsOnly && !missingUpdate && state) {
 }
 
 let queue = [];
-if (conflictsOnly) {
+if (review) {
+  queue=reviewIds(state.rows,previous,diagnostic?100:300);
+} else if (conflictsOnly) {
   queue = conflicts;
 } else if (missingUpdate) {
   queue = [...books.values()]
@@ -233,7 +263,7 @@ if (conflictsOnly) {
   const refreshOnly = [];
   for (const id of allTargets) {
     if (priority.has(id) || unavailableSet.has(id)) continue;
-    if (!state.rows[id]) {
+    if (!state.rows[id] || forceDetail.has(id)) {
       missingObs.push(id);
     } else if (needsCoverRefresh(books.get(id))) {
       refreshOnly.push(id);
@@ -302,6 +332,7 @@ function applySdkUnavailable(id) {
 }
 
 async function markBookUnavailable(id) {
+  if (review || state?.rows[id]) return false;
   const vis = await checkSdkVisibility(id);
   if (vis !== 0) return false;
   applySdkUnavailable(id);
@@ -309,7 +340,7 @@ async function markBookUnavailable(id) {
 }
 
 const scoreBudgetMs = maxMs - 180_000;
-const runParallelScores = !coversOnly && !missingUpdate && !conflictsOnly && limit === 0 && scoreBudgetMs > 60_000;
+const runParallelScores = !review && !coversOnly && !missingUpdate && !conflictsOnly && limit === 0 && scoreBudgetMs > 60_000;
 const scoresPromise = runParallelScores
   ? backfillScores({
       catalogPath,
@@ -326,6 +357,7 @@ const scoresPromise = runParallelScores
     })
   : Promise.resolve(null);
 
+const corrections = {};
 await runPool(
   queue,
   effectiveConcurrency,
@@ -359,6 +391,10 @@ await runPool(
       const iso = new Date(ts * 1000).toISOString();
 
       if (!coversOnly && state) {
+        if (cnDay(ts*1000)!==today) { rateLimited='day rollover'; return; }
+        if (review && state.rows[id][1] !== rc) corrections[id]=[state.rows[id][1],rc,ts,state.sourceById[id]||'unknown'];
+        verified.add(id);
+        state.sourceById[id]='detail';
         state.rows[id] = [ts, rc, Number.isSafeInteger(wn) && wn > 0 ? wn : null];
         unavailableSet.delete(id);
       }
@@ -429,13 +465,44 @@ await runPool(
 );
 
 const scoresSummary = await scoresPromise;
+if (diagnostic) {
+  console.log(JSON.stringify({mode:'diagnostic-only',today,checked:verified.size,changed:Object.keys(corrections).length}));
+  process.exit(0);
+}
+if(state && !conflictsOnly && !missingUpdate) {
+  const summary=qualitySummary(state.rows,previous);
+  const attempts=review?1:state.quality?.attempts||0;
+  const pending=new Set(state.provisional||[]);
+  if(summary.suspect || review) {
+    for(const [id,row] of Object.entries(state.rows)) {
+      if (!attempts && previous[id]?.[1]===row[1]) pending.add(id);
+      if (review && verified.has(id)) pending.delete(id);
+    }
+  }
+  if(scheduled) for(const [id,row] of Object.entries(state.rows)) {
+    if(row[0]<dayStart) pending.add(id);
+    else if(!summary.suspect && verified.has(id)) pending.delete(id);
+  }
+  state.provisional=[...pending];
+  state.quality={...state.quality,...summary,attempts,
+    phase:summary.suspect?(attempts?'warning':'suspect'):'complete',
+    ...(review?{checked:verified.size,changed:Object.keys(corrections).length,corrections}:{})};
+  console.log('[reader-quality]',JSON.stringify({...state.quality,corrections:undefined,provisional:pending.size}));
+}
 checkpoint();
 
 // Save updated catalog.gz (keeping >= MIN_READERS, purging unavailable >= UNAVAIL_PURGE_DAYS)
 let purged = 0;
 const updatedBooks = [...books.values()]
   .filter((b) => {
-    if (!Number.isFinite(b.readers) || b.readers < MIN_READERS) return false;
+    if (!Number.isFinite(b.readers) || b.readers < MIN_READERS) {
+      if(Number.isFinite(b.readers)) {
+        catalog.exitsV1 ??= {};
+        catalog.exitsV1[today] ??= {};
+        catalog.exitsV1[today][b.id] ??= {readers:b.readers,source:'observe',at:Date.now()};
+      }
+      return false;
+    }
     if (b.unavailConfirmed === true && (b.unavailDays || 0) >= UNAVAIL_PURGE_DAYS) {
       purged++;
       return false;
@@ -487,3 +554,13 @@ console.log(
     elapsedSec: Math.round((nowEnd - startTime) / 1000),
   })
 );
+
+if (scheduled && coversOnly && new Date(startTime+8*3600000).getUTCHours()===13 && fs.existsSync(dayFile)) {
+  try {
+    if (readGzJson(dayFile).quality?.suspect) {
+      const probe=spawnSync(process.execPath,[process.argv[1],catalogPath,'--diagnostic-only','--max-minutes=2'],
+        {stdio:'inherit',timeout:150000});
+      if(probe.status!==0) console.warn('::warning::Reader diagnostic did not complete');
+    }
+  } catch (err) { console.warn('::warning::Reader diagnostic failed:',err.message); }
+}
