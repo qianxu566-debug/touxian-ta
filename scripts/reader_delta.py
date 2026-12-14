@@ -8,9 +8,7 @@ def daily_delta(current, previous, today, yesterday, current_source, previous_so
         return None, None, 'no_yesterday'
     if provisional:
         return None, None, 'pending'
-    legacy = 'unknown' in (current_source, previous_source)
-    if not legacy and current_source != previous_source:
-        return None, None, 'mixed'
+    if current_source != 'detail' or previous_source != 'detail':
+        return None, None, 'unverified_source'
     delta = current - previous
-    state = 'legacy' if legacy else ('up' if delta > 0 else 'down' if delta < 0 else 'flat')
-    return delta, round(100 * delta / previous, 2) if previous else None, state
+    return delta, round(100 * delta / previous, 2) if previous else None, 'detail_pair'

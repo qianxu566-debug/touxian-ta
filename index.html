@@ -270,10 +270,10 @@
 
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=46';
+import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=47';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
-import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=34';
+import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=35';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
 import {accountHost} from './assets/account-client.js?v=42';
 import {createAccountController} from './assets/account-controller.js?v=42';
@@ -1320,7 +1320,7 @@ function dailyCardStatus(b,t){
 function bookSig(b){
   const t=b._t||getTrend(trends,b.id);
   const rv=mode==='rank'&&Number.isFinite(b.readers)?b.readers:(Number.isFinite(t?.readers)?t.readers:b.readers);
-  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.state||'',dailyCardStatus(b,t),t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
+  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.state||'',b._debutLatestDate||trends.latestDate,dayString(),dailyCardStatus(b,t),t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
 }
 function bookCard(b,index){
   const pos=b.positions?.[category]??(b.positions?Math.min(...Object.values(b.positions)):null);
@@ -1335,7 +1335,7 @@ function bookCard(b,index){
   const startStr=starts[b.id]?.start||b.start||'';
   const days=ageDays(startStr,at);
   const t=b._t||getTrend(trends,b.id);
-  const effTrendRefDate=b._debutLatestDate||debutPool?.latestDate||trends.latestDate;
+  const effTrendRefDate=b._debutLatestDate||trends.latestDate;
   const readersVal=mode==='rank'&&Number.isFinite(b.readers)?b.readers:(Number.isFinite(t?.readers)?t.readers:b.readers);
   const sortOrder=el('sort').value;
   const isSurgePos=mode==='rank'&&mold===8;
@@ -1356,10 +1356,10 @@ function bookCard(b,index){
     }
   }else{
     const state=dailyCardStatus(b,t);
-    const label=dailyLabel(state==='ready'?t:null,state==='ready');
+    const label=dailyLabel(state==='ready'&&effTrendRefDate===dayString()?t:null);
     deltaHtml=state==='failed'
       ?'<button type="button" class="deltaPill flat" data-retry-sync="1">趋势加载失败 · 重试</button>'
-      :'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+esc(label.text)+'</span>';
+      :label.text?'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+esc(label.text)+'</span>':'';
   }
   const wordLabel=formatWordStatus(b,t,Math.floor(Date.now()/1000));
   const denseIdx='<span class="denseIdx'+(mode==='rank'&&pos&&pos<=3?' top3':'')+'">'+(mode==='rank'&&pos?pos:rowNum)+'</span>';

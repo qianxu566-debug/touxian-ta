@@ -1,5 +1,5 @@
 import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=33';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=33';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=47';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -596,7 +596,7 @@ export function renderDetailMarkup(ctx) {
   const badgeHtml = renderRankBadges(radarPayload, book.id, book._badges || book.badges);
   const milestoneHtml = renderMilestonesTimeline(milestones);
   const trendDataObj = trendObj
-    ? { latestDate: trendsPayload?.latestDate, dates: trendsPayload?.dates || [], books: { [String(book.id)]: [trendObj.readers, trendObj.d1, trendObj.p1, trendObj.d7, trendObj.p7, trendObj.d30, trendObj.p30, trendObj.dw1, trendObj.series] } }
+    ? { latestDate: trendsPayload?.latestDate, dates: trendsPayload?.dates || [], books: { [String(book.id)]: [trendObj.readers, trendObj.d1, trendObj.p1, trendObj.d7, trendObj.p7, trendObj.d30, trendObj.p30, trendObj.dw1, trendObj.series, trendObj.state] } }
     : null;
   const activeTrendRange = [1, 7, 30].includes(Number(trendRange)) ? Number(trendRange) : 7;
   const trendPanelHtml = trendDataObj

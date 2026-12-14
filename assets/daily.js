@@ -64,15 +64,17 @@ export function getTrend(trends, id) {
   };
 }
 
-export function dailyLabel(t,ready) {
-  const kind=deltaClass(t?.d1);
-  if (!ready && !t) return {kind,text:'趋势加载中'};
-  const reason={pending:'在读待更新',unverified_yesterday:'昨日数据未核实',no_today:'今日未采到',no_yesterday:'暂无昨日数据',mixed:'统计口径变化'}[t?.state];
-  if (reason || !Number.isFinite(t?.d1)) return {kind,text:reason || '暂无昨日数据'};
-  const arrow=kind==='up'?'▲ ':'▼ ';
-  const pct=Number.isFinite(t.p1)?' · '+formatPct(t.p1):'';
-  const label=t.d1===0?'与昨日持平':arrow+shortDelta(Math.abs(t.d1)).replace('+','')+pct;
-  return {kind,text:label+(t.state==='legacy'?' · 来源待确认':'')};
+function hasDailyDetailPair(trend) {
+  return trend?.state === 'detail_pair' && Number.isFinite(trend.d1);
+}
+
+export function dailyLabel(trend) {
+  if (!hasDailyDetailPair(trend)) return { kind: 'flat', text: '' };
+  const kind = deltaClass(trend.d1);
+  if (trend.d1 === 0) return { kind, text: '与昨日持平' };
+  const arrow = kind === 'up' ? '▲ ' : '▼ ';
+  const pct = Number.isFinite(trend.p1) ? ' · ' + formatPct(trend.p1) : '';
+  return { kind, text: arrow + shortDelta(Math.abs(trend.d1)).slice(1) + pct };
 }
 
 export function shortDelta(delta) {
@@ -713,7 +715,8 @@ export function windowMetric(t, rangeDays, dates = null, { requireLatest = false
   if (!t) return { d: null, p: null, base: null, cur: null, spanDays: 0, note: '' };
   if (rangeDays === 1) {
     const cur = Number.isFinite(t.readers) ? t.readers : null;
-    const base = cur !== null && Number.isFinite(t.d1) ? cur - t.d1 : null;
+    if (!hasDailyDetailPair(t)) return { d: null, p: null, base: null, cur, spanDays: 1, note: '' };
+    const base = cur !== null ? cur - t.d1 : null;
     return { d: t.d1, p: t.p1, base, cur, spanDays: 1, note: '' };
   }
   if (rangeDays === 7 && Number.isFinite(t.d7)) {

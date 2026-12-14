@@ -18,17 +18,22 @@ const root=path.resolve(__dirname,'../..');
    await page.setViewportSize({width,height:800});
    for(const dense of [false,true]) {
     const result=await page.evaluate(async dense=>{
-      const {dailyLabel,getTrend}=await import('/assets/daily.js');
+      const {dailyLabel,getTrend,windowMetric}=await import('/assets/daily.js');
       document.querySelector('.list').classList.toggle('dense',dense);
       const pill=document.querySelector('.deltaPill');
-      return [null,[100,0,0],[110,10,10],[80,-20,-20],[100,null,null,null,null,null,null,null,[],'pending']].map(row=>{
+      const rowWithState=(readers,d,p,state)=>[readers,d,p,null,null,null,null,null,[],state];
+      return [null,[100,0,0],rowWithState(100,0,0,'legacy'),rowWithState(100,0,0,'flat'),
+       rowWithState(100,0,0,'unverified_source'),rowWithState(100,0,0,'pending'),
+       rowWithState(100,0,0,'detail_pair'),rowWithState(110,10,10,'detail_pair'),
+       rowWithState(80,-20,-20,'detail_pair')].map(row=>{
        const t=getTrend({books:{a:row}},'a');
-       pill.textContent=dailyLabel(t,!!row).text;
-       return [pill.textContent,pill.offsetWidth>0&&pill.getBoundingClientRect().right<=innerWidth+1];
+       pill.textContent=dailyLabel(t).text;
+       return [pill.textContent,!pill.textContent||pill.getBoundingClientRect().right<=innerWidth+1,windowMetric(t,1).d];
       });
     },dense);
-    assert.deepEqual(result.map(x=>x[0]),['趋势加载中','与昨日持平','▲ 10 · +10.0%','▼ 20 · -20.0%','在读待更新']);
+    assert.deepEqual(result.map(x=>x[0]),['','','','','','','与昨日持平','▲ 10 · +10.0%','▼ 20 · -20.0%']);
     assert.ok(result.every(x=>x[1]));
+    assert.deepEqual(result.map(x=>x[2]),[null,null,null,null,null,null,0,10,-20]);
    }
   }
   console.log('mobileDelta lateData oldFormat passed');
