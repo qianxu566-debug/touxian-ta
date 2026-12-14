@@ -21,6 +21,9 @@ import {
   bestCoverExpiryMs,
   applyDetailToBook,
   checkSdkVisibility,
+  detailReaderCount,
+  readerSampleFor,
+  writeReader,
   fetchJson,
   runPool,
   sanitizeImageUrl,
@@ -47,11 +50,20 @@ const limit = argNum('--limit=', 0);
 const delayMs = argNum('--delay=', 80);
 
 const startTime = Date.now();
-const today = cnDay();
+const today = cnDay(startTime);
 const daysDir = 'data/days';
 const dayFile = path.join(daysDir, `${today}.json.gz`);
 
 const dayStart = Date.parse(today+'T05:23:00+08:00')/1000;
+const isInReaderWindow = (at) => {
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) && cnDay(ms) === today &&
+    readerWindow({ nowMs: Date.now(), scheduled, observedAtSec: ms / 1000 }) === 'keep';
+};
+const currentSample = (book) => {
+  const sample = readerSampleFor(book);
+  return sample && isInReaderWindow(sample.at) ? sample : null;
+};
 if (!coversOnly && readerWindow({nowMs:startTime,scheduled})==='defer') {
   console.log('[observe] too early for daily readership');
   process.exit(0);
@@ -87,7 +99,7 @@ if (fs.existsSync(histFile)) {
   const snap = readGzJson(histFile);
   for (const s of snap.scopes || []) {
     if (s.ok !== false) {
-      const sObserved = s.observed || new Date().toISOString();
+      const sObserved = s.observed;
       for (const r of s.rows || []) {
         const id = String(r.id);
         extraRankIds.add(id);
@@ -96,9 +108,9 @@ if (fs.existsSync(histFile)) {
           Number.isSafeInteger(r.words) && r.words > 0 &&
           Number.isSafeInteger(r.lastUpdate) && r.lastUpdate > 946684800 &&
           (r.status === '已完结' || r.status === '连载中');
-        if (hasExact) {
+        if (hasExact && isInReaderWindow(sObserved)) {
           const prev = histRows.get(id);
-          if (!prev || sObserved >= prev.observed) {
+          if (!prev || Date.parse(sObserved) >= Date.parse(prev.observed)) {
             histRows.set(id, {
               observed: sObserved,
               readers: r.readers,
@@ -144,15 +156,19 @@ if (!coversOnly) {
     for (const book of [...books.values()].sort((a,b)=>b.readers-a.readers).slice(0,100)) {
       if (!state.rows[book.id]) forceDetail.add(String(book.id));
     }
-    for (const [id,row] of Object.entries(state.rows)) if (row[0]<dayStart) forceDetail.add(id);
+  }
+  for (const [id, row] of Object.entries(state.rows)) {
+    state.sourceById[id] ??= 'unknown';
+    if (state.sourceById[id] === 'unknown' || (scheduled && row[0] < dayStart)) forceDetail.add(id);
   }
   state.unavailable ??= [];
   for (const book of books.values()) {
-    if (review || forceDetail.has(String(book.id)) || !book.discoveredVia || book.detailVerifiedDay !== today || state.rows[book.id]) continue;
-    const observed = Date.parse(book.observed);
-    if (!Number.isFinite(observed) || cnDay(observed) !== today || (scheduled && observed/1000 < dayStart)) continue;
-    state.rows[book.id] = [Math.floor(observed / 1000), book.readers, book.words ?? null];
-    state.sourceById[book.id] = book.rankObservedDay===today ? 'rank' : 'detail';
+    const id = String(book.id);
+    if (review || forceDetail.has(id) || state.rows[id]) continue;
+    const sample = currentSample(book);
+    if (sample?.source !== 'detail') continue;
+    state.rows[id] = [Math.floor(Date.parse(sample.at) / 1000), sample.count, book.words ?? null];
+    state.sourceById[id] = sample.source;
     state.unavailable = state.unavailable.filter((id) => String(id) !== String(book.id));
   }
 }
@@ -167,7 +183,7 @@ if (priorSnapshot) {
 }
 const conflicts = [...extraRankIds].filter((id) => books.has(id) &&
   (recentUnavailable.has(id) || books.get(id).unavailDays > 0) && !state?.rows[id] &&
-  books.get(id).detailVerifiedDay !== today);
+  currentSample(books.get(id))?.source !== 'detail');
 const priority = new Set(conflicts);
 const now = Date.now();
 const coverWindowHours = argNum('--window-hours=', 16);
@@ -191,39 +207,30 @@ if (!review && !coversOnly && !conflictsOnly && !missingUpdate && state) {
     ) {
       continue;
     }
-    if (book.rankObservedDay !== today) {
+    if (book.rankObservedDay !== today || currentSample(book)?.source !== 'rank') {
       const hr = histRows.get(id);
       if (hr) {
-        if (!book.observed || hr.observed >= book.observed) {
-          book.readers = hr.readers;
-          book.readersText = '';
-          book.observed = hr.observed;
-        }
+        writeReader(book, { count: hr.readers, at: hr.observed, source: 'rank' });
         book.words = hr.words;
         book.wordsObserved = hr.observed;
         if (!book.lastUpdate || hr.lastUpdate > book.lastUpdate) book.lastUpdate = hr.lastUpdate;
         book.status = hr.status;
         if (hr.coverUrl) updateCoverUrl(book, hr.coverUrl, now);
-        if (bestCoverExpiryMs(book) > now + 24 * 3600 * 1000) {
-          book.rankObservedDay = today;
-        }
+        if (bestCoverExpiryMs(book) > now + 24 * 3600 * 1000) book.rankObservedDay = today;
       }
     }
-    if (book.rankObservedDay !== today) continue;
-    if (!Number.isSafeInteger(book.readers) || book.readers < 0) continue;
+    const sample = currentSample(book);
+    if (book.rankObservedDay !== today || sample?.source !== 'rank') continue;
     if (!Number.isSafeInteger(book.words) || book.words <= 0) continue;
     if (!Number.isSafeInteger(book.lastUpdate) || book.lastUpdate <= 946684800) continue;
     if (book.status !== '已完结' && book.status !== '连载中') continue;
     if (bestCoverExpiryMs(book) <= now + 24 * 3600 * 1000) continue;
-    const obsMs = Date.parse(book.observed);
-    if (!Number.isFinite(obsMs) || cnDay(obsMs) !== today || (scheduled && obsMs/1000 < dayStart)) continue;
-    state.sourceById[id] = 'rank';
-    state.rows[id] = [Math.floor(obsMs / 1000), book.readers, book.words];
+    state.sourceById[id] = sample.source;
+    state.rows[id] = [Math.floor(Date.parse(sample.at) / 1000), sample.count, book.words];
     delete book.unavailDays;
     delete book.unavailSince;
     delete book.unavailLastDate;
     delete book.unavailConfirmed;
-    book.detailVerifiedDay = today;
     rankPreObserved++;
   }
 }
@@ -385,13 +392,14 @@ await runPool(
       if (data.code !== 0 || String(d.bookId) !== id) {
         throw new Error(`code=${data.code}`);
       }
-      const rc = Number(d.readCount);
+      const rc = detailReaderCount(d, id);
       const wn = Number(d.wordNumber);
-      if (d.readCount == null || !/^\d+$/.test(String(d.readCount)) || !Number.isSafeInteger(rc)) {
+      if (rc === null) {
         throw new Error('missing readCount');
       }
-      const ts = Math.floor(Date.now() / 1000);
-      const iso = new Date(ts * 1000).toISOString();
+      const receivedAt = Date.now();
+      const ts = Math.floor(receivedAt / 1000);
+      const iso = new Date(receivedAt).toISOString();
 
       if (!coversOnly && state) {
         if (cnDay(ts*1000)!==today) { rateLimited='day rollover'; return; }
@@ -404,8 +412,7 @@ await runPool(
 
       const book = books.get(id);
       if (book) {
-        applyDetailToBook(book, d, iso, ts * 1000);
-        book.detailVerifiedDay = today;
+        applyDetailToBook(book, d, iso, receivedAt);
         delete book.unavailDays;
         delete book.unavailSince;
         delete book.unavailLastDate;

@@ -213,14 +213,65 @@ export function parseCategoryV2(raw) {
   };
 }
 
+const READER_SOURCE_PRIORITY = new Map([['library', 1], ['rank', 2], ['detail', 3]]);
+const READER_START_MINUTES = 5 * 60 + 23;
+
+function sampleTime(sample) {
+  if (!sample || !READER_SOURCE_PRIORITY.has(sample.source) ||
+      !Number.isSafeInteger(sample.count) || sample.count < 0 ||
+      typeof sample.at !== 'string' ||
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(sample.at)) return NaN;
+  return Date.parse(sample.at);
+}
+
+export function readerSampleFor(book) {
+  const sample = book.readerSample;
+  return Number.isFinite(sampleTime(sample)) && sample.count === book.readers &&
+    sample.at === book.observed ? sample : null;
+}
+
+export function detailReaderCount(detail, id) {
+  if (!detail || String(detail.bookId) !== String(id)) return null;
+  const raw = detail.readCount;
+  if (typeof raw !== 'number' && !(typeof raw === 'string' && /^\d+$/.test(raw))) return null;
+  const count = Number(raw);
+  return Number.isSafeInteger(count) && count >= 0 ? count : null;
+}
+
+export function writeReader(book, sample) {
+  const time = sampleTime(sample);
+  if (!Number.isFinite(time)) return false;
+  const current = readerSampleFor(book);
+  const previousTime = current ? sampleTime(current) : Date.parse(book.observed);
+  const day = cnDay(time);
+  if (Number.isFinite(previousTime)) {
+    const previousDay = cnDay(previousTime);
+    if (day < previousDay) return false;
+    if (day === previousDay) {
+      if (current) {
+        const start = Date.parse(day + 'T00:00:00+08:00') + READER_START_MINUTES * 60_000;
+        const windowOrder = Number(time >= start) - Number(previousTime >= start);
+        const priority = READER_SOURCE_PRIORITY.get(sample.source) - READER_SOURCE_PRIORITY.get(current.source);
+        if ((windowOrder || priority || time - previousTime) < 0) return false;
+      } else if (time < previousTime) {
+        return false;
+      }
+    }
+  }
+  const { count, at, source } = sample;
+  book.readerSample = { count, at, source };
+  book.readers = count;
+  book.readersText = '';
+  book.observed = at;
+  if (source === 'detail') book.detailVerifiedDay = day;
+  else delete book.detailVerifiedDay;
+  return true;
+}
+
 export function applyDetailToBook(book, detail, observedIso, now = Date.now()) {
   if (!detail || String(detail.bookId) !== String(book.id)) return false;
-  const rc = Number(detail.readCount);
-  if (Number.isSafeInteger(rc) && rc >= 0) {
-    book.readers = rc;
-    book.readersText = '';
-    book.observed = observedIso;
-  }
+  const rc = detailReaderCount(detail, book.id);
+  if (rc !== null) writeReader(book, { count: rc, at: observedIso, source: 'detail' });
   const wn = Number(detail.wordNumber);
   if (Number.isSafeInteger(wn) && wn > 0) {
     book.words = wn;

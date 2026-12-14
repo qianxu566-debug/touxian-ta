@@ -46,15 +46,29 @@ test('scheduled: pre-05:23 catalog rows must be fetched again, even when already
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'reader-window-'));
  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
  const today='2026-12-14', now=Date.parse(today+'T05:30:00+08:00');
- const books=Array.from({length:102},(_,n)=>({id:String(1000000000+n),readers:20000-n,
+ const books=Array.from({length:104},(_,n)=>({id:String(1000000000+n),readers:20000-n,
     observed:today+'T00:16:00+08:00',rankObservedDay:today,channelChecked:true,
     words:200000,lastUpdate:1750001000,status:'连载中',
     coverUrl:'https://p3-reading-sign.fqnovelpic.com/test.jpg?x-expires=1999999999',
     ...(n===100?{discoveredVia:'sdk-category',detailVerifiedDay:today}:{})}));
+ // Catalog markers without a matching sample do not establish a detail observation.
+ books[100].observed=today+'T05:24:00+08:00';
+ // A later lower-precision count must not borrow the detail marker from a pre-window count.
+ books[101].observed=today+'T05:24:55+08:00';
+ books[101].detailVerifiedDay=today;
+ books[101].readerSample={count:books[101].readers,at:books[101].observed,source:'library'};
+ books[102].readerSample={count:books[102].readers,at:books[102].observed,source:'detail'};
+ books[103].observed=today+'T05:24:00+08:00';
+ books[103].readerSample={count:books[103].readers,at:books[103].observed,source:'detail'};
  writeGzJson(path.join(dir,'catalog.gz'),{books});
  const mock=path.join(dir,'mock.mjs');
  fs.writeFileSync(mock,`Date.now=()=>${now}; globalThis.fetch=async u=>Response.json({code:0,data:{bookId:new URL(u).searchParams.get('bookId'),readCount:'25000',wordNumber:'840659'}});`);
  execFileSync(process.execPath,['--import',pathToFileURL(mock).href,fileURLToPath(new URL('../observe.mjs',import.meta.url)),'catalog.gz','--scheduled','--max-minutes=1','--delay=0'],{cwd:dir,encoding:'utf8'});
  const result=readGzJson(path.join(dir,'data/days',today+'.json.gz'));
- for(const b of books.slice(100)) assert.equal(result.rows[b.id][1],25000);
+ for(const b of books.slice(100,103)) {
+   assert.equal(result.rows[b.id][1],25000);
+   assert.equal(result.sourceById[b.id],'detail');
+ }
+ assert.equal(result.rows[books[103].id][1],books[103].readers);
+ assert.equal(result.sourceById[books[103].id],'detail');
 });

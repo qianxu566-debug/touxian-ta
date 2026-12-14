@@ -2,7 +2,7 @@ import { recordPhase } from './run-health.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, fetchJson, parseCount, updateCoverUrl } from './lib.mjs';
+import { MIN_READERS, applyDetailToBook, cnDay, decodeLibrary, detailReaderCount, fetchJson, parseCount, updateCoverUrl } from './lib.mjs';
 
 export const PILOT_CATEGORIES = new Set(['261', '748']); // Retained for compatibility
 export const DEFAULT_LIMITS = {
@@ -230,6 +230,9 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
     if (match) enqueue(match[1], 'reported');
   }
   for (const id of hotIds) enqueue(id, 'hot');
+  for (const [id, { readers, score }] of options.sdkBoardCandidates ?? []) {
+    enqueue(id, 'sdk-board', readers, '', score);
+  }
   for (const id of Object.keys(state.pending)) {
     if (books.has(id)) delete state.pending[id];
   }
@@ -283,21 +286,20 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       try {
         const { data } = await get(`https://fanqienovel.com/api/book/info?bookId=${id}`, item.source, item.slice || '');
         const detail = data?.data;
-        if (data?.code !== 0 || String(detail?.bookId) !== id || !String(detail.bookName || '').trim() ||
-            detail.readCount == null || !/^\d+$/.test(String(detail.readCount)) ||
-            !Number.isSafeInteger(Number(detail.readCount))) {
+        const readers = detailReaderCount(detail, id);
+        if (data?.code !== 0 || readers === null || !String(detail.bookName || '').trim()) {
           item.result = 'retry';
           sourceStats.retry++;
           continue;
         }
-        if (Number(detail.readCount) < MIN_READERS) {
+        if (readers < MIN_READERS) {
           item.result = 'below';
           item.nextCheck = cnDay(clock() + 7 * dayMs);
           sourceStats.below++;
           continue;
         }
         const now = clock();
-        const book = { id, detailVerifiedDay: today, discoveredVia: item.source };
+        const book = { id, discoveredVia: item.source };
         applyDetailToBook(book, detail, new Date(now).toISOString(), now);
         if (item.hintScore && !book.score) book.score = item.hintScore;
         books.set(id, book);

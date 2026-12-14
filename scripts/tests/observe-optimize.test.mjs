@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import {
+  applyDetailToBook,
   bestCoverExpiryMs,
   cnDay,
   coverAssetKey,
@@ -14,10 +15,48 @@ import {
   sanitizeImageUrl,
   updateCoverUrl,
   writeGzJson,
+  writeReader,
 } from '../lib.mjs';
 import { backfillScores } from '../backfill-scores.mjs';
 import { supplementCatalog } from '../verify-candidates.mjs';
 import { evaluateRunNeeded } from '../check-run-needed.mjs';
+
+test('readership writes keep the count, timestamp, and source together', () => {
+  const book = { id: '7000000000000000001' };
+  const rank = { count: 4049985, at: '2026-12-14T05:24:00+08:00', source: 'rank' };
+  const library = { count: 4050000, at: '2026-12-14T05:24:55+08:00', source: 'library' };
+  assert.equal(writeReader(book, rank), true);
+  assert.equal(writeReader(book, library), false);
+  assert.deepEqual(book.readerSample, rank);
+  assert.equal(book.readers, rank.count);
+  assert.equal(book.observed, rank.at);
+
+  const detail = { count: 3929003, at: '2026-12-14T05:25:00+08:00', source: 'detail' };
+  assert.equal(writeReader(book, detail), true);
+  assert.equal(writeReader(book, {...rank, at: '2026-12-14T05:26:00+08:00'}), false);
+  assert.deepEqual(book.readerSample, detail);
+  assert.equal(writeReader(book, {...library, at: '2026-12-15T05:24:55+08:00'}), true);
+  assert.equal(book.detailVerifiedDay, undefined);
+});
+
+test('reader samples prioritize the official window and validate raw detail counts', () => {
+  const book = { id: '7000000000000000001' };
+  const early = { count: 3987654, at: '2026-12-14T00:24:00+08:00', source: 'detail' };
+  const rank = { count: 4049985, at: '2026-12-14T05:24:00+08:00', source: 'rank' };
+  assert.equal(writeReader(book, early), true);
+  assert.equal(writeReader(book, rank), true);
+  assert.equal(writeReader(book, {...rank, count: 4050001, at: '2026-12-14T05:25:00'}), false);
+  assert.deepEqual(book.readerSample, rank);
+
+  const at = '2026-12-14T05:25:00+08:00';
+  for (const readCount of [null, '', true, [], -1, '9007199254740992']) {
+    applyDetailToBook(book, {bookId: book.id, readCount}, at);
+  }
+  applyDetailToBook(book, {bookId: '7000000000000000002', readCount: '0'}, at);
+  assert.deepEqual(book.readerSample, rank);
+  applyDetailToBook(book, {bookId: book.id, readCount: '4050000'}, at);
+  assert.deepEqual(book.readerSample, {count: 4050000, at, source: 'detail'});
+});
 
 test('lib rejects fanqiesdkpic.com covers, strips legacy ones, and prioritizes 7-day fqnovelpic.com over 24h links', () => {
   const now = Date.now();
@@ -50,7 +89,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const date = cnDay();
-  const now = Date.now();
+  const now = Date.parse(date + 'T06:23:00+08:00');
   const iso = new Date(now).toISOString();
   const exp7d = `https://p3-reading-sign.fqnovelpic.com/cover7d.webp?x-expires=${Math.floor((now + 168 * 3600 * 1000) / 1000)}`;
   const exp6h = `https://p6-novel-sign.byteimg.com/cover6h.image?x-expires=${Math.floor((now + 6 * 3600 * 1000) / 1000)}`;
@@ -68,6 +107,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
         id: idSkip,
         title: 'PreObserved',
         readers: 50000,
+        readerSample: {count: 50000, at: iso, source: 'rank'},
         words: 300000,
         lastUpdate: 1750000000,
         status: '连载中',
@@ -128,6 +168,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
   });
   writeGzJson(path.join(dir, 'data', 'days', `${date}.json.gz`), {
     date,
+    sourceById: { [idAlreadyObsExpiring]: 'detail' },
     rows: { [idAlreadyObsExpiring]: [Math.floor(now / 1000) - 3600, 18000, 110000] },
     unavailable: [],
   });
@@ -141,6 +182,7 @@ test('observe.mjs skips exact rank pre-observed books while keeping incomplete, 
     mock,
     `
 import fs from 'node:fs';
+Date.now = () => ${now};
 globalThis.fetch = async (url) => {
   const u = new URL(url);
   if (u.pathname.includes('/api/book/info')) {
@@ -178,6 +220,8 @@ globalThis.fetch = async (url) => {
 
   const snap = readGzJson(path.join(dir, 'data', 'days', `${date}.json.gz`));
   assert.equal(snap.rows[idSkip][1], 50000);
+  assert.equal(snap.sourceById[idSkip], 'rank');
+  assert.equal(readGzJson(catalog).books.find(book => book.id === idSkip).detailVerifiedDay, undefined);
   assert.equal(snap.rows[idSkip][2], 300000);
   assert.equal(snap.rows[idNoChannel][1], 61000);
 });

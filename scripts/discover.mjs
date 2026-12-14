@@ -25,6 +25,7 @@ import {
   bestCoverExpiryMs,
   fetchJson,
   runPool,
+  writeReader,
 } from './lib.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -64,6 +65,7 @@ if (isolated && !claimSlot(ledger,today,slot,startTime)) {
 let rateLimited = '';
 let consecutiveErrors = 0;
 let catalogMutated = false;
+const sdkBoardCandidates = new Map();
 
 function absorbBook(row) {
   if (!row || !/^\d+$/.test(String(row.id)) || !row.title) return false;
@@ -87,14 +89,7 @@ function absorbBook(row) {
   if (Number.isSafeInteger(row.lastUpdate) && row.lastUpdate > 946684800) {
     if (!next.lastUpdate || row.lastUpdate > next.lastUpdate) next.lastUpdate = row.lastUpdate;
   }
-  if (Number.isFinite(row.readers) && row.readers >= 0) {
-    // Only overwrite readers if newer or missing
-    if (!old?.observed || !row.observed || row.observed >= old.observed) {
-      next.readers = row.readers;
-      next.readersText = '';
-      if (row.observed) next.observed = row.observed;
-    }
-  }
+  writeReader(next, { count: row.readers, at: row.observed, source: row.readerSource });
   if (row.primary?.length) {
     next.primary = [...new Set([...(old?.primary || []), ...row.primary])];
   }
@@ -141,11 +136,7 @@ function applyExactRankObservation(book, { readers, words, lastUpdate, status, c
   const hasWords = Number.isSafeInteger(words) && words > 0;
   const hasLpt = Number.isSafeInteger(lastUpdate) && lastUpdate > 946684800;
   const hasStatus = status === '已完结' || status === '连载中';
-  if (hasReaders && (!book.observed || !observed || observed >= book.observed)) {
-    book.readers = readers;
-    book.readersText = '';
-    if (observed) book.observed = observed;
-  }
+  if (hasReaders) writeReader(book, { count: readers, at: observed, source: 'rank' });
   if (hasWords) {
     book.words = words;
     if (observed) book.wordsObserved = observed;
@@ -263,7 +254,7 @@ async function fetchRanksAndBoards() {
       const existing = snap.scopes.find((s) => s.key === job.key && s.ok && (s.rows?.length || 0) > 30);
       if (existing && !ranksOnly) {
         const snapNow = Date.now();
-        const snapObserved = existing.observed || new Date(snapNow).toISOString();
+        const snapObserved = existing.observed;
         // Still absorb covers/exact rank observations from today's cached snapshot
         for (const r of existing.rows || []) {
           const b = books.get(String(r.id));
@@ -289,7 +280,6 @@ async function fetchRanksAndBoards() {
         cid: job.cid,
         category: job.category,
         mold: job.mold,
-        observed: new Date().toISOString(),
         ok: false,
       };
       try {
@@ -309,6 +299,7 @@ async function fetchRanksAndBoards() {
         if (data.code !== 0 || !Array.isArray(data.data?.book_list)) {
           throw new Error(`code=${data.code}`);
         }
+        entry.observed = new Date(Date.now()).toISOString();
         const font = headers.get('x-tt-zhal') || '';
         entry.version = String(data.data.rankVersion || '');
         const rows = [];
@@ -339,6 +330,7 @@ async function fetchRanksAndBoards() {
                 author,
                 intro,
                 readers,
+                readerSource: 'rank',
                 words,
                 ...(lastUpdate ? { lastUpdate } : {}),
                 status,
@@ -407,6 +399,7 @@ async function fetchRanksAndBoards() {
                 author: b.author,
                 intro: b.abstract,
                 readers,
+                readerSource: 'rank',
                 score,
                 coverUrl,
                 primary,
@@ -464,28 +457,8 @@ async function fetchRanksAndBoards() {
             const score = Number.isFinite(rawScore) && rawScore > 0 && rawScore <= 10 ? Math.round(rawScore * 10) / 10 : undefined;
             const coverUrl = sanitizeImageUrl(b.thumb_url);
             const tags = Array.isArray(b.category_v2) ? b.category_v2 : [];
-            const statusStr = ({ '0': '已完结', '1': '连载中' })[String(b.creation_status)] || '';
-            const isExisting = books.has(b.book_id);
-            if ((readers ?? 0) >= MIN_READERS || isExisting) {
-              if (ranksOnly && isExisting) {
-                if (coverUrl && updateCoverUrl(books.get(b.book_id), coverUrl, Date.now())) catalogMutated = true;
-              } else {
-                const added = absorbBook({
-                  id: b.book_id,
-                  title: b.book_name,
-                  author: b.author,
-                  intro: b.abstract,
-                  ...(!isExisting && readers != null ? { readers } : {}),
-                  ...(statusStr ? { status: statusStr } : {}),
-                  score,
-                  coverUrl,
-                  primary: [],
-                  tags,
-                  channel: chName,
-                  observed,
-                });
-                if (added || !ranksOnly) catalogMutated = true;
-              }
+            if (!books.has(b.book_id) && (readers == null || readers >= MIN_READERS)) {
+              sdkBoardCandidates.set(b.book_id, { readers, score });
             }
             const existing = byId.get(b.book_id);
             if (existing) {
@@ -498,7 +471,6 @@ async function fetchRanksAndBoards() {
                 author: b.author,
                 pos: chPos,
                 ch: chName,
-                readers,
                 ...(score !== undefined ? { score } : {}),
                 coverUrl,
                 intro: b.abstract,
@@ -618,6 +590,7 @@ async function watermarkCrawl(taxonomy,{phase,resume}) {
                 author: decodeLibrary(b.author, font),
                 intro: decodeLibrary(b.abstract, font).trim(),
                 readers: reads,
+                readerSource: 'library',
                 words,
                 status: b.creation_status === 0 ? '已完结' : '连载中',
                 primary: [slice.name],
@@ -780,6 +753,7 @@ async function sweepLongCovers() {
                   author,
                   intro,
                   readers,
+                  readerSource: 'rank',
                   ...(words ? { words } : {}),
                   ...(lastUpdate ? { lastUpdate } : {}),
                   status,
@@ -840,7 +814,7 @@ if ((!ranksOnly || recovery) && !isDeep && (!rateLimited || sdkAfterWebFailure) 
   const supplementStart = Date.now();
   const phases = activeSlot==='primary'?['sdk']:activeSlot==='midrange'?['midrange']:activeSlot==='resume'?['rotation']:undefined;
   const limits = { sdkPageLimit:120,deepPageLimit:50,midrangePageLimit:50,pageLimit:220,delayMs:220 };
-  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits,phases });
+  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits,phases,sdkBoardCandidates });
   if (supplement.rateLimited || ledger[today]?.rotation?.reason==='empty-streak') rateLimited = 'supplement-paused';
   maxMs += Date.now() - supplementStart;
   catalogMutated = true;
