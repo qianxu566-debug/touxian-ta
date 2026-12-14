@@ -1,3 +1,5 @@
+import { readerWindow } from './reader-quality.mjs';
+import { pendingPhases } from './run-health.mjs';
 /**
  * Idempotent schedule guard for GitHub Actions pages.yml.
  * Decides whether a scheduled run can skip safely because today's daily snapshot,
@@ -35,8 +37,15 @@ export function evaluateRunNeeded({
   }
 
   const catalog = readGzJson(catalogPath);
+  if (mode === 'midrange' || mode === 'resume') {
+    const required = mode === 'midrange' ? ['midrange'] : ['rotation'];
+    const phases = pendingPhases(catalog.healthV1,today,required);
+    if (mode === 'resume' && catalog.crawlProgress?.deep?.done === false) phases.push('deep');
+    if (mode === 'resume' && catalog.crawlProgress?.watermark?.day === today && !catalog.crawlProgress.watermark.done) phases.push('watermark');
+    return {date:today,event,mode,phases,skip:phases.length===0,reason:phases.length?'pending':'already-complete'};
+  }
   if (mode === 'deep') {
-    if (catalog.lastDeepDay === today) {
+    if (catalog.lastDeepDay === today && catalog.crawlProgress?.deep?.done !== false) {
       return { date: today, event, mode, skip: true, reason: 'deep-already-done' };
     }
     return { date: today, event, mode, skip: false, reason: 'deep-scheduled' };
@@ -50,13 +59,22 @@ export function evaluateRunNeeded({
     (b) => Number.isFinite(b.readers) && b.readers >= MIN_READERS && (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS
   );
 
-  let observed = 0;
+  let observed = 0, observedAtSec = Infinity, quality;
   const dayPath = path.join(daysDir, `${today}.json.gz`);
   if (fs.existsSync(dayPath)) {
     try {
       const daySnap = readGzJson(dayPath);
-      observed = Object.keys(daySnap?.rows || {}).length;
+      const rows=Object.values(daySnap?.rows || {});
+      observed = rows.length;
+      for (const v of rows) if (Number.isFinite(v?.[0])) observedAtSec=Math.min(observedAtSec,v[0]);
+      quality=daySnap?.quality;
     } catch {}
+  }
+  const window = readerWindow({nowMs:now,scheduled:true,observedAtSec});
+  if (window==='defer') return {date:today,event,mode,skip:true,reason:'too-early'};
+  if (observed && window==='collect' && !quality?.attempts) return {date:today,event,mode,skip:false,reason:'early-snapshot'};
+  if (quality?.phase==='suspect' && !quality.attempts && now>=Date.parse(today+'T10:23:00+08:00')) {
+    return {date:today,event,mode,skip:false,reason:'reader-review',reviewOnly:true};
   }
   const coverageOk = activeBooks.length > 0 && observed >= Math.floor(activeBooks.length * minCoverage);
 
@@ -74,8 +92,9 @@ export function evaluateRunNeeded({
   const expiringCovers = activeBooks.filter((b) => bestCoverExpiryMs(b) < minExpiryMs).length;
   const coversOk = expiringCovers < maxExpiringCovers;
 
-  const skip = coverageOk && ranksOk && coversOk;
-  const reasons = [];
+  const phases = catalog.healthV1 ? pendingPhases(catalog.healthV1,today,['ranks','watermark','sdk']) : [];
+  const skip = coverageOk && ranksOk && coversOk && !phases.length;
+  const reasons = phases.map(p=>p+'-incomplete');
   if (!coverageOk) reasons.push('daily-incomplete');
   if (!ranksOk) reasons.push('ranks-incomplete');
   if (!coversOk) reasons.push('covers-expiring');
@@ -86,6 +105,7 @@ export function evaluateRunNeeded({
     mode,
     skip,
     reason: skip ? 'daily-complete' : reasons.join(','),
+    phases,
     activeBooks: activeBooks.length,
     observed,
     okScopes,
@@ -117,7 +137,11 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     maxExpiringCovers: argNum('--max-expiring-covers=', 200),
   });
 
+  if (process.env.GITHUB_ENV && result.reviewOnly) {
+    fs.appendFileSync(process.env.GITHUB_ENV, 'TX_REVIEW_ONLY=true\n');
+  }
   if (process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `review_only=${!!result.reviewOnly}\n`);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${result.skip ? 'true' : 'false'}\n`);
   }
   console.log(JSON.stringify(result));

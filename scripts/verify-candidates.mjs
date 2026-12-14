@@ -1,3 +1,4 @@
+import { recordPhase } from './run-health.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -48,6 +49,7 @@ function ensureSupplementState(catalog, today) {
       deepBySlice: {},
       midrangePages: 0,
       checks: 0,
+      exitChecks: 0,
       elapsedMs: 0,
       todaySignatures: {},
     });
@@ -59,6 +61,7 @@ function ensureSupplementState(catalog, today) {
     state.deepBySlice ??= {};
     state.midrangePages ??= 0;
     state.checks ??= 0;
+    state.exitChecks ??= 0;
     state.elapsedMs ??= 0;
     state.todaySignatures ??= {};
   }
@@ -173,7 +176,16 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   const startedAt = clock();
   const today = cnDay(startedAt);
   const state = ensureSupplementState(catalog, today);
-  const deadline = startedAt + lim.budgetMs - (state.elapsedMs ?? 0);
+  const phases = options.phases ?? ['sdk','rotation','midrange'];
+  const isolatedMid = phases.length === 1 && phases[0] === 'midrange';
+  const isolatedRotation = phases.length === 1 && phases[0] === 'rotation';
+  // Hold part of the shared daily budget back for the later slots.
+  const reserveMid = !phases.includes('midrange') && !catalog.healthV1?.[today]?.midrange;
+  const reserveRotation = !phases.includes('rotation') && !catalog.healthV1?.[today]?.rotation;
+  lim.requestLimit -= (reserveMid ? 100 : 0) + (reserveRotation ? 50 : 0);
+  const deadline = startedAt + lim.budgetMs - (state.elapsedMs ?? 0)
+    - (reserveMid ? 120000 : 0) - (reserveRotation ? 60000 : 0);
+  const attempts = {sdk:0, rotation:0, midrange:0};
   const stats = {};
   const runSlice = {};
   let pause = false;
@@ -246,7 +258,9 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
     };
   }
 
-  const getDueIds = () => Object.keys(state.pending)
+  const getDueIds = () => {
+    let exitBudget=100-state.exitChecks;
+    return Object.keys(state.pending)
     .filter((id) => state.pending[id].nextCheck <= today)
     .sort((a, b) => {
       const left = state.pending[a];
@@ -254,7 +268,8 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       return (left.source !== 'reported') - (right.source !== 'reported') ||
         left.nextCheck.localeCompare(right.nextCheck) ||
         left.foundAt.localeCompare(right.foundAt);
-    });
+    }).filter(id=>state.pending[id].source!=='exit-audit' || exitBudget-- > 0);
+  };
 
   const verifyDueCandidates = async () => {
     for (const id of getDueIds()) {
@@ -262,6 +277,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       const item = state.pending[id];
       const sourceStats = tally(item.source);
       state.checks++;
+      if (item.source==='exit-audit') state.exitChecks++;
       item.lastCheck = today;
       item.nextCheck = cnDay(clock() + dayMs);
       try {
@@ -299,10 +315,10 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   };
 
   // Pass 1: Clear any existing due candidate backlog before spending list budget.
-  await verifyDueCandidates();
+  if (!isolatedMid && !isolatedRotation) await verifyDueCandidates();
 
   // Stage A: App SDK Category Cruise (captures platform=1 third-party/channel books omitted from Web library).
-  if (sdkEnabled && slices.length && available() && state.pages < lim.pageLimit && state.sdkPages < lim.sdkPageLimit) {
+  if (phases.includes('sdk') && sdkEnabled && slices.length && available() && state.pages < lim.pageLimit && state.sdkPages < lim.sdkPageLimit) {
     const start = (state.sdkSliceOffset ?? 0) % slices.length;
     for (let i = 0; i < slices.length && available() && state.pages < lim.pageLimit && state.sdkPages < lim.sdkPageLimit; i++) {
       const slice = slices[(start + i) % slices.length];
@@ -323,7 +339,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
           ...(wc > 0 ? { word_count: wc } : {}),
         });
         state.pages++;
-        state.sdkPages++;
+        state.sdkPages++; attempts.sdk++;
         try {
           const res = await get(
             `https://api-lf.fanqiesdk.com/api/novel/channel/homepage/new_category/book_list/v1/?${query}`,
@@ -384,7 +400,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
 
   // Stage B: Web Library deep rotation crawl (all slices, stops at 8,000-reader waterline).
   let webEmptyStreak = 0;
-  if (slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit) {
+  if (phases.includes('rotation') && slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit) {
     const start = (state.sliceOffset ?? 0) % slices.length;
     for (let i = 0; i < slices.length && available() && state.pages < lim.pageLimit && state.deepPages < lim.deepPageLimit && webEmptyStreak < 5; i++) {
       const slice = slices[(start + i) % slices.length];
@@ -409,7 +425,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
           word_count: -1, book_type: -1, sort: 0,
         });
         state.pages++;
-        state.deepPages++;
+        state.deepPages++; attempts.rotation++;
         state.deepBySlice[key] = (state.deepBySlice[key] ?? 0) + 1;
         try {
           const res = await get(`https://fanqienovel.com/api/author/library/book_list/v0/?${query}`, 'rotation', key);
@@ -452,7 +468,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
               console.log('[supplement] web list empty-body streak -> stop web rotation early');
               break;
             }
-            await sleep(3000);
+            if (request === fetchJson) await sleep(3000);
           } else {
             webEmptyStreak = 0;
           }
@@ -463,15 +479,15 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   }
 
   // Pass 2: Verify due candidates queued by SDK & deep rotation before starting midrange rescan.
-  await verifyDueCandidates();
+  if (!isolatedMid) await verifyDueCandidates();
 
   // Stage C: Midrange rescan (Pages 4..deepest due >= 7d, round-robin across all slices).
-  if (slices.length && getDueIds().length === 0 && webEmptyStreak < 5) {
+  if (phases.includes('midrange') && slices.length && (isolatedMid || getDueIds().length === 0) && webEmptyStreak < 5) {
     const skippedInRun = new Set();
     while (available() && state.pages < lim.pageLimit && state.midrangePages < lim.midrangePageLimit && webEmptyStreak < 5) {
       const dueNow = getDueIds().length;
-      if (state.checks + dueNow >= lim.checkLimit) break;
-      if (dueNow > 0 && clock() + Math.min(60_000, dueNow * 1000 + 2000) >= deadline) break;
+      if (!isolatedMid && state.checks + dueNow >= lim.checkLimit) break;
+      if (!isolatedMid && dueNow > 0 && clock() + Math.min(60_000, dueNow * 1000 + 2000) >= deadline) break;
 
       const offset = (state.midrangeOffset ?? 0) % slices.length;
       let chosen = null;
@@ -494,7 +510,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         word_count: -1, book_type: -1, sort: 0,
       });
       state.pages++;
-      state.midrangePages++;
+      state.midrangePages++; attempts.midrange++;
       try {
         const res = await get(`https://fanqienovel.com/api/author/library/book_list/v0/?${query}`, 'midrange', key);
         webEmptyStreak = 0;
@@ -527,7 +543,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
             state.midrangeOffset = idx;
             break;
           }
-          await sleep(3000);
+          if (request === fetchJson) await sleep(3000);
         } else {
           webEmptyStreak = 0;
         }
@@ -593,5 +609,24 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
     slices: sliceSummary,
   };
   console.log(JSON.stringify(summary));
+  const sum = field => Object.values(sliceSummary).reduce((n, x) => n + x[field], 0);
+  const duePages = sum('duePages');
+  for (const [phase, field, offset, quota, used] of [
+    ['sdk','sdkPages','sdkSliceOffset',lim.sdkPageLimit,state.sdkPages],
+    ['rotation','deepOkPages','sliceOffset',lim.deepPageLimit,state.deepPages],
+    ['midrange','midrangeOkPages','midrangeOffset',lim.midrangePageLimit,state.midrangePages],
+  ]) {
+    if (!phases.includes(phase) || (phase==='sdk' && !sdkEnabled)) continue;
+    const okPages = sum(field);
+    const prior = catalog.healthV1?.[today]?.[phase];
+    if (!attempts[phase] && prior) continue;
+    const backlog = phase==='midrange' ? duePages : 0;
+    const errors = attempts[phase]-okPages;
+    const reason = !slices.length ? 'empty-taxonomy' : errors ? (webEmptyStreak>=5 ? 'empty-streak' : 'page-error')
+      : backlog && used>=quota ? 'quota-backlog' : (backlog || (used<quota && !available())) ? 'budget-or-pause' : '';
+    recordPhase(catalog.healthV1 ??= {}, {day:today,phase,status:reason?'partial':'complete',
+      reason,okPages:(prior?.okPages||0)+okPages,attemptedPages:used,cursor:state[offset]??0,
+      ...(phase==='midrange'?{duePages,oldestDays:Math.max(0,...Object.values(sliceSummary).map(x=>x.oldestKnownDays||0))}:{})});
+  }
   return { rateLimited: pause, summary };
 }

@@ -1,3 +1,4 @@
+import { recordPhase, resumePage, claimSlot } from './run-health.mjs';
 /**
  * Unified discovery + ranks + 7-day cover sweep for touxian-ta.
  * Uses adaptive watermark crawling (stop when 2 consecutive pages fall below 8,000 readers)
@@ -28,6 +29,15 @@ import {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const catalogPath = process.argv[2] || 'catalog.gz';
+const actions = process.env.GITHUB_ACTIONS==='true';
+if (process.env.TX_REVIEW_ONLY==='true') {
+  console.log('[discovery] readership review only');
+  process.exit(0);
+}
+const slot = process.argv.find(a=>a.startsWith('--slot='))?.slice(7)
+  || (actions && !['--deep','--ranks-only','--coverage-only'].some(arg=>process.argv.includes(arg)) ? 'primary' : '');
+if (!['', 'primary','midrange','resume'].includes(slot)) throw Error('Unknown discovery slot');
+const isolated = slot==='midrange' || slot==='resume';
 const isDeep = process.argv.includes('--deep');
 const ranksOnly = process.argv.includes('--ranks-only');
 const coverageOnly = process.argv.includes('--coverage-only');
@@ -42,6 +52,12 @@ const catalog = fs.existsSync(catalogPath)
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
 const initialCount = books.size;
 
+const ledger = catalog.healthV1 ??= {};
+if (isolated && (!initialCount || !catalog.supplement)) throw Error('Recovery requires full release with cursors');
+if (isolated && !claimSlot(ledger,today,slot,startTime)) {
+  console.log('Skipped duplicate recovery slot',slot);
+  process.exit(0);
+}
 let rateLimited = '';
 let consecutiveErrors = 0;
 let catalogMutated = false;
@@ -497,6 +513,8 @@ async function fetchRanksAndBoards() {
     }
   }
 
+  if (!ranksOnly) recordPhase(ledger,{day:today,phase:'ranks',status:rankOk===rankJobs.length?'complete':'partial',
+    reason:rankOk===rankJobs.length?'':'missing-scopes',okPages:rankOk});
   delete snap.catalogObservations;
   writeGzJson(histFile, snap);
   console.log(
@@ -504,7 +522,13 @@ async function fetchRanksAndBoards() {
   );
 }
 
-async function watermarkCrawl(taxonomy) {
+async function watermarkCrawl(taxonomy,{phase,resume}) {
+  const isDeep = phase==='deep';
+  const progress = catalog.crawlProgress ??= {};
+  if (!resume || !progress[phase]) progress[phase]={day:today,cursor:{}};
+  const run=progress[phase];
+  const keyOf=s=>[s.gender,s.cid,s.status,0].join('/');
+  let okPages=0;
   // Check which category names are exclusive to one gender
   const nameGenders = new Map();
   for (const s of taxonomy) {
@@ -529,16 +553,17 @@ async function watermarkCrawl(taxonomy) {
   const maxPagesPerSlice = isDeep ? 220 : 25;
 
   await runPool(
-    slices,
-    3,
+    slices.filter(s=>!run.cursor[keyOf(s)]?.done),
+    2,
     async (slice) => {
       if (rateLimited || Date.now() - startTime > maxMs) return;
+      const cur=run.cursor[keyOf(slice)]??={nextPage:0,lastOkDay:'',signature:'',done:false};
       let belowStreak = 0;
       let noNewStreak = 0;
-      let sliceErrors = 0;
-      let lastSig = '';
+      const first=resumePage(cur,today);
+      let lastSig = first===cur.nextPage?cur.signature:'';
 
-      for (let pg = 0; pg < maxPagesPerSlice; pg++) {
+      for (let pg = first; pg < first+maxPagesPerSlice; pg++) {
         if (rateLimited || Date.now() - startTime > maxMs) break;
         await sleep(220);
         try {
@@ -555,13 +580,16 @@ async function watermarkCrawl(taxonomy) {
           const { data, headers } = await fetchJson(
             `https://fanqienovel.com/api/author/library/book_list/v0/?${q}`
           );
-          if (data.code === -100) break;
+          if (data.code === -100) break; // ambiguous upstream status: keep cursor pending
           if (data.code !== 0 || !Array.isArray(data.data?.book_list)) {
             throw new Error(`code=${data.code}`);
           }
           consecutiveErrors = 0;
           const rows = data.data.book_list;
-          if (!rows.length) break;
+          if (!rows.length) {cur.done=data.data.has_more===false || data.data.has_more===0; break;}
+          if (rows.some(r=>!/^\d{10,24}$/.test(String(r.book_id))) ||
+              new Set(rows.map(r=>r.book_id)).size!==rows.length ||
+              ![true,false,0,1].includes(data.data.has_more)) break;
           const sig = rows.map((r) => r.book_id).join(',');
           if (sig === lastSig) break;
           lastSig = sig;
@@ -603,14 +631,17 @@ async function watermarkCrawl(taxonomy) {
             }
           }
 
-          recordSlicePageSuccess(catalog, slice, pg, today, {
+          const valid=recordSlicePageSuccess(catalog, slice, pg, today, {
             hasMore: Boolean(data.data.has_more),
             signature: sig,
           });
 
+          if (!valid && slice.status!==-1) break;
+          Object.assign(cur,{lastOkDay:today,nextPage:pg+1,signature:sig});
+          okPages++;
           if (maxReadersOnPage >= 0 && maxReadersOnPage < MIN_READERS) {
             belowStreak++;
-            if (belowStreak >= 2) break;
+            if (belowStreak >= 2) {cur.done=true; break;}
           } else {
             belowStreak = 0;
           }
@@ -619,10 +650,10 @@ async function watermarkCrawl(taxonomy) {
             if (addedOnPage === 0) noNewStreak++;
             else noNewStreak = 0;
             // In daily incremental mode, scan at least top 3 pages, then stop if 3 straight pages have 0 new books
-            if (pg >= 2 && noNewStreak >= 3) break;
+            if (pg >= 2 && noNewStreak >= 3) {cur.done=true; break;}
           }
 
-          if (!data.data.has_more) break;
+          if (!data.data.has_more) {cur.done=true; break;}
         } catch (e) {
           if (e.rateLimited) {
             rateLimited = e.message;
@@ -632,12 +663,11 @@ async function watermarkCrawl(taxonomy) {
             await sleep(4000);
           }
           consecutiveErrors++;
-          sliceErrors++;
-          if (consecutiveErrors >= 40) {
+          if (consecutiveErrors >= 5) {
             rateLimited = `连续错误过多: ${e.message}`;
             break;
           }
-          if (sliceErrors >= 4) break;
+          break; // Leave this failed page as the next cursor.
         }
       }
       slicesDone++;
@@ -650,9 +680,17 @@ async function watermarkCrawl(taxonomy) {
     { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
   );
 
+  run.done=slices.length>0 && slices.every(s=>run.cursor[keyOf(s)]?.done);
+  const status=run.done?'complete':'partial';
+  const reason=run.done?'':rateLimited || (Date.now()-startTime>=maxMs?'deadline':'unfinished-slices');
+  const result={status,reason,okPages,cursor:run.cursor};
+  recordPhase(ledger,{day:today,phase,...result,okPages:(ledger[today]?.[phase]?.okPages||0)+okPages,
+    cursor:{completed:slices.filter(s=>run.cursor[keyOf(s)]?.done).length,total:slices.length}});
+  if (run.done && isDeep) catalog.lastDeepDay=today;
   console.log(
-    `[crawl done] mode=${isDeep ? 'deep' : 'daily'} pages=${totalPages} seen=${totalSeen} added=${totalAdded} stopped=${rateLimited || 'complete'}`
+    `[crawl done] mode=${isDeep ? 'deep' : 'daily'} pages=${totalPages} seen=${totalSeen} added=${totalAdded} stopped=${reason || 'complete'}`
   );
+  return result;
 }
 
 async function sweepLongCovers() {
@@ -771,32 +809,55 @@ async function sweepLongCovers() {
 const taxonomy = await fetchTaxonomy();
 console.log(`[taxonomy] ${taxonomy.length} official main categories`);
 
-const hotIds = await fetchHotOrder();
-await fetchRanksAndBoards();
-if (!ranksOnly && !coverageOnly && !rateLimited) {
-  await sweepLongCovers();
-  catalogMutated = true;
+if (!taxonomy.length) throw Error('Empty taxonomy');
+const hotIds = isolated || isDeep ? [] : await fetchHotOrder();
+if (!isolated && !isDeep) await fetchRanksAndBoards();
+if (!ranksOnly && !coverageOnly && !rateLimited && !isolated) {
+  if (!isDeep) await sweepLongCovers();
+  const phase=isDeep?'deep':'watermark';
+  const prior=catalog.crawlProgress?.[phase];
+  if (!rateLimited) await watermarkCrawl(taxonomy,{phase,resume:!prior?.done && (isDeep || prior?.day===today)});
+  catalogMutated=true;
 }
-if (!ranksOnly && !coverageOnly && !rateLimited) {
-  await watermarkCrawl(taxonomy);
-  catalogMutated = true;
-}
-if (!ranksOnly && !rateLimited && !process.argv.includes('--skip-coverage')) {
+const hour=new Date(startTime+8*3600000).getUTCHours();
+const extraSlot=actions && ranksOnly && initialCount && catalog.supplement &&
+  (hour===13?'midrange':hour===17?'resume':'');
+const recoveryNeeded=extraSlot==='midrange'?ledger[today]?.midrange?.status!=='complete':
+    ledger[today]?.rotation?.status!=='complete' || catalog.crawlProgress?.deep?.done===false ||
+    (catalog.crawlProgress?.watermark?.day===today && !catalog.crawlProgress.watermark.done);
+const recovery=extraSlot && recoveryNeeded && claimSlot(ledger,today,extraSlot,startTime) ? extraSlot : '';
+const activeSlot=recovery||slot;
+// Web listing empty bodies only stop this endpoint. An explicit rate limit still stops all requests.
+const sdkAfterWebFailure=activeSlot==='primary' && rateLimited.startsWith('连续错误过多: 空响应');
+if ((!ranksOnly || recovery) && !isDeep && (!rateLimited || sdkAfterWebFailure) && !process.argv.includes('--skip-coverage')) {
+  if (activeSlot==='primary') {
+    const {queueHistoricalExits}=await import('./audit-exits.mjs');
+    await queueHistoricalExits(catalog,books,today);
+  }
   const supplementStart = Date.now();
-  const supplementLimits = isDeep
-    ? { sdkPageLimit: 240, deepPageLimit: 160, midrangePageLimit: 160, pageLimit: 560, delayMs: 220 }
-    : { sdkPageLimit: 120, deepPageLimit: 50, midrangePageLimit: 50, pageLimit: 220, delayMs: 220 };
-  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits: supplementLimits });
-  if (supplement.rateLimited) rateLimited = '补漏请求触发上游限流';
+  const phases = activeSlot==='primary'?['sdk']:activeSlot==='midrange'?['midrange']:activeSlot==='resume'?['rotation']:undefined;
+  const limits = { sdkPageLimit:120,deepPageLimit:50,midrangePageLimit:50,pageLimit:220,delayMs:220 };
+  const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits,phases });
+  if (supplement.rateLimited || ledger[today]?.rotation?.reason==='empty-streak') rateLimited = 'supplement-paused';
   maxMs += Date.now() - supplementStart;
   catalogMutated = true;
 }
-if (isDeep && !rateLimited) {
-  catalog.lastDeepDay = today;
-  catalogMutated = true;
+if (activeSlot==='resume' && !rateLimited) {
+  if (recovery) maxMs=Math.min(maxMs, 9*60000, Date.now()-startTime+6*60000);
+  const prior=catalog.crawlProgress;
+  if (prior?.deep && !prior.deep.done) await watermarkCrawl(taxonomy,{phase:'deep',resume:true});
+  else if (prior?.watermark?.day===today && !prior.watermark.done) await watermarkCrawl(taxonomy,{phase:'watermark',resume:true});
 }
+console.log('[health]',JSON.stringify(ledger[today]||{}));
 
 // Save catalog sorted by readers desc, keeping >= MIN_READERS
+const exits=catalog.exitsV1 ??= {};
+for(const day of Object.keys(exits)) if(Date.parse(today)-Date.parse(day)>=14*86400000) delete exits[day];
+for(const b of books.values()) {
+  if (Number.isFinite(b.readers) && b.readers<MIN_READERS) {
+    (exits[today]??={})[b.id]={readers:b.readers,source:'discover',at:Date.now()};
+  }
+}
 const kept = [...books.values()]
   .filter((b) => Number.isFinite(b.readers) && b.readers >= MIN_READERS)
   .sort((a, b) => (b.readers ?? -1) - (a.readers ?? -1) || String(a.id).localeCompare(String(b.id)));
@@ -816,7 +877,7 @@ if (shouldWriteCatalog) {
 const ge10k = kept.filter((b) => b.readers >= 10000).length;
 console.log(
   JSON.stringify({
-    mode: ranksOnly ? 'ranks-only' : isDeep ? 'deep' : 'daily',
+    mode: ranksOnly ? 'ranks-only' : isDeep ? 'deep' : slot||'daily',
     catalogMutated: shouldWriteCatalog,
     before: initialCount,
     after: kept.length,
