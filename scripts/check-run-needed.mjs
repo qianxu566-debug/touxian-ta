@@ -61,24 +61,28 @@ export function evaluateRunNeeded({
     (b) => Number.isFinite(b.readers) && b.readers >= MIN_READERS && (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS
   );
 
-  let observed = 0, observedAtSec = Infinity, quality;
+  const activeIds = new Set(activeBooks.map(book => String(book.id)));
+  let observed = 0, earlyRows = 0, quality;
+  if (readerWindow({nowMs:now,scheduled:true}) === 'defer') {
+    return {date:today,event,mode,skip:true,reason:'too-early'};
+  }
   const dayPath = path.join(daysDir, `${today}.json.gz`);
   if (fs.existsSync(dayPath)) {
     try {
       const daySnap = readGzJson(dayPath);
-      const rows=Object.values(daySnap?.rows || {});
-      observed = rows.length;
-      for (const v of rows) if (Number.isFinite(v?.[0])) observedAtSec=Math.min(observedAtSec,v[0]);
+      for (const [id, row] of Object.entries(daySnap?.rows || {})) {
+        if (!activeIds.has(id) || !Number.isSafeInteger(row?.[1]) || row[1] < 0) continue;
+        if (readerWindow({nowMs:now,scheduled:true,observedAtSec:row[0]}) === 'keep') observed++;
+        else if (Number.isFinite(row[0]) && row[0] * 1000 < Date.parse(today+'T05:23:00+08:00')) earlyRows++;
+      }
       quality=daySnap?.quality;
     } catch {}
   }
-  const window = readerWindow({nowMs:now,scheduled:true,observedAtSec});
-  if (window==='defer') return {date:today,event,mode,skip:true,reason:'too-early'};
-  if (observed && window==='collect' && !quality?.attempts) return {date:today,event,mode,skip:false,reason:'early-snapshot'};
-  if (quality?.phase==='suspect' && !quality.attempts && now>=Date.parse(today+'T10:23:00+08:00')) {
-    return {date:today,event,mode,skip:false,reason:'reader-review',reviewOnly:true};
-  }
-  const coverageOk = activeBooks.length > 0 && observed >= Math.floor(activeBooks.length * minCoverage);
+  const needsReview = quality?.phase === 'suspect' && !quality.attempts &&
+    now >= Date.parse(today+'T10:23:00+08:00');
+  const missingCount = activeIds.size - observed;
+  const coverage = activeIds.size ? observed / activeIds.size : null;
+  const coverageOk = coverage !== null && coverage >= minCoverage;
 
   let okScopes = 0;
   const histPath = path.join(historyDir, `${today}.json.gz`);
@@ -95,9 +99,12 @@ export function evaluateRunNeeded({
   const coversOk = expiringCovers < maxExpiringCovers;
 
   const phases = catalog.healthV1 ? pendingPhases(catalog.healthV1,today,['ranks','watermark','sdk']) : [];
-  const skip = coverageOk && ranksOk && coversOk && !phases.length;
+  const needsRepair = !coverageOk || !ranksOk || !coversOk || phases.length > 0;
+  const reviewOnly = !!needsReview && !needsRepair;
+  const skip = !needsRepair && !needsReview;
   const reasons = phases.map(p=>p+'-incomplete');
-  if (!coverageOk) reasons.push('daily-incomplete');
+  if (needsReview) reasons.push('reader-review');
+  if (!coverageOk) reasons.push(earlyRows && !observed ? 'early-snapshot' : 'daily-incomplete');
   if (!ranksOk) reasons.push('ranks-incomplete');
   if (!coversOk) reasons.push('covers-expiring');
 
@@ -106,9 +113,13 @@ export function evaluateRunNeeded({
     event,
     mode,
     skip,
-    reason: skip ? 'daily-complete' : reasons.join(','),
+    reason: skip ? 'daily-complete' : earlyRows && !observed && !needsReview ? 'early-snapshot' : reasons.join(','),
     phases,
-    activeBooks: activeBooks.length,
+    activeBooks: activeIds.size,
+    coverage,
+    missingCount,
+    needsReview: !!needsReview,
+    reviewOnly,
     observed,
     okScopes,
     expiringCovers,
@@ -139,6 +150,9 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     maxExpiringCovers: argNum('--max-expiring-covers=', 200),
   });
 
+  if (process.env.GITHUB_ENV && result.needsReview) {
+    fs.appendFileSync(process.env.GITHUB_ENV, 'TX_NEEDS_REVIEW=true\n');
+  }
   if (process.env.GITHUB_ENV && result.reviewOnly) {
     fs.appendFileSync(process.env.GITHUB_ENV, 'TX_REVIEW_ONLY=true\n');
   }

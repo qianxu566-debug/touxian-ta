@@ -32,10 +32,11 @@ import {
 } from './lib.mjs';
 import { backfillScores } from './backfill-scores.mjs';
 
-import {qualitySummary, readerWindow, reviewIds} from './reader-quality.mjs';
+import {dailyQuality, readerWindow, reviewIds} from './reader-quality.mjs';
 const scheduled = process.env.GITHUB_ACTIONS === 'true' || process.argv.includes('--scheduled');
 const coversOnly = process.argv.includes('--covers-only');
 const diagnostic = !coversOnly && process.argv.includes('--diagnostic-only');
+const combinedReview = !coversOnly && process.env.TX_NEEDS_REVIEW === 'true';
 const review = !coversOnly && (diagnostic || process.env.TX_REVIEW_ONLY === 'true' || process.argv.includes('--review-only'));
 const catalogPath = process.argv[2] || 'catalog.gz';
 const conflictsOnly = process.argv.includes('--conflicts-only');
@@ -54,12 +55,9 @@ const today = cnDay(startTime);
 const daysDir = 'data/days';
 const dayFile = path.join(daysDir, `${today}.json.gz`);
 
-const dayStart = Date.parse(today+'T05:23:00+08:00')/1000;
-const isInReaderWindow = (at) => {
-  const ms = Date.parse(at);
-  return Number.isFinite(ms) && cnDay(ms) === today &&
-    readerWindow({ nowMs: Date.now(), scheduled, observedAtSec: ms / 1000 }) === 'keep';
-};
+const usableReaderTime = (ms) => Number.isFinite(ms) && cnDay(ms) === today &&
+  readerWindow({nowMs:Date.now(),scheduled,observedAtSec:ms/1000}) === 'keep';
+const isInReaderWindow = (at) => usableReaderTime(Date.parse(at));
 const currentSample = (book) => {
   const sample = readerSampleFor(book);
   return sample && isInReaderWindow(sample.at) ? sample : null;
@@ -69,7 +67,8 @@ if (!coversOnly && readerWindow({nowMs:startTime,scheduled})==='defer') {
   process.exit(0);
 }
 const yesterdayFile = path.join(daysDir, cnDay(startTime-86400000)+'.json.gz');
-const previous = !coversOnly && fs.existsSync(yesterdayFile) ? readGzJson(yesterdayFile).rows || {} : {};
+const previousSnapshot = !coversOnly && fs.existsSync(yesterdayFile) ? readGzJson(yesterdayFile) : undefined;
+const previous = previousSnapshot?.rows || {};
 const catalog = readGzJson(catalogPath);
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
 if (process.env.GITHUB_ACTIONS==='true' && !catalog.supplement && catalog.books.length>10000) {
@@ -134,6 +133,10 @@ if (fs.existsSync(histFile)) {
 let state = null;
 const forceDetail = new Set();
 const verified = new Set();
+let topIds = [];
+let reviewTargets = [];
+let beforeReview;
+let reviewStarted = false;
 if (!coversOnly) {
   fs.mkdirSync(daysDir, { recursive: true });
   state = fs.existsSync(dayFile)
@@ -152,16 +155,33 @@ if (!coversOnly) {
     console.log('[observe] no outstanding quality review');
     process.exit(0);
   }
+  topIds = state.quality?.topIds ?? [...books.values()]
+    .filter(b => Number.isFinite(b.readers) && b.readers >= MIN_READERS && (b.unavailDays || 0) < UNAVAIL_HIDE_DAYS)
+    .sort((a,b) => b.readers-a.readers || String(a.id).localeCompare(String(b.id)))
+    .slice(0,100).map(b => String(b.id));
   if (scheduled && !review) {
-    for (const book of [...books.values()].sort((a,b)=>b.readers-a.readers).slice(0,100)) {
-      if (!state.rows[book.id]) forceDetail.add(String(book.id));
+    for (const id of topIds) {
+      if (state.sourceById[id] !== 'detail') forceDetail.add(id);
     }
   }
-  for (const [id, row] of Object.entries(state.rows)) {
+  const pending = new Set(state.provisional || []);
+  for (const [id,row] of Object.entries(state.rows)) {
     state.sourceById[id] ??= 'unknown';
-    if (state.sourceById[id] === 'unknown' || (scheduled && row[0] < dayStart)) forceDetail.add(id);
+    if (state.sourceById[id] === 'unknown' || (scheduled && !usableReaderTime(row[0] * 1000))) {
+      forceDetail.add(id);
+      pending.add(id);
+    }
   }
-  state.unavailable ??= [];
+  beforeReview = dailyQuality(state,previousSnapshot,topIds);
+  const suspect = state.quality?.phase === 'suspect' || state.quality?.suspect || beforeReview.suspect;
+  if (review || (combinedReview && suspect && !state.quality?.attempts)) {
+    reviewTargets = reviewIds(state.rows,previous,diagnostic ? 100 : 300,topIds.length ? topIds : undefined);
+    if (!diagnostic) {
+      for (const id of reviewTargets) if (state.rows[id]) pending.add(id);
+      for (const [id,row] of Object.entries(state.rows)) if (previous[id]?.[1] === row[1]) pending.add(id);
+    }
+  }
+  state.provisional = [...pending];
   for (const book of books.values()) {
     const id = String(book.id);
     if (review || forceDetail.has(id) || state.rows[id]) continue;
@@ -238,7 +258,7 @@ if (!review && !coversOnly && !conflictsOnly && !missingUpdate && state) {
 let queue = [];
 const coverOnlyIds = new Set();
 if (review) {
-  queue=reviewIds(state.rows,previous,diagnostic?100:300);
+  queue=reviewTargets;
 } else if (!coversOnly && conflictsOnly) {
   queue = conflicts;
 } else if (!coversOnly && missingUpdate) {
@@ -285,7 +305,19 @@ if (review) {
   queue = [...conflicts, ...missingObs, ...refreshOnly];
 }
 
+if (!review && !coversOnly && !conflictsOnly && !missingUpdate) {
+  const priorityIds = topIds.filter(id => forceDetail.has(id) && queue.includes(id));
+  const first = new Set(priorityIds);
+  queue = [...priorityIds, ...queue.filter(id => !first.has(id))];
+}
+if (!review && reviewTargets.length) {
+  // A formal observation of the same book also satisfies a selected review target.
+  const reviewIdsSet = new Set(reviewTargets);
+  queue = queue.filter(id => !coverOnlyIds.has(id) || !reviewIdsSet.has(id));
+  for (const id of reviewTargets) coverOnlyIds.delete(id);
+}
 if (limit > 0) queue = queue.slice(0, limit);
+const reviewSet = new Set(reviewTargets);
 
 const adaptivePacing = queue.length > 500 && delayMs > 0;
 const effectiveConcurrency = adaptivePacing ? Math.max(concurrency, 12) : concurrency;
@@ -326,7 +358,7 @@ let consecutiveErrs = 0;
 let rateLimited = '';
 
 function checkpoint() {
-  if (!coversOnly && state) {
+  if (!coversOnly && !diagnostic && state && cnDay(Date.now()) === today) {
     state.unavailable = [...unavailableSet];
     writeGzJson(dayFile, state);
   }
@@ -372,13 +404,12 @@ const scoresPromise = runParallelScores
   : Promise.resolve(null);
 
 const corrections = {};
-await runPool(
-  queue,
-  effectiveConcurrency,
-  async (id) => {
-    if (rateLimited || Date.now() - startTime > maxMs) return;
+const shouldStop = () => Boolean(rateLimited) || Date.now() - startTime > maxMs || cnDay(Date.now()) !== today;
+async function observeBook(id, asReview = false) {
+    if (shouldStop()) return;
     await acquireSlot();
-    if (rateLimited || Date.now() - startTime > maxMs) return;
+    if (shouldStop()) return;
+    if (asReview && !diagnostic) reviewStarted = true;
 
     const coverRequest = coversOnly || coverOnlyIds.has(id);
     try {
@@ -423,7 +454,7 @@ await runPool(
 
       if (!coversOnly && state) {
         if (cnDay(ts*1000)!==today) { rateLimited='day rollover'; return; }
-        if (review && state.rows[id][1] !== rc) corrections[id]=[state.rows[id][1],rc,ts,state.sourceById[id]||'unknown'];
+        if (asReview && state.rows[id] && state.rows[id][1] !== rc) corrections[id]=[state.rows[id][1],rc,ts,state.sourceById[id]||'unknown'];
         verified.add(id);
         state.sourceById[id]='detail';
         state.rows[id] = [ts, rc, Number.isSafeInteger(wn) && wn > 0 ? wn : null];
@@ -491,34 +522,57 @@ await runPool(
       }
       done++;
     }
-  },
-  { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
-);
+}
+const joinedReview = !review && reviewTargets.length > 0;
+const deferredCovers = joinedReview ? queue.filter(id => coverOnlyIds.has(id)) : [];
+const businessQueue = joinedReview ? queue.filter(id => !coverOnlyIds.has(id)) : queue;
+await runPool(businessQueue,effectiveConcurrency,id => observeBook(id,reviewSet.has(id)),{shouldStop});
+if (joinedReview && !shouldStop()) {
+  // Finish missing observations before the separate requests for the review.
+  const attempted = new Set(businessQueue);
+  const remaining = reviewTargets.filter(id => !attempted.has(id));
+  await runPool(remaining,Math.min(effectiveConcurrency,6),id => observeBook(id,true),{shouldStop});
+  await runPool(deferredCovers,effectiveConcurrency,id => observeBook(id),{shouldStop});
+}
 
 const scoresSummary = await scoresPromise;
 if (diagnostic) {
   console.log(JSON.stringify({mode:'diagnostic-only',today,checked:verified.size,changed:Object.keys(corrections).length}));
   process.exit(0);
 }
+if (cnDay(Date.now()) !== today) {
+  console.warn('[observe] crossed business day before save');
+  process.exit(1);
+}
 if(state && !conflictsOnly && !missingUpdate) {
-  const summary=qualitySummary(state.rows,previous);
-  const attempts=review?1:state.quality?.attempts||0;
-  const pending=new Set(state.provisional||[]);
-  if(summary.suspect || review) {
-    for(const [id,row] of Object.entries(state.rows)) {
-      if (!attempts && previous[id]?.[1]===row[1]) pending.add(id);
-      if (review && verified.has(id)) pending.delete(id);
+  const summary=dailyQuality(state,previousSnapshot,topIds);
+  const attempts=reviewStarted ? 1 : state.quality?.attempts || 0;
+  const checked=reviewTargets.filter(id=>verified.has(id)).length;
+  const pending=new Set(state.provisional || []);
+  if (summary.suspect && !attempts) {
+    for (const [id,row] of Object.entries(state.rows)) {
+      if (previous[id]?.[1] === row[1]) pending.add(id);
     }
   }
-  if(scheduled) for(const [id,row] of Object.entries(state.rows)) {
-    if(row[0]<dayStart) pending.add(id);
-    else if(!summary.suspect && verified.has(id)) pending.delete(id);
+  for (const [id,row] of Object.entries(state.rows)) {
+    if (scheduled && !usableReaderTime(row[0]*1000)) {
+      pending.add(id);
+    } else if (verified.has(id) && (reviewSet.has(id) || !summary.suspect)) {
+      pending.delete(id);
+    }
   }
   state.provisional=[...pending];
-  state.quality={...state.quality,...summary,attempts,
-    phase:summary.suspect?(attempts?'warning':'suspect'):'complete',
-    ...(review?{checked:verified.size,changed:Object.keys(corrections).length,corrections}:{})};
-  console.log('[reader-quality]',JSON.stringify({...state.quality,corrections:undefined,provisional:pending.size}));
+  const phase = reviewTargets.length && checked < reviewTargets.length && reviewStarted ? 'partial' :
+    summary.suspect ? (attempts ? 'warning' : 'suspect') : 'complete';
+  state.quality={...state.quality,...summary.raw,...summary,topIds,attempts,phase,
+    ...(reviewTargets.length ? {
+      before:state.quality?.before || beforeReview,
+      checked, changed:Object.keys(corrections).length, corrections,
+      reviewReason:checked===reviewTargets.length ? 'complete' :
+        rateLimited ? 'paused' : shouldStop() ? 'time-budget' : 'unverified',
+    } : {}),
+  };
+  console.log('[reader-quality]',JSON.stringify({...state.quality,corrections:undefined,topIds:undefined,provisional:pending.size}));
 }
 checkpoint();
 
@@ -589,4 +643,3 @@ console.log(
     elapsedSec: Math.round((nowEnd - startTime) / 1000),
   })
 );
-

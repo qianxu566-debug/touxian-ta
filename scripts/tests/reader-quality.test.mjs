@@ -72,3 +72,34 @@ test('scheduled: pre-05:23 catalog rows must be fetched again, even when already
  assert.equal(result.rows[books[103].id][1],books[103].readers);
  assert.equal(result.sourceById[books[103].id],'detail');
 });
+
+test('combined repair fills missing rows and reviews only selected existing rows once', t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'reader-combined-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ fs.mkdirSync(path.join(dir,'data/days'),{recursive:true});
+ const day='2026-12-15', previous='2026-12-14';
+ const now=Date.parse(day+'T10:27:00+08:00');
+ const rowAt=Date.parse(day+'T05:30:00+08:00')/1000;
+ const file=path.join(dir,'data/days',day+'.json.gz');
+ const ids=['7617740782291651646','7617740782291651647','7617740782291651648'];
+ writeGzJson(path.join(dir,'catalog.gz'),{books:ids.map(id=>({id,readers:12000}))});
+ writeGzJson(path.join(dir,'data/days',previous+'.json.gz'),{rows:{[ids[0]]:[rowAt-86400,12000]}});
+ writeGzJson(file,{rows:{[ids[0]]:[rowAt,12000],[ids[2]]:[rowAt,12000]},
+   sourceById:{[ids[0]]:'detail',[ids[2]]:'detail'},quality:{phase:'suspect'},provisional:[ids[0]]});
+ const mock=
+  "import fs from 'node:fs'; Date.now=()=>"+now+"; globalThis.fetch=async u=>{"+
+  "const id=new URL(u).searchParams.get('bookId');fs.appendFileSync('requests',id+'\\n');"+
+  "return Response.json({code:0,data:{bookId:id,readCount:'12001',wordNumber:'840659'}});};";
+ const main=fileURLToPath(new URL('../observe.mjs',import.meta.url));
+ execFileSync(process.execPath,['--import','data:text/javascript,'+encodeURIComponent(mock),main,
+  'catalog.gz','--scheduled','--concurrency=1','--max-minutes=1','--delay=0'],
+ {cwd:dir,env:{...process.env,GITHUB_ACTIONS:'false',TX_NEEDS_REVIEW:'true'}});
+ const requested=fs.readFileSync(path.join(dir,'requests'),'utf8').trim().split('\n');
+ assert.equal(requested[0],ids[1]);
+ assert.deepEqual([...requested].sort(),ids);
+ const result=readGzJson(file);
+ assert.equal(result.rows[ids[1]][1],12001);
+ assert.equal(result.quality.checked,3);
+ assert.equal(result.quality.attempts,1);
+ assert.deepEqual(result.provisional,[]);
+});
