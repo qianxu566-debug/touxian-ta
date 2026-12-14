@@ -147,7 +147,7 @@ if (!coversOnly) {
   for (const book of books.values()) {
     if (review || forceDetail.has(String(book.id)) || !book.discoveredVia || book.detailVerifiedDay !== today || state.rows[book.id]) continue;
     const observed = Date.parse(book.observed);
-    if (!Number.isFinite(observed) || cnDay(observed) !== today) continue;
+    if (!Number.isFinite(observed) || cnDay(observed) !== today || (scheduled && observed/1000 < dayStart)) continue;
     state.rows[book.id] = [Math.floor(observed / 1000), book.readers, book.words ?? null];
     state.sourceById[book.id] = book.rankObservedDay===today ? 'rank' : 'detail';
     state.unavailable = state.unavailable.filter((id) => String(id) !== String(book.id));
@@ -213,7 +213,7 @@ if (!review && !coversOnly && !conflictsOnly && !missingUpdate && state) {
     if (book.status !== '已完结' && book.status !== '连载中') continue;
     if (bestCoverExpiryMs(book) <= now + 24 * 3600 * 1000) continue;
     const obsMs = Date.parse(book.observed);
-    if (!Number.isFinite(obsMs) || cnDay(obsMs) !== today) continue;
+    if (!Number.isFinite(obsMs) || cnDay(obsMs) !== today || (scheduled && obsMs/1000 < dayStart)) continue;
     state.sourceById[id] = 'rank';
     state.rows[id] = [Math.floor(obsMs / 1000), book.readers, book.words];
     delete book.unavailDays;

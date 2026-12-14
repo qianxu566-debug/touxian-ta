@@ -41,3 +41,20 @@ test('retryStable: suspect rows receive exactly one verified update, diagnostic 
  assert.deepEqual(result.provisional,[]);
  assert.match(run('--review-only'),/no outstanding/);
 });
+
+test('scheduled: pre-05:23 catalog rows must be fetched again, even when already marked observed', t=>{
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'reader-window-'));
+ t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+ const today='2026-12-14', now=Date.parse(today+'T05:30:00+08:00');
+ const books=Array.from({length:102},(_,n)=>({id:String(1000000000+n),readers:20000-n,
+    observed:today+'T00:16:00+08:00',rankObservedDay:today,channelChecked:true,
+    words:200000,lastUpdate:1750001000,status:'连载中',
+    coverUrl:'https://p3-reading-sign.fqnovelpic.com/test.jpg?x-expires=1999999999',
+    ...(n===100?{discoveredVia:'sdk-category',detailVerifiedDay:today}:{})}));
+ writeGzJson(path.join(dir,'catalog.gz'),{books});
+ const mock=path.join(dir,'mock.mjs');
+ fs.writeFileSync(mock,`Date.now=()=>${now}; globalThis.fetch=async u=>Response.json({code:0,data:{bookId:new URL(u).searchParams.get('bookId'),readCount:'25000',wordNumber:'840659'}});`);
+ execFileSync(process.execPath,['--import',pathToFileURL(mock).href,fileURLToPath(new URL('../observe.mjs',import.meta.url)),'catalog.gz','--scheduled','--max-minutes=1','--delay=0'],{cwd:dir,encoding:'utf8'});
+ const result=readGzJson(path.join(dir,'data/days',today+'.json.gz'));
+ for(const b of books.slice(100)) assert.equal(result.rows[b.id][1],25000);
+});
