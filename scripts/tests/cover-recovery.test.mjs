@@ -17,4 +17,3 @@ test('queue cancellation and shared work',async()=>{
  q.cancel(29);await Promise.all(all);
  assert.equal(max,3);assert.equal(count,29);
 });
-

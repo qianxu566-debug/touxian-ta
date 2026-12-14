@@ -18,4 +18,3 @@ test('invalid image, timeout and successful second decode',async()=>{
    assert.equal(rows[0].status,'timeout');assert.equal(rows.filter(r=>r.recovered).length,7);
  }finally{server.closeAllConnections();server.close()}
 });
-

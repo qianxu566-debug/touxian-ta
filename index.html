@@ -13,7 +13,7 @@
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
 <style>[hidden]{display:none!important}</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=43">
+<link rel="stylesheet" href="./assets/site.css?v=46">
 </head>
 <body>
 <header>
@@ -270,7 +270,7 @@
 
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=33';
+import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=46';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
 import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=34';
@@ -401,6 +401,7 @@ function hydrateBooks(rawBooks){
     if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl))coverStore.set(bid,b.coverUrl);
     else if((!b.coverUrl||!isAllowedCoverUrl(b.coverUrl))&&coverStore.has(bid))b.coverUrl=coverStore.get(bid);
     const t=getTrend(trends,bid);
+    if(!t && trendsReady)delete b._t;
     if(t){
       b._t=t;
       if(Number.isFinite(t.readers)){b.readers=t.readers;b.readersText='';}
@@ -433,7 +434,7 @@ function trendsForBook(b,id){
     return {
       latestDate:src._debutLatestDate||debutPool?.latestDate||trends.latestDate||null,
       dates:src._debutDates,
-      books:{[bid]:[src._t.readers,src._t.d1,src._t.p1,src._t.d7,src._t.p7,src._t.d30,src._t.p30,src._t.dw1,src._t.series]}
+      books:{[bid]:[src._t.readers,src._t.d1,src._t.p1,src._t.d7,src._t.p7,src._t.d30,src._t.p30,src._t.dw1,src._t.series,src._t.state]}
     };
   }
   return trends;
@@ -1310,10 +1311,16 @@ function knownCardPreview(book){
   const bid=String(book?.id||''), sb=startupBooks.get(bid);
   return knownCardIntro(book)||book?.introPreview||cardIntroPreviews.get(bid)||sb?.introPreview||sb?.intro||'';
 }
+function dailyCardStatus(b,t){
+  if(!b._debutLatestDate && activeSubVers?.trends && cachedVers.trends!==activeSubVers.trends && trendsReady)
+    return failedTasks.has('trends')?'failed':'loading';
+  if(t || trendsReady)return 'ready';
+  return failedTasks.has('trends')?'failed':'loading';
+}
 function bookSig(b){
   const t=b._t||getTrend(trends,b.id);
   const rv=mode==='rank'&&Number.isFinite(b.readers)?b.readers:(Number.isFinite(t?.readers)?t.readers:b.readers);
-  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
+  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.state||'',dailyCardStatus(b,t),t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
 }
 function bookCard(b,index){
   const pos=b.positions?.[category]??(b.positions?Math.min(...Object.values(b.positions)):null);
@@ -1347,11 +1354,12 @@ function bookCard(b,index){
         deltaHtml='<span class="deltaPill '+dCls+'" title="'+esc('近 '+mw.spanDays+' 天在读人数净变化')+'">'+esc(winPrefix)+arrow+esc(dStr)+(Number.isFinite(mw.p)?' · '+esc(formatPct(mw.p)):'')+'</span>';
       }
     }
-  }else if(t&&Number.isFinite(t.d1)){
-    const dCls=deltaClass(t.d1);
-    const arrow=dCls==='up'?'▲ ':dCls==='down'?'▼ ':'';
-    const dStr=shortDelta(t.d1).replace(/^[+-]/,'');
-    deltaHtml='<span class="deltaPill '+dCls+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+arrow+esc(dStr)+(Number.isFinite(t.p1)?' · '+esc(formatPct(t.p1)):'')+'</span>';
+  }else{
+    const state=dailyCardStatus(b,t);
+    const label=dailyLabel(state==='ready'?t:null,state==='ready');
+    deltaHtml=state==='failed'
+      ?'<button type="button" class="deltaPill flat" data-retry-sync="1">趋势加载失败 · 重试</button>'
+      :'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+esc(label.text)+'</span>';
   }
   const wordLabel=formatWordStatus(b,t,Math.floor(Date.now()/1000));
   const denseIdx='<span class="denseIdx'+(mode==='rank'&&pos&&pos<=3?' top3':'')+'">'+(mode==='rank'&&pos?pos:rowNum)+'</span>';
@@ -1916,22 +1924,20 @@ document.addEventListener('keydown',e=>{
     if(document.body.classList.contains('subPageMode')){stepMySubBack();}
   }
 });
-listing.addEventListener('error',e=>{
-  const img=e.target;
-  if(img?.tagName!=='IMG')return;
-  if(!img.dataset.retry){
-    img.dataset.retry='1';
-    const curSrc=img.getAttribute('src')||'';
-    if(curSrc){
-      setTimeout(()=>{
-        if(img.isConnected&&!img.complete)img.src=curSrc;
-        else if(img.isConnected&&img.naturalWidth===0)img.src=curSrc;
-      },1200);
-      return;
-    }
+import {bindCoverRecovery,refreshVisibleCovers} from './assets/cover-recovery.js?v=1';
+const coverRoots=[listing,el('bookDetailView'),el('shelfView'),el('mySubView')];
+let backupRequest,backupVersion;
+async function resolveCoverUrls(id){
+  const ver=activeSubVers?.coverBackups;
+  if(ver&&ver!==backupVersion){
+    backupVersion=ver;
+    backupRequest=fetchCached('./data/cover-backups.json.gz',{gz:true,ver,timeoutMs:4500,retries:0})
+      .then(res=>res.data).catch(()=>({}));
   }
-  img.remove();
-},true);
+  const backups=ver?await backupRequest:null;
+  return {primary:coverStore.get(id),alternate:backups?.[id]};
+}
+for(const root of coverRoots)bindCoverRecovery(root,resolveCoverUrls);
 
 function skeletonCards(){
   return Array.from({length:6},()=>'<article class="book skelCard"><div class="lead"><div class="leadMain"><div class="skelLine" style="width:68%;height:18px;margin-bottom:8px"></div><div class="skelLine" style="width:45%;height:12px;margin-bottom:10px"></div><div class="skelLine" style="width:88%;height:12px"></div></div><div class="cover"><span class="tiqian" data-tone="0"></span></div></div></article>').join('');
@@ -2597,7 +2603,7 @@ function resolveDetailTrend(id,merged){
   if(Array.isArray(raw)){
     const shardDates=Array.isArray(shard.td)&&shard.td.length?shard.td:(shardMeta.dates.length?shardMeta.dates:(trends.dates||[]));
     return {
-      trendObj:{readers:raw[0],d1:raw[1],p1:raw[2],d7:raw[3],p7:raw[4],d30:raw[5],p30:raw[6],dw1:raw[7],series:Array.isArray(raw[8])?raw[8]:[]},
+      trendObj:{state:raw[9],readers:raw[0],d1:raw[1],p1:raw[2],d7:raw[3],p7:raw[4],d30:raw[5],p30:raw[6],dw1:raw[7],series:Array.isArray(raw[8])?raw[8]:[]},
       trendsPayload:{latestDate:shardDates[shardDates.length-1]||shardMeta.latestDate||trends.latestDate||null,dates:shardDates}
     };
   }
@@ -3291,7 +3297,6 @@ el('bookDetailView').addEventListener('click',async e=>{
     e.preventDefault();exitDetailToSearch({tag:tagLink.dataset.tag});
   }
 });
-el('bookDetailView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
 bindBookIntentPrefetch(el('bookDetailView'));
 
 el('shelfView').addEventListener('click',async e=>{
@@ -3351,7 +3356,6 @@ el('shelfView').addEventListener('click',async e=>{
     e.preventDefault();showWeChatGuide(appA.dataset.bookId||'',appA.dataset.bookTitle||'');
   }
 });
-el('shelfView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
 
 el('myBtn').onclick=()=>{
   if(el('myDrawerWrap').hidden)openMyDrawer();
@@ -3595,7 +3599,6 @@ el('mySubView').addEventListener('change',e=>{
     reader.readAsText(file,'utf-8');
   }
 });
-el('mySubView').addEventListener('error',e=>{if(e.target.tagName==='IMG')e.target.remove();},true);
 
 el('fattenModal').addEventListener('click',async e=>{
   if(e.target===el('fattenModal')||e.target.closest('#fattenModalCloseBtn')||e.target.closest('#fattenModalCancelBtn')){
@@ -4026,6 +4029,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
       if(isAllowedCoverUrl(u)&&!isAllowedCoverUrl(book.coverUrl))book.coverUrl=u;
     }
     cachedVers.covers=cv||cachedVers.core||'loaded';
+    coverRoots.forEach(refreshVisibleCovers);
     refreshViewAfter('all');
   });
 
@@ -4047,7 +4051,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   if(need('covers')&&(!coreReady||source?.separateCovers!==false)){wave1.push(startCovers());queued.add('covers');}
   if(need('hot')){wave1.push(startHot());queued.add('hot');}
   if(need('dates')){wave1.push(startDates());queued.add('dates');}
-  if(((mode==='rank'&&mold===8)||priorityMode==='trends')&&need('trends')){wave1.push(startTrends());queued.add('trends');}
+  if(need('trends')){wave1.push(startTrends());queued.add('trends');}
   if(wave1.length)await Promise.allSettled(wave1);
 
   const wave2=[];

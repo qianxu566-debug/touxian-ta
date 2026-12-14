@@ -135,4 +135,3 @@ export function bindCoverRecovery(root,resolveUrls) {
     window.removeEventListener('online',refresh);document.removeEventListener('visibilitychange',refresh);
   };
 }
-

@@ -23,4 +23,3 @@ def backup_url(sources, primary, now_s):
             if exp > now_s and any(h == d or h.endswith('.' + d) for d in ALLOWED_COVER_HOSTS):
                 candidates.append((h != host, exp, u))
     return max(candidates)[2] if candidates else ''
-

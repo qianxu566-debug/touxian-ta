@@ -24,15 +24,13 @@ const DEEP_WEEKLY_SLOT = Object.freeze({
 });
 
 export function resolveDispatchTarget(cronOrMs, scheduledTimeMs = Date.now()) {
-  if (cronOrMs === '53 19 * * 6') {
-    return DEEP_WEEKLY_SLOT;
-  }
+
   const ts = typeof cronOrMs === 'number' ? cronOrMs : scheduledTimeMs;
   const d = new Date(ts);
   const utcDay = d.getUTCDay();
   const utcHour = d.getUTCHours();
   const utcMin = d.getUTCMinutes();
-  if (utcDay === 6 && utcHour === 19 && utcMin >= 45) {
+  if (utcDay === 6 && utcHour === 19 && utcMin === 53) {
     return DEEP_WEEKLY_SLOT;
   }
   return SLOT_BY_UTC_HOUR[utcHour] || null;

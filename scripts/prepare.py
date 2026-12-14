@@ -46,7 +46,7 @@ if out.resolve() != cwd:
     if Path('data/hot.json').exists():
         shutil.copyfile('data/hot.json', out / 'data/hot.json')
 
-ALLOWED_COVER_HOSTS = ('byteimg.com', 'fqnovelpic.com', 'bytecdn.cn', 'toutiaoimg.com')
+from cover_candidates import ALLOWED_COVER_HOSTS, backup_url
 
 
 def is_allowed_cover_url(u):
@@ -296,6 +296,8 @@ for day_str in kept_rank_dates:
 day_files = sorted(Path('data/days').glob('????-??-??.json.gz'))[-35:]
 daily_obs = {}  # date_str -> {id: (readers, words_or_None)}
 daily_unavail = {}  # date_str -> set(id)
+from reader_delta import daily_delta
+reader_meta = {}
 daily_targets = {}
 for f in day_files:
     try:
@@ -318,6 +320,7 @@ for f in day_files:
         wn = arr[2] if len(arr) >= 3 and isinstance(arr[2], int) and arr[2] > 0 else None
         parsed[str(bid)] = (rc, wn)
     if parsed:
+        reader_meta[day_str] = (d.get('sourceById') or {}, set(d.get('provisional') or []))
         daily_obs[day_str] = parsed
         daily_unavail[day_str] = unavail_ids
         daily_targets[day_str] = d.get('targetsCount') or len(d.get('targets') or []) or len(parsed)
@@ -401,6 +404,8 @@ if latest_date:
 
     obs_now = daily_obs.get(latest_date, {})
     obs_1 = daily_obs.get(d1_str, {})
+    src_now, pending_now = reader_meta[latest_date]
+    src_prev, pending_prev = reader_meta.get(d1_str, ({}, set()))
     obs_7 = daily_obs.get(d7_str, {})
     obs_30 = daily_obs.get(d30_str, {})
 
@@ -433,15 +438,19 @@ if latest_date:
             pts = series_map.get(bid)
             if not pts or bid not in catalog_ids:
                 continue
-            trends_books[bid] = [pts[-1][1], None, None, None, None, None, None, None, pts]
+            trends_books[bid] = [pts[-1][1], None, None, None, None, None, None, None, pts, "no_today"]
             continue
 
         b1 = obs_1.get(bid)
         b7 = obs_7.get(bid)
         b30 = obs_30.get(bid)
 
-        d1 = (cur_r - b1[0]) if b1 else None
-        p1 = pct(d1, b1[0]) if b1 else None
+        d1, p1, day_state = daily_delta(
+            cur_r, b1[0] if b1 else None, latest_date, prev_date_str,
+            src_now.get(bid, 'unknown'), src_prev.get(bid, 'unknown'),
+            bid in pending_now or bid in pending_prev)
+        if day_state == "pending" and bid not in pending_now:
+            day_state = "unverified_yesterday"
         d7 = (cur_r - b7[0]) if b7 else None
         p7 = pct(d7, b7[0]) if b7 else None
         d30 = (cur_r - b30[0]) if b30 else None
@@ -462,7 +471,7 @@ if latest_date:
         if d30 is not None:
             paired30 += 1
 
-        trends_books[bid] = [cur_r, d1, p1, d7, p7, d30, p30, dw1, series_map.get(bid, [])]
+        trends_books[bid] = [cur_r, d1, p1, d7, p7, d30, p30, dw1, series_map.get(bid, []), day_state]
 
 trends_payload = {
     'latestDate': latest_date,
@@ -1223,6 +1232,16 @@ covers_gz = gzip.compress(
 )
 (out / 'data' / 'catalog-covers.json.gz').write_bytes(covers_gz)
 covers_ver = sha10(covers_gz)
+cover_backups = {}
+for bid, primary_url in cover_index.items():
+    alternative = backup_url((catalog_map.get(bid), raw_dp_books.get(bid), rank_meta.get(bid)), primary_url, now_s)
+    if alternative:
+        cover_backups[bid] = alternative
+assert cover_backups.keys() <= catalog_ids
+backup_gz = gzip.compress(json.dumps(cover_backups, separators=(',', ':')).encode(), compresslevel=6, mtime=0)
+(out / 'data' / 'cover-backups.json.gz').write_bytes(backup_gz)
+cover_health.update(missing=len(slim_books)-len(cover_index), withBackup=len(cover_backups),
+                    noBackup=len(cover_index)-len(cover_backups))
 
 core_payload = {
     'dataVer': data_ver,
@@ -2160,6 +2179,7 @@ intros_hot_ver = sha10(intros_hot_gz)
 sub_vers = {
     'core': core_ver,
     'covers': covers_ver,
+    'coverBackups': sha10(backup_gz),
     'trends': trends_ver,
     'radar': radar_ver,
     'dates': dates_ver,
@@ -2257,3 +2277,12 @@ print(
         ensure_ascii=False,
     )
 )
+
+# Publish diagnostic evidence separately from the public site.
+import os
+if os.environ.get('GITHUB_STEP_SUMMARY') and Path('scripts/collection-report.mjs').exists():
+    import subprocess
+    try:
+        subprocess.run(['node', 'scripts/collection-report.mjs', f'--site-dir={out}'], check=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'::warning::Collection summary failed ({type(exc).__name__})')

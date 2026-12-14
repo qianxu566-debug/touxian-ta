@@ -55,4 +55,3 @@ if(require.main===module)(async()=>{
   console.log(JSON.stringify({hosts,results}));
   if(results.filter(r=>r.status!=='ok').length>results.length*.03||Object.values(hosts).some(h=>h.failed>=3))console.warn('封面加载异常，请核对按域名统计');
 })().catch(e=>{console.error(e.message);process.exitCode=1});
-

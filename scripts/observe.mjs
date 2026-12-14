@@ -60,6 +60,9 @@ const yesterdayFile = path.join(daysDir, cnDay(startTime-86400000)+'.json.gz');
 const previous = !coversOnly && fs.existsSync(yesterdayFile) ? readGzJson(yesterdayFile).rows || {} : {};
 const catalog = readGzJson(catalogPath);
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
+if (process.env.GITHUB_ACTIONS==='true' && !catalog.supplement && catalog.books.length>10000) {
+  throw Error('Refusing to overwrite full catalog from a slim fallback without cursors');
+}
 let scrubbedAny = false;
 for (const book of books.values()) {
   if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) {

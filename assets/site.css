@@ -1330,6 +1330,17 @@ body.rankSimple .activeBar { display: none !important; }
   background: var(--bg-sunken);
   flex: none;
 }
+.coverRetry {
+  position:absolute;
+  z-index:2;
+  inset:auto 0 0;
+  padding:6px 0;
+  text-align:center;
+  color:#fff;
+  background:rgba(15,45,47,.85);
+  font-size:11px;
+  cursor:pointer;
+}
 .coverImg {
   position: relative;
   z-index: 1;
@@ -2366,7 +2377,7 @@ body.rankSimple .activeBar { display: none !important; }
   .list.dense .bookmeta { grid-column: 2; grid-row: 2; }
   .list.dense .scoreCnt { display: none; }
   .list.dense.sortByComments .scoreCnt { display: inline; }
-  .list.dense .deltaPill { display: none; }
+  .list.dense .deltaPill { display: inline-flex; grid-column: 2 / 4; grid-row: 3; justify-self: end; white-space: normal; }
   .list.dense .denseWords { display: none; }
   .list.dense .wordDiff { display: none; }
   .list.dense .trend { grid-column: 3; grid-row: 2; justify-self: end; align-self: center; }

@@ -43,7 +43,11 @@ export function evaluateDebutRunNeeded({
   const last = pool?.stats?.lastRun || {};
   const newDebuts = Number(last.newDebuts || 0);
   const observedRatio = Number(last.observedRatio || 0);
-  const completeEnough = newDebuts >= minNewDebuts || observedRatio >= minObservedRatio;
+  const phases = pool.healthV1?.[today];
+  const completeEnough = phases
+    ? ['debutA','debutB','debutC','debutD'].every(key=>phases[key]?.status==='complete')
+    : !last.coversOnly && (!last.stopped || last.stopped==='complete') &&
+      newDebuts >= minNewDebuts && observedRatio >= minObservedRatio;
 
   return {
     date: today,
@@ -78,6 +82,11 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     minObservedRatio: argNum('--min-observed-ratio=', 0.75),
   });
 
+  if (process.env.GITHUB_ENV) {
+    fs.appendFileSync(process.env.GITHUB_ENV,'TX_DEBUT_AUTO=true\n');
+    const hour=new Date(Date.now()+8*3600000).getUTCHours();
+    if(hour<19) Object.assign(result,{skip:true,reason:'before-primary'});
+  }
   if (process.env.GITHUB_OUTPUT) {
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${result.skip ? 'true' : 'false'}\n`);
   }

@@ -469,6 +469,18 @@ async function loadScopes(maxSlices = 0) {
   return scopes;
 }
 
+export function selectDebutPhases(pool,day,slot) {
+  if (slot === 'covers') return [];
+  const phases = slot === 'primary' ? ['debutA','debutB'] :
+    slot === 'recent' ? ['debutC'] : ['debutA','debutB','debutC'];
+  const pending = phases.filter(k=>pool.healthV1?.[day]?.[k]?.status !== 'complete');
+  if (pending.length || pool.healthV1?.[day]?.debutD?.status !== 'complete') pending.push('debutD');
+  return pending;
+}
+export function resumePage(cursor,day) {
+  return Math.max(0,(cursor.nextPage || 0) - (cursor.lastOkDay === day ? 0 : 1));
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const pos = args.filter((a) => !a.startsWith('--'));
@@ -489,7 +501,7 @@ async function main() {
   const skipObserve = args.includes('--skip-observe');
   const windowHours = argNum('--window-hours=', 16);
   const maxMinutes = argNum('--max-minutes=', coversOnly ? 25 : 65);
-  const observeMinutes = argNum('--observe-minutes=', 22);
+  const observeMinutes = Math.min(argNum('--observe-minutes=', 22),new Date(Date.now()+28800000).getUTCHours()===23?8:65);
   const listConcurrency = Math.max(1, Math.min(4, Math.trunc(argNum('--concurrency=', 1))));
   const observeConcurrency = Math.max(1, Math.min(12, Math.trunc(argNum('--observe-concurrency=', 8))));
   const listDelayMs = Math.max(80, Math.trunc(argNum('--delay=', 550)));
@@ -498,14 +510,38 @@ async function main() {
   const dateLimit = Math.max(0, Math.trunc(argNum('--date-limit=', 400)));
 
   const startTime = Date.now();
-  const maxMs = maxMinutes * 60 * 1000;
   const today = cnDay(startTime);
+  const untilMidnight = Date.parse(today+'T00:00:00+08:00')+86400000-startTime;
+  const maxMs = Math.min(maxMinutes * 60000,untilMidnight-120000);
+  if(maxMs<60000) throw Error('Insufficient time before daily rollover');
 
   const pool = fs.existsSync(poolPath)
     ? readGzJson(poolPath)
     : { version: 1, baseDate: today, lastRunDay: '', updated: '', stats: {}, books: {} };
   pool.books ??= {};
   pool.stats ??= {};
+  const hour=new Date(startTime+8*3600000).getUTCHours();
+  const automatic=process.env.TX_DEBUT_AUTO==='true';
+  if ((automatic || process.env.GITHUB_ACTIONS==='true') && (!fs.existsSync(poolPath) || !Object.keys(pool.books).length)) throw Error('Missing existing debut pool');
+  const slot = coversOnly ? 'covers' : args.find(v=>v.startsWith('--slot='))?.slice(7) ||
+    (automatic && hour<22 ? 'primary':'fallback');
+  const phases = selectDebutPhases(pool,today,slot);
+  const recentFirst=slot==='fallback' && phases.includes('debutC') && pool.healthV1?.[today]?.debutB;
+  if (recentFirst) phases.splice(0,phases.length,'debutC','debutD');
+  const ledger = pool.healthV1 ??= {};
+  const health = ledger[today] ??= {};
+  for (const d of Object.keys(ledger).sort().slice(0,-14)) delete ledger[d];
+  const mark = (key,ok,reason,extra={})=>{
+    health[key]={status:ok?'complete':'partial',reason:ok?'complete':reason,
+      attempts:(health[key]?.attempts||0)+1,updatedAt:new Date().toISOString(),...extra};
+  };
+  let rankErrors = 0;
+  if (!coversOnly && !phases.length) return;
+  if (automatic && !coversOnly) {
+    const prior=health[slot];
+    if(prior && (prior.attempts>=2 || startTime-prior.at<1800000)) return;
+    health[slot]={at:startTime,attempts:(prior?.attempts||0)+1};
+  }
   pool.baseDate ||= today;
   const isBootstrapDay = !pool.lastRunDay || pool.baseDate === today;
 
@@ -522,7 +558,9 @@ async function main() {
   if (fs.existsSync(mainDayFile)) {
     try {
       const snap = readGzJson(mainDayFile);
+      const provisional = new Set(snap?.provisional || []);
       for (const [id, arr] of Object.entries(snap?.rows || {})) {
+        if (provisional.has(id) || snap.sourceById?.[id] === 'rank') continue;
         if (Array.isArray(arr) && arr.length >= 2 && Number.isFinite(arr[1])) {
           mainDayRows.set(String(id), {
             readers: arr[1],
@@ -595,7 +633,7 @@ async function main() {
     );
 
     // Channel A: Official 40-category New Book Rank deep sweep (1..300+)
-    await runPool(
+    if (phases.includes('debutA')) await runPool(
       scopes,
       4,
       async (scope) => {
@@ -618,7 +656,7 @@ async function main() {
               rank_version: version,
             });
             const { data, headers } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`);
-            if (data.code !== 0) break;
+            if (cnDay() !== today || data.code !== 0) { rankErrors++; break; }
             const list = data.data?.book_list || [];
             if (!list.length) break;
             const sig = list.map((b) => b.bookId).join(',');
@@ -656,6 +694,7 @@ async function main() {
             }
             if (list.length < 100) break;
           } catch (e) {
+            rankErrors++;
             if (e.rateLimited) rateLimited = e.message;
             break;
           }
@@ -663,6 +702,7 @@ async function main() {
       },
       { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
     );
+    if (phases.includes('debutA')) mark('debutA',!rankErrors && !rateLimited && Date.now()-startTime<=maxMs,'rank-incomplete',{rankRequests,rankErrors});
     console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
 
     // Reserve observeMinutes for Channel D + start-date lookup; split discovery budget 50/50 between B and C
@@ -672,15 +712,20 @@ async function main() {
     listCtrl = createListRateController({ baseDelayMs: listDelayMs });
 
     const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows }) => {
+      const key = sort ? 'debutC' : 'debutB';
+      if (!phases.includes(key)) return;
+      const cursor = health[key]?.cursor || {};
+      const slice = s=>[s.gender,s.cid,sort].join('/');
       await runPool(
         scopes,
         listConcurrency,
         async (scope) => {
           if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) return;
           let stopStreak = 0;
-          let sliceErrors = 0;
+          const point = cursor[slice(scope)] ??= {};
+          if (point.done) return;
           let lastSig = '';
-          let pg = 0;
+          let pg = resumePage(point,today);
           let pageRetries = 0;
           while (pg <= maxPage) {
             if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) break;
@@ -700,26 +745,33 @@ async function main() {
                 sort,
               });
               const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`);
+              if (cnDay() !== today) { listCircuitBroken='day-rollover'; break; }
               listCtrl.onSuccess();
-              if (data.code === -100) break;
               if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
-              const rows = data.data.book_list;
-              if (!rows.length) break;
+              const { book_list: rows, has_more: hasMore } = data.data;
+              if (![true, false, 0, 1].includes(hasMore) || rows.some(row => !row?.book_id)) {
+                throw new Error('Invalid library page');
+              }
+              if (!rows.length) {
+                if (hasMore) throw new Error('Empty library page with more results');
+                point.done = true;
+                break;
+              }
               const sig = rows.map((r) => r.book_id).join(',');
-              if (sig === lastSig) break;
+              if (sig === lastSig) throw new Error('Repeated library page');
               lastSig = sig;
               pageRetries = 0;
-              pg++;
-
               const font = headers.get('x-tt-zhal') || '';
               const { shouldBreakStreak } = onRows(rows, font, scope);
+              point.nextPage=++pg;
+              point.lastOkDay=today;
               if (shouldBreakStreak) {
                 stopStreak++;
-                if (stopStreak >= 2) break;
+                if (stopStreak >= 2) { point.done=true; break; }
               } else {
                 stopStreak = 0;
               }
-              if (!data.data.has_more) break;
+              if (!hasMore) { point.done=true; break; }
             } catch (e) {
               const res = await listCtrl.onError(e, deadlineMs);
               if (res.broken) {
@@ -731,15 +783,15 @@ async function main() {
                 pageRetries++;
                 continue;
               }
-              pageRetries = 0;
-              pg++;
-              sliceErrors++;
-              if (sliceErrors >= 3) break;
+              break; // Keep failed page for the next slot.
             }
           }
+          if (pg > maxPage) point.done=true;
         },
         { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs }
       );
+      mark(key,scopes.length>0 && scopes.every(s=>cursor[slice(s)]?.done),
+        listCircuitBroken || rateLimited || 'unfinished-scopes',{cursor,okPages:sort?sort1Pages:sort0Pages});
     };
 
     const parseLibraryRows = (rows, font, scope) => {
@@ -789,7 +841,7 @@ async function main() {
     );
 
     // Channel C: Web library sort=1 (latest updates) & word_count=0 over last 26h
-    const cutoffSec = Math.floor(Date.now() / 1000) - 26 * 3600;
+    const cutoffSec = phases.includes('debutC') ? (health.cutoffSec ??= Math.floor(startTime / 1000) - 26 * 3600) : 0;
     await runLibraryChannel({
       sort: 1,
       maxPage: 300,
@@ -900,6 +952,7 @@ async function main() {
             timeoutMs: 12000,
             retries: 1,
           });
+          if (cnDay() !== today) { obsRateLimited='day-rollover'; return; }
           const d = data?.data;
           if (data?.code !== 0 || String(d?.bookId) !== id) {
             throw new Error(`code=${data?.code}`);
@@ -1023,7 +1076,7 @@ async function main() {
 
   if (!coversOnly) pool.lastRunDay = today;
   pool.updated = new Date().toISOString();
-  pool.stats.lastRun = {
+  const summary = {
     date: today,
     coversOnly,
     rankRequests,
@@ -1047,8 +1100,15 @@ async function main() {
     stopped: obsRateLimited || rateLimited || listCircuitBroken || 'complete',
   };
 
+  if (coversOnly) pool.stats.lastCovers=summary;
+  else {
+    mark('debutD',!skipObserve && !obsRateLimited && summary.observedRatio>=0.75,'observations-incomplete',{obsOk,obsErrs});
+    pool.stats.lastRun=summary;
+    const pending=selectDebutPhases(pool,today,'fallback');
+    if (pending.length) console.warn('::warning::首秀尚待完成 '+pending.join(','));
+  }
   writeGzJson(poolPath, pool);
-  console.log(`[debut-radar done] ${JSON.stringify(pool.stats.lastRun)}`);
+  console.log(`[debut-radar done] ${JSON.stringify(summary)}`);
 }
 
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {

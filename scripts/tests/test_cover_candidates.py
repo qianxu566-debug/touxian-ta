@@ -8,4 +8,3 @@ class CoverTests(unittest.TestCase):
         self.assertEqual(backup_url([{'coverUrl':main,'freshCoverUrl':main+'0'}, {'coverUrl':alt}],main,10),alt)
         for u in [main, alt[:-1]+'0', 'https://fanqiesdkpic.com/a', 'https://fakebyteimg.com/a']:
             self.assertEqual(backup_url([{'coverUrl':u}],main,10),'')
-

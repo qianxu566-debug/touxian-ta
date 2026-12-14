@@ -45,6 +45,8 @@ export function evaluateRunNeeded({
     return {date:today,event,mode,phases,skip:phases.length===0,reason:phases.length?'pending':'already-complete'};
   }
   if (mode === 'deep') {
+    if (process.env.GITHUB_ACTIONS==='true' && new Date(now+8*3600000).getUTCDay()!==0)
+      return {date:today,event,mode,skip:true,reason:'not-sunday'};
     if (catalog.lastDeepDay === today && catalog.crawlProgress?.deep?.done !== false) {
       return { date: today, event, mode, skip: true, reason: 'deep-already-done' };
     }

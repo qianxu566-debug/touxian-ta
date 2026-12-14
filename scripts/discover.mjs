@@ -50,6 +50,9 @@ const catalog = fs.existsSync(catalogPath)
   ? readGzJson(catalogPath)
   : { books: [], coverage: [], updated: new Date().toISOString() };
 const books = new Map(catalog.books.map((b) => [String(b.id), b]));
+if (process.env.GITHUB_ACTIONS==='true' && !catalog.supplement && catalog.books.length>10000) {
+  throw Error('Refusing to overwrite full catalog from a slim fallback without cursors');
+}
 const initialCount = books.size;
 
 const ledger = catalog.healthV1 ??= {};

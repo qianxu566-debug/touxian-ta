@@ -28,4 +28,3 @@ const {chromium}=require('playwright-core'),assert=require('node:assert/strict')
  console.log('cover recovery OK');
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
-

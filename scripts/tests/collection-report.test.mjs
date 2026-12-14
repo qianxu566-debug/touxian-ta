@@ -1,0 +1,21 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {classifyExits,queueHistoricalExits} from '../audit-exits.mjs';
+import {renderDailyReport} from '../collection-report.mjs';
+
+test('one last piece of evidence per exit',()=>{
+ const rows={a:[1,9000],b:[1,8000],c:[1,8500],d:[1,9900]};
+ const result=classifyExits({a:{rows},b:{rows:{a:[2,7000],d:[2,8100]},unavailable:['b']}},'a','b');
+ assert.deepEqual(Object.fromEntries(result),{a:'below',b:'unavailable',c:'unknown'});
+});
+test('unknown records are queued once per day, never auto-added',()=>{
+ const cat={}, books=new Map(), ids=Array.from({length:200},(_,i)=>String(i));
+ queueHistoricalExits(cat,books,'2026-12-15',ids);
+ queueHistoricalExits(cat,books,'2026-12-15',ids);
+ assert.equal(Object.keys(cat.supplement.pending).length,100);
+ assert.equal(books.size,0);
+});
+test('missing day and stalled midrange are visible',()=>{
+ const report=renderDailyReport({day:'2026-12-14',catalog:{healthV1:{'2026-12-14':{midrange:{status:'partial',okPages:0,reason:'empty'}}}}});
+ assert.match(report,/missing/);assert.match(report,/partial/);assert.match(report,/empty/);
+});
