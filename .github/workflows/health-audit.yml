@@ -1,0 +1,29 @@
+name: 偷闲獭独立巡检
+on:
+  schedule:
+    - cron: '30 0 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: public-site-health-audit
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/health-audit.mjs --out=audit.json
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('audit.json') != ''
+        with:
+          name: health-audit-latest
+          path: audit.json
+          retention-days: 16

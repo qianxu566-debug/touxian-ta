@@ -28,7 +28,20 @@ on:
         description: 仅在今日未完成/封面临期时执行（外部准点调度器专用，手动强跑请保持 false）
         type: boolean
         default: false
+      scheduled_time:
+        description: 外部调度的 UTC ISO 时间
+        type: string
+        required: false
+      task_key:
+        description: 北京业务日、任务和计划时段
+        type: string
+        required: false
+      dry_run:
+        description: Only record the scheduling decision
+        type: boolean
+        default: false
 permissions:
+  actions: read
   contents: write
   pages: write
   id-token: write
@@ -40,7 +53,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
-      skipped: ${{ steps.guard.outputs.skip }}
+      skipped: ${{ steps.guard.outputs.skip == 'true' || inputs.dry_run == true || steps.plan.outputs.status == 'invalid' || steps.slot.outputs.skip == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -48,8 +61,82 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: 记录快刷作业的保守截止时间
+        run: echo "TX_STUDY_DEADLINE_MS=$(( $(date +%s%3N) + 119*60*1000 ))" >> "$GITHUB_ENV"
+      - name: 识别计划时段
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TX_WORKFLOW: pages.yml
+          TX_EVENT: ${{ github.event_name }}
+          TX_EVENT_CRON: ${{ github.event.schedule }}
+          TX_SCHEDULED_TIME: ${{ inputs.scheduled_time }}
+          TX_TASK_KEY: ${{ inputs.task_key }}
+        run: |
+          if [[ "$TX_EVENT" == "schedule" ]]; then
+            TX_RUN_CREATED_AT="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at)"
+            export TX_RUN_CREATED_AT
+          fi
+          node scripts/run-health.mjs
+      - name: 检查同一计划时段的既有运行
+        id: slot
+        if: inputs.dry_run != true && steps.plan.outputs.status == 'scheduled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          key="${TX_PLAN_KEY//\//-}"
+          key="${key//:/}"
+          name="slot-claim-$key"
+          count=0
+          last=0
+          for n in 1 2; do
+            data="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name-$n&per_page=100")"
+            while IFS=$'\t' read -r id created; do
+              [[ -n "$id" ]] || continue
+              count=$((count + 1))
+              at="$(date -d "$created" +%s)"
+              if (( at > last )); then last=$at; fi
+              tmp="$(mktemp -d)"
+              gh run download "$id" --name "$name-$n" --dir "$tmp"
+              read -r prior_key attempt < "$tmp/slot-claim.txt"
+              [[ "$prior_key" == "$TX_PLAN_KEY" && "$attempt" =~ ^[0-9]+$ ]] || continue
+              jobs="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/attempts/$attempt/jobs")"
+              if ! jq -e '.jobs[] | select(.name == "publish" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
+                continue
+              fi
+              if gh run download "$id" --name "health-run-$id-$attempt" --dir "$tmp"; then
+                if jq -e --arg key "$TX_PLAN_KEY" '
+                  .key == $key and
+                  (if ($key | endswith("/refresh/13:23")) then .phases.midrange.status == "complete"
+                   elif ($key | endswith("/refresh/17:23")) then .phases.rotation.status == "complete" and .slotStatus == "complete"
+                   elif ($key | endswith("/debut/19:23")) then .phases.debutA.status == "complete" and .phases.debutB.status == "complete" and .phases.debutD.status == "complete"
+                   elif ($key | endswith("/debut/23:23")) then .phases.debutA.status == "complete" and .phases.debutB.status == "complete" and .phases.debutC.status == "complete" and .phases.debutD.status == "complete"
+                   elif ($key | contains("/deep/")) then .phases.deep.status == "complete"
+                   elif ($key | contains("/daily/")) then .phases.ranks.status == "complete" and .phases.watermark.status == "complete" and .phases.sdk.status == "complete"
+                   else true end)' "$tmp/health.json" >/dev/null; then
+                  echo "skip=true" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+            done < <(jq -r '.artifacts[] | select(.expired == false) | [.workflow_run.id, .created_at] | @tsv' <<< "$data")
+          done
+          if (( count >= 2 || $(date +%s) - last < 1800 )); then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf '%s %s\n' "$TX_PLAN_KEY" "$GITHUB_RUN_ATTEMPT" > slot-claim.txt
+          echo "name=$name-$((count + 1))" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.slot.outputs.name != ''
+        with:
+          name: ${{ steps.slot.outputs.name }}
+          path: slot-claim.txt
+          retention-days: 2
+          if-no-files-found: error
       - uses: actions/configure-pages@v5
       - name: 获取最新书目 catalog.gz
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -62,6 +149,7 @@ jobs:
             exit 1
           fi
       - name: 确定运行模式
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: mode
         run: |
           if [[ "${{ github.event_name }}" == "push" ]]; then
@@ -74,6 +162,7 @@ jobs:
             echo "value=daily" >> "$GITHUB_OUTPUT"
           fi
       - name: 同日幂等兜底检查
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: guard
         run: |
           if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.only_if_needed }}" == "true" ]]; then
@@ -82,7 +171,7 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
       - name: 书库水线发现与榜单采集
-        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only'
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
         run: |
           case "${{ steps.mode.outputs.value }}" in
             deep)        node scripts/discover.mjs catalog.gz --deep --max-minutes=40 ;;
@@ -90,20 +179,20 @@ jobs:
             covers-only) node scripts/discover.mjs catalog.gz --ranks-only ;;
           esac
       - name: 全库并发采集在读、字数、标签与国内直链封面
-        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
         run: |
           node scripts/observe.mjs catalog.gz --concurrency=10 --delay=60 --max-minutes=55
       - name: 仅刷新即将过期的封面直链
-        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only'
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only')
         run: |
           node scripts/observe.mjs catalog.gz --covers-only --concurrency=10 --delay=60 --max-minutes=25
       - name: 分批补齐全库开书日期
-        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
         continue-on-error: true
         run: |
           node scripts/backfill-dates.mjs catalog.gz 1500 --concurrency=6
       - name: 更新滚动 Release 书目资产
-        if: steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only'
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -113,7 +202,7 @@ jobs:
           fi
           gh release upload catalog-latest catalog.gz --clobber
       - name: 提交轻量历史快照与元数据
-        if: steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
         run: |
           git add data/days data/book-dates.json.gz data/hot.json history
           if ! git diff --cached --quiet; then
@@ -124,7 +213,7 @@ jobs:
             git push
           fi
       - name: 编译静态站与紧凑趋势索引
-        if: steps.guard.outputs.skip != 'true'
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -147,9 +236,63 @@ jobs:
           print(f"核验通过: {len(cat['books'])} 本书, 备胎包={fb_size / 1024 / 1024:.2f}MB, 有效封面={valid}/{len(cat['books'])} (总库>8k={total}), 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
           PY
       - uses: actions/upload-pages-artifact@v3
-        if: steps.guard.outputs.skip != 'true'
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true')
         with:
           path: _site
+      - name: 预留实验时段
+        id: study
+        if: inputs.dry_run != true && success() && vars.STUDY_START_DAY != '' && steps.plan.outputs.status == 'scheduled' && steps.slot.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'daily'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STUDY_START_DAY: ${{ vars.STUDY_START_DAY }}
+        run: |
+          case "$TX_PLAN_KEY" in
+            */daily/05:23|*/refresh/09:23|*/refresh/13:23|*/refresh/17:23) ;;
+            *) exit 0 ;;
+          esac
+          [[ "$STUDY_START_DAY" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 0
+          start="$(date -d "$STUDY_START_DAY" +%s)"
+          day="$(date -d "$TX_PLAN_DAY" +%s)"
+          if (( day < start || day >= start + 7*86400 )); then exit 0; fi
+          name="reader-study-claim-$TX_PLAN_DAY-${TX_PLAN_SLOT//:/}"
+          prior="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired == false)] | length')"
+          if (( prior > 0 )); then exit 0; fi
+          printf '%s\n' "$TX_PLAN_KEY" > study-claim.txt
+          echo "claim=$name" >> "$GITHUB_OUTPUT"
+          echo "report=reader-study-$TX_PLAN_DAY-${TX_PLAN_SLOT//:/}-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.study.outputs.claim != ''
+        with:
+          name: ${{ steps.study.outputs.claim }}
+          path: study-claim.txt
+          retention-days: 14
+          if-no-files-found: error
+      - name: 记录同书分时对照
+        if: steps.study.outputs.claim != ''
+        env:
+          STUDY_START_DAY: ${{ vars.STUDY_START_DAY }}
+          STUDY_BASELINE_SHA256: ${{ vars.STUDY_BASELINE_SHA256 }}
+          TX_STUDY_CLAIMED: 'true'
+          TX_STUDY_BUSINESS_COMPLETE: 'true'
+          TX_STUDY_REQUEST_BUDGET: ${{ vars.STUDY_REQUEST_BUDGET }}
+        run: node scripts/reader-study.mjs reader-study.json
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.study.outputs.report != '' && hashFiles('reader-study.json') != ''
+        with:
+          name: ${{ steps.study.outputs.report }}
+          path: reader-study.json
+          retention-days: 14
+      - name: 保留巡检证据
+        if: always() && inputs.dry_run != true
+        env:
+          TX_GUARDED: ${{ steps.guard.outputs.skip }}
+        run: node scripts/health-audit.mjs --snapshot=health.json
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('health.json') != ''
+        with:
+          name: health-run-${{ github.run_id }}-${{ github.run_attempt }}
+          path: health.json
+          retention-days: 16
   publish:
     needs: build
     if: needs.build.outputs.skipped != 'true'
