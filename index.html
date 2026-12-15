@@ -4132,8 +4132,9 @@ async function initBackgroundSync(bootP){
   });
   // A complete local catalog stays usable while checking for a newer release.
   // Never replace it with an old version advertised by a cached document.
+  let local;
   if(!embedded||coreReady){
-    const local=coreReady?readCachedData('./data/boot.json.gz').then(hit=>{
+    local=coreReady?readCachedData('./data/boot.json.gz').then(hit=>{
       if(!liveManifest&&hit?.data?.subVers?.core===cachedVers.core){
         activeDataVer=hit.data.dataVer;
         applyStartupData(hit.data);
@@ -4150,8 +4151,9 @@ async function initBackgroundSync(bootP){
   await syncDatasets(activeDataVer,{keepLocalCore});
   // A late boot can describe a newer publication than the cached HTML.
   await renderStartup;
+  if(!liveManifest&&local)await local;
   if(startedVer!==publication()||(keepLocalCore&&liveManifest&&cachedVers.core!==verFor('core'))){
-    await syncDatasets(activeDataVer);
+    await syncDatasets(activeDataVer,{keepLocalCore:coreReady&&!liveManifest});
   }
 }
 
