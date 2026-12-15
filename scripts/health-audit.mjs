@@ -138,7 +138,8 @@ export function captureRun({plan, catalog, pool, searchable, probe, guarded = fa
     // Valueless IDs make the set diff possible without exposing response data.
     searchable: Array.isArray(searchable) ? [...new Set(searchable.map(String).filter(id => /^\d+$/.test(id)))] : null,
     coverProbe: normalizedProbe(probe),
-    exitAudit: catalog ? summarizeExitAudit(catalog.exitAudit) : null,
+    exitAudit: catalog?.exitAudit?.byId ? summarizeExitAudit(catalog.exitAudit) : null,
+    exitAuditEvidence: Boolean(catalog?.exitAudit?.byId),
     exitReasons: catalog ? Object.fromEntries(Object.entries(exitReasons || {}).filter(([id, reason]) =>
       /^\d+$/.test(id) && ['below','unavailable'].includes(reason))) : null,
   };
@@ -283,7 +284,8 @@ function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
     return {
       runs, phases,
       coverProbe: probes[day] || usable.findLast(run => run.coverProbe)?.coverProbe,
-      exitAudit: usable.findLast(run => run.exitAudit)?.exitAudit,
+      exitAudit: usable.findLast(run => run.exitAudit &&
+        (run.exitAuditEvidence === true || Number(run.exitAudit.verified) > 0))?.exitAudit,
       exitReasons: Object.assign({}, ...published.map(run => run.exitReasons)),
       searchable: published.findLast(run => run.searchable)?.searchable,
       readerStudies: usable.flatMap(run => run.readerStudies || []),
