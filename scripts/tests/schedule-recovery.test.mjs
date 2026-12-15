@@ -2,7 +2,36 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {claimSlot, finishSlot, pendingPhases, resolveRunSlot} from '../run-health.mjs';
 import {queueHistoricalExits, recordExitAuditResult, summarizeExitAudit} from '../audit-exits.mjs';
-import {collectActions, captureRun, catalogMovement, summarizeDay} from '../health-audit.mjs';
+import {collectActions, captureRun, catalogMovement, renderAuditSummary, summarizeDay, summarizeStudy} from '../health-audit.mjs';
+
+test('the experiment summary keeps confirmed retries and flags mixed baselines and missing slots', () => {
+  const day = '2026-12-15';
+  const report = (slot, hash, reason, samples = []) => ({day, slot, baselineSha256:hash.repeat(64), reason, samples});
+  const first = report('05:23','a','baseline-unconfirmed');
+  const retry = report('05:23','b','budget',[{detail:8000}]);
+  const next = report('13:23','c','budget',[{detail:9000}]);
+  const audit = summarizeStudy(day,[first,retry,next]);
+  assert.equal(audit.mixedBaseline,true);
+  assert.equal(audit.slots[0].valid,1);
+  assert.deepEqual(audit.missingSlots,['09:23','17:23']);
+});
+
+test('the audit summary exposes backlog, exit evidence and experiment slots', () => {
+  const summary = renderAuditSummary({
+    '2026-12-14': {status:'partial',reasons:[]},
+    '2026-12-15': {
+      status:'partial', reasons:['cover-probe-missing'],
+      phases:{midrange:{status:'partial',okPages:0,duePages:8,remaining:8,reason:'rate-limited'}},
+      movement:{entered:3,exited:2,net:1,reasons:{below:0,unavailable:1,unknown:1}},
+      readerStudy:{slots:[{slot:'09:23',valid:0,attempts:0,elapsedMs:15,reason:'budget'}]},
+    },
+  });
+  assert.match(summary, /\|midrange\|partial\|0\|8\|8\|rate-limited\|/);
+  assert.match(summary, /\|rotation\|未报告\|未知\|未知\|未知\|未知\|/);
+  assert.match(summary, /新增 3 本，退出 2 本/);
+  assert.match(summary, /\|09:23\|0\|0\|15\|budget\|/);
+  assert.match(summary, /\|2026-12-15\|partial\|1\|未测\|未知\|/);
+});
 
 const day = '2026-12-15';
 const late = Date.parse(day + 'T14:05:00+08:00');

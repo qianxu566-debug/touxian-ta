@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {cnDay, readGzJson} from './lib.mjs';
 import {summarizeExitAudit} from './audit-exits.mjs';
-import {comparePanel} from './reader-study.mjs';
+import {comparePanel, STUDY_SLOTS} from './reader-study.mjs';
 import {plannedSlots} from './run-health.mjs';
 
 const workflows = ['pages.yml', 'refresh-12h.yml', 'debut-radar.yml'];
@@ -17,6 +17,7 @@ const phaseReasons = new Set([
   'budget', 'budget-exhausted', 'page-budget', 'max-pages', 'time-budget', 'rate-limited',
   'empty-taxonomy', 'empty-streak', 'page-error', 'partial', 'complete', 'pending', 'pause',
   'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
+  'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
 ]);
 const sumPhaseKeys = ['status', 'okPages', 'duePages', 'remaining'];
 const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
@@ -236,16 +237,23 @@ function auditDays({reports, history = {}, lastDay, limit}) {
   return results;
 }
 
-function summarizeStudy(day, reports) {
+export function summarizeStudy(day, reports) {
+  const validBaseline = row => /^[0-9a-f]{64}$/.test(row.baselineSha256 || '') &&
+    !['baseline-missing','baseline-unconfirmed'].includes(row.reason);
   const bySlot = new Map();
   for (const report of reports) {
-    if (report.day === day && !bySlot.has(report.slot)) bySlot.set(report.slot, report);
+    if (report.day !== day || !STUDY_SLOTS.includes(report.slot)) continue;
+    const prior = bySlot.get(report.slot);
+    if (!prior || (!validBaseline(prior) && validBaseline(report))) bySlot.set(report.slot, report);
   }
   if (!bySlot.size) return null;
-  const slots = [...bySlot.values()];
-  const baseline = slots.find(row => row.baselineSha256)?.baselineSha256;
-  const samples = slots.filter(slot => baseline && slot.baselineSha256 === baseline).flatMap(slot => slot.samples);
+  const slots = STUDY_SLOTS.filter(slot => bySlot.has(slot)).map(slot => bySlot.get(slot));
+  const confirmed = slots.filter(validBaseline);
+  const mixedBaseline = new Set(confirmed.map(row => row.baselineSha256)).size > 1;
+  const samples = mixedBaseline ? [] : confirmed.flatMap(slot => slot.samples);
   return {
+    mixedBaseline,
+    missingSlots: STUDY_SLOTS.filter(slot => !bySlot.has(slot)),
     coverage: comparePanel(samples),
     hot: comparePanel(samples.filter(sample => sample.group === 'hot')),
     other: comparePanel(samples.filter(sample => sample.group === 'other')),
@@ -275,6 +283,43 @@ function snapshot(file, args) {
   })) + '\n');
 }
 
+export function renderAuditSummary(results) {
+  const days = Object.entries(results);
+  const lines = ['|业务日|状态|可搜净变化|封面首轮 / 最终解码|历史退出核实 / 补回|原因|', '|---|---|---:|---|---|---|'];
+  for (const [day, result] of days) {
+    const probe = result.coverProbe;
+    const covers = probe ? (probe.firstPassDecoded ?? '未知') + ' / ' + probe.decoded + '（抽测 ' + probe.tested + '）' : '未测';
+    const audit = result.exitAudit;
+    lines.push('|' + [day, result.status, result.movement?.net ?? '未知', covers,
+      audit ? audit.verified + ' / ' + audit.restored : '未知', result.reasons.join(', ')].join('|') + '|');
+  }
+  const latest = days.at(-1);
+  if (!latest) return lines.join('\n') + '\n';
+  const [day, result] = latest;
+  lines.push('', '### ' + day + ' 采集分项', '',
+    '|分项|状态|成功页|到期页|剩余页|停止原因|', '|---|---|---:|---:|---:|---|');
+  for (const key of phaseKeys) {
+    const row = result.phases?.[key];
+    if (!row && key === 'deep' && !result.reasons.includes('phase-unreported:deep')) continue;
+    lines.push('|' + [key, row?.status ?? '未报告', row?.okPages ?? '未知', row?.duePages ?? '未知',
+      row?.remaining ?? '未知', row?.reason ?? '未知'].join('|') + '|');
+  }
+  const movement = result.movement;
+  if (movement) lines.push('', '新增 ' + movement.entered + ' 本，退出 ' + movement.exited + ' 本。退出原因按低于水线、已确认不可用、未知分别为 ' +
+    [movement.reasons.below, movement.reasons.unavailable, movement.reasons.unknown].join(' / ') + ' 本。');
+  lines.push('', '### 七天实验当日记录', '');
+  if (!result.readerStudy?.slots?.length) lines.push('没有采样制品。实验是否开启须以配置和运行记录为准。');
+  else {
+    if (result.readerStudy.mixedBaseline) lines.push('当日制品使用了不同基线，停止汇总跨时段比较。', '');
+    if (result.readerStudy.missingSlots?.length) lines.push('无制品的时段为 ' + result.readerStudy.missingSlots.join('、') + '。', '');
+    lines.push('|计划时段|有效读数|额外尝试|耗时（毫秒）|结果|', '|---|---:|---:|---:|---|');
+    for (const {slot, valid, attempts, elapsedMs, reason} of result.readerStudy.slots) {
+      lines.push('|' + [slot, valid, attempts ?? '未知', elapsedMs ?? '未知', reason ?? '未知'].join('|') + '|');
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
   const args = Object.fromEntries(process.argv.slice(2).map(arg => arg.slice(2).split(/=(.*)/s).slice(0,2)));
   if (args.snapshot) snapshot(args.snapshot, args);
@@ -296,15 +341,7 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     }
     const results = auditDays({...data, lastDay: day, limit});
     fs.writeFileSync(args.out || 'audit.json', JSON.stringify(results, null, 2) + '\n');
-    const summary = ['|业务日|状态|可搜净变化|封面首轮 / 最终解码|历史退出核实 / 补回|原因|', '|---|---|---:|---|---|---|',
-      ...Object.entries(results).map(([date, result]) => {
-        const probe = result.coverProbe;
-        const covers = probe ? (probe.firstPassDecoded ?? '未知') + ' / ' + probe.decoded + '（抽测 ' + probe.tested + '）' : '未测';
-        const audit = result.exitAudit;
-        return '|' + [date, result.status, result.movement?.net ?? '未知', covers,
-          audit ? audit.verified + ' / ' + audit.restored : '未知', result.reasons.join(', ')].join('|') + '|';
-      })
-    ].join('\n') + '\n';
+    const summary = renderAuditSummary(results);
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
     console.log(summary);
   }
