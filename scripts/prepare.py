@@ -47,7 +47,7 @@ if out.resolve() != cwd:
         shutil.copyfile('data/hot.json', out / 'data/hot.json')
 
 from cover_candidates import ALLOWED_COVER_HOSTS, backup_url
-from startup_html import startup_html
+from startup_html import write_startup
 
 
 def is_allowed_cover_url(u):
@@ -2265,8 +2265,7 @@ boot_payload = {
 )
 
 if out.resolve() != cwd:
-    template = Path('index.html').read_text(encoding='utf-8')
-    (out / 'index.html').write_text(startup_html(template, boot_payload, 'assets'), encoding='utf-8')
+    write_startup(out, boot_payload)
 
 print(
     json.dumps(

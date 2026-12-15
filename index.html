@@ -25,19 +25,12 @@ html.styled.started #startupStatus{display:none}
 <link rel="stylesheet" href="./assets/site.css?v=46" media="print" fetchpriority="high"
   onload="this.media='all';document.documentElement.classList.add('styled')"
   onerror="this.onerror=null;this.href+='&amp;retry=1'">
-<!-- startup-modules -->
-<script>
-// Start the small preview while the rest of the application is still downloading.
-window.touxianBoot=import('./assets/reader.js?v=33')
-  .then(({fetchWithRetry})=>fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true}))
-  .then(r=>r.data).catch(()=>null);
-</script>
 </head>
 <body>
 <div id="startupStatus" role="status">
   <b>偷闲獭</b><span id="startupMessage">正在打开书库…</span>
   <noscript>需要启用 JavaScript 才能使用书库。</noscript>
-  <button type="button" hidden onclick="location.reload()">重新加载</button>
+  <button type="button" hidden onclick="const url=new URL(location.href);url.searchParams.set('refresh',Date.now());location.replace(url)">重新加载</button>
 </div>
 <script>
 setTimeout(()=>{
@@ -490,7 +483,11 @@ if(isColdDetailStart){
   el('bookDetailView').hidden=false;
   initialShardPromise=loadBookShard(initialBookParam,'',{timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2}).catch(e=>({_err:e}));
 }
-const initialBootPromise=window.touxianBoot||Promise.resolve(null);
+const initialBootPromise=fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true})
+  .then(({data,buf})=>{
+    if(data?.subVers?.core)void writeCachedData('./data/boot.json.gz',buf,data.subVers.core);
+    return data;
+  }).catch(()=>null);
 let previewTrendVer='';
 const currentTrends=()=>!activeSubVers?.trends||(trendsReady?cachedVers.trends:previewTrendVer)===activeSubVers.trends;
 const cachedSearch=Promise.all([
@@ -3976,7 +3973,7 @@ async function ensureDebutPre({forceNetwork=false}={}){
   });
 }
 
-async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
+async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLocalCore=false}={}){
   const ver=targetVer||'';
   const vOf=key=>{
     const sv=activeSubVers?.[key];
@@ -4091,7 +4088,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   if(trendsFirst&&need('trends'))priority.push(startTrends());
   if(need('hot'))priority.push(startHot());
   // The normal search path reserves the connection for the searchable catalog.
-  if(need('core'))await startCore();
+  if(!keepLocalCore&&need('core'))await startCore();
   const wave1=[...priority];
   if(need('covers')&&source?.separateCovers!==false)wave1.push(startCovers());
   if(need('dates'))wave1.push(startDates());
@@ -4117,26 +4114,45 @@ async function initBackgroundSync(bootP){
     applyStartupData(embedded);
   }
   document.documentElement.classList.add('started');
+  if(document.querySelector('meta[name="touxian-shell"]')&&window.isSecureContext&&'serviceWorker' in navigator){
+    navigator.serviceWorker.register('./sw.js').catch(()=>{});
+  }
   // A slow Cache Storage lookup must not hide the embedded first page.
   let timer;
   await Promise.race([cachedSearch.then(restoreSearch),new Promise(resolve=>{timer=setTimeout(resolve,2000);})]);
   clearTimeout(timer);
   if(isColdDetailStart&&!coreReady)await initialShardPromise;
+  let liveManifest=false;
   const renderStartup=bootP.then(data=>{
     if(!data)return;
+    liveManifest=true;
     if(data.dataVer)activeDataVer=data.dataVer;
     if(data.introChunks)introChunkTotal=Number(data.introChunks);
     applyStartupData(data);
   });
-  await Promise.race([renderStartup,new Promise(resolve=>{timer=setTimeout(resolve,2500);})]);
+  // A complete local catalog stays usable while checking for a newer release.
+  // Never replace it with an old version advertised by a cached document.
+  if(!embedded||coreReady){
+    const local=coreReady?readCachedData('./data/boot.json.gz').then(hit=>{
+      if(!liveManifest&&hit?.data?.subVers?.core===cachedVers.core){
+        activeDataVer=hit.data.dataVer;
+        applyStartupData(hit.data);
+      }
+    }):null;
+    await Promise.race([renderStartup,new Promise(resolve=>{timer=setTimeout(resolve,1000);})]);
+    if(local&&!liveManifest)await Promise.race([local,new Promise(resolve=>setTimeout(resolve,150))]);
+  }
   clearTimeout(timer);
   dataSyncStarted=true;
   const publication=()=>JSON.stringify([activeDataVer,activeSubVers]);
   const startedVer=publication();
-  await syncDatasets(activeDataVer);
+  const keepLocalCore=coreReady&&!liveManifest;
+  await syncDatasets(activeDataVer,{keepLocalCore});
   // A late boot can describe a newer publication than the cached HTML.
   await renderStartup;
-  if(startedVer!==publication())await syncDatasets(activeDataVer);
+  if(startedVer!==publication()||(keepLocalCore&&liveManifest&&cachedVers.core!==verFor('core'))){
+    await syncDatasets(activeDataVer);
+  }
 }
 
 let visibleReaderDay=dayString();
