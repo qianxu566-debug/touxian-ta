@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {claimSlot, finishSlot, pendingPhases, resolveRunSlot} from '../run-health.mjs';
 import {queueHistoricalExits, recordExitAuditResult, summarizeExitAudit} from '../audit-exits.mjs';
-import {captureRun, catalogMovement, summarizeDay} from '../health-audit.mjs';
+import {collectActions, captureRun, catalogMovement, summarizeDay} from '../health-audit.mjs';
 
 const day = '2026-12-15';
 const late = Date.parse(day + 'T14:05:00+08:00');
@@ -72,4 +72,25 @@ test('catalog movement uses actual search IDs and tracks unknown exit reasons', 
   });
   assert.deepEqual(report.searchable,['1','2']);
   assert.deepEqual(report.coverProbe,{tested:3,firstPassDecoded:1,decoded:2,failedDomains:{'example.org':1}});
+});
+
+test('audit reads projected rows from paginated GitHub responses', () => {
+  const updated_at=day+'T01:00:00Z';
+  const run={id:17,event:'schedule',run_attempt:1,created_at:updated_at,updated_at,conclusion:'success'};
+  const gh=(program,args,options)=>{
+    assert.equal(program,'gh');
+    assert.equal(args[0],'api');
+    assert.ok(args.includes('--paginate'));
+    assert.equal(args.includes('--slurp'),false);
+    assert.ok(args.includes('--jq'));
+    assert.ok(options.maxBuffer>1024*1024);
+    if(args[1].includes('workflows/pages.yml')) return JSON.stringify(run)+'\n'+JSON.stringify({...run,id:18})+'\n';
+    if(args[1].includes('/jobs?')) return '{"name":"build","conclusion":"success"}\n{"name":"publish","conclusion":"success"}\n';
+    return '';
+  };
+  const {reports}=collectActions({repo:'owner/example',branch:'main',from:day,gh});
+  assert.deepEqual(reports[day].map(run=>run.publish),['success','success']);
+  assert.throws(()=>collectActions({repo:'owner/example',branch:'main',from:day,gh:()=>{
+    throw Object.assign(Error('response-body'),{code:'ENOBUFS',stdout:'response-body'});
+  }}),{message:'GitHub api failed (ENOBUFS)'});
 });

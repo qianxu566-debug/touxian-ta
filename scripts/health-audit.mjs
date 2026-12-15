@@ -140,12 +140,26 @@ function jobPublication(jobs) {
   return publish.at(-1)?.conclusion || null;
 }
 
-function collectActions({repo, branch, from, dir, gh = execFileSync}) {
+export function collectActions({repo, branch, from, dir, gh = execFileSync}) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw Error('Set GITHUB_REPOSITORY to owner/repo');
-  const call = (args, options = {}) => gh('gh', args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options});
+  const call = args => {
+    try {
+      return gh('gh', args, {encoding:'utf8', stdio:['ignore','pipe','pipe'], maxBuffer:8 * 1024 * 1024});
+    } catch (err) {
+      // Child-process errors attach API response bodies. Keep failures diagnostic without logging those bodies.
+      const status = typeof err.code === 'string' ? err.code : 'exit ' + (err.status ?? 'unknown');
+      const http = /HTTP (\d{3})/.exec(err.stderr || '');
+      throw Error('GitHub ' + args[0] + ' failed (' + (http ? 'HTTP ' + http[1] : status) + ')');
+    }
+  };
+  const fields = {
+    workflow_runs:'{id,event,run_attempt,created_at,conclusion,updated_at}',
+    artifacts:'{id,name,expired,workflow_run:{id:.workflow_run.id}}',
+    jobs:'{name,conclusion}',
+  };
   const api = (endpoint, collection) => {
-    const result = JSON.parse(call(['api', endpoint, '--paginate', '--slurp']));
-    return result.flatMap(page => page[collection]);
+    const result = call(['api',endpoint,'--paginate','--jq','.'+collection+'[] | '+fields[collection]]);
+    return result.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
   };
   const latestAudit = api('repos/' + repo + '/actions/artifacts?name=health-audit-latest&per_page=100', 'artifacts')
     .filter(asset => !asset.expired).sort((a,b) => b.id-a.id)[0];
