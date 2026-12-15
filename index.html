@@ -11,11 +11,41 @@
 <link rel="manifest" href="./manifest.json">
 <link rel="icon" href="./assets/otter.svg?v=41">
 <link rel="apple-touch-icon" href="./assets/icon-192.png?v=32">
-<style>[hidden]{display:none!important}</style>
+<style>
+[hidden]{display:none!important}
+html:not(.styled) body>:not(#startupStatus){display:none!important}
+#startupStatus{position:fixed;inset:0;z-index:99999;display:grid;place-content:center;text-align:center;gap:14px;background:#0f181e;color:#edf4f4;font:15px/1.5 system-ui,sans-serif}
+#startupStatus b{font-size:22px;color:#72d8c4}
+html[data-theme=light] #startupStatus{background:#f9fcfb;color:#17282e}
+html[data-theme=light] #startupStatus b{color:#146f62}
+#startupStatus button{justify-self:center;padding:8px 20px;border:1px solid currentColor;border-radius:20px;background:transparent;color:inherit}
+html.styled.started #startupStatus{display:none}
+</style>
 <script>try{if(localStorage.getItem('touxian-theme')==='light'){document.documentElement.dataset.theme='light';var m=document.getElementById('themeColorMeta');if(m)m.content='#f9fcfb';}}catch(e){}</script>
-<link rel="stylesheet" href="./assets/site.css?v=46">
+<link rel="stylesheet" href="./assets/site.css?v=46" media="print" fetchpriority="high"
+  onload="this.media='all';document.documentElement.classList.add('styled')"
+  onerror="this.onerror=null;this.href+='&amp;retry=1'">
+<!-- startup-modules -->
+<script>
+// Start the small preview while the rest of the application is still downloading.
+window.touxianBoot=import('./assets/reader.js?v=33')
+  .then(({fetchWithRetry})=>fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true}))
+  .then(r=>r.data).catch(()=>null);
+</script>
 </head>
 <body>
+<div id="startupStatus" role="status">
+  <b>偷闲獭</b><span id="startupMessage">正在打开书库…</span>
+  <noscript>需要启用 JavaScript 才能使用书库。</noscript>
+  <button type="button" hidden onclick="location.reload()">重新加载</button>
+</div>
+<script>
+setTimeout(()=>{
+  if(document.documentElement.matches('.styled.started'))return;
+  document.getElementById('startupMessage').textContent='连接较慢，可以继续等候或重新加载';
+  document.querySelector('#startupStatus button').hidden=false;
+},8000);
+</script>
 <header>
   <div class="bar">
     <div class="brand"><img src="./assets/otter.svg?v=41" alt="" width="30" height="30"><span>偷闲獭</span></div>
@@ -268,10 +298,11 @@
 <div id="fattenModal" class="wxModal" hidden role="dialog" aria-modal="true" aria-label="设定养肥目标"></div>
 <div id="blockTagModal" class="wxModal" hidden role="dialog" aria-modal="true" aria-label="选择屏蔽标签"></div>
 
+<script type="application/json" id="firstPage">null</script>
 <script type="module">
 'use strict';
 import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=48';
-import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
+import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
 import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=36';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
@@ -459,43 +490,26 @@ if(isColdDetailStart){
   el('bookDetailView').hidden=false;
   initialShardPromise=loadBookShard(initialBookParam,'',{timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2}).catch(e=>({_err:e}));
 }
-const initialBootPromise=fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true}).then(r=>r.data).catch(()=>null);
-const warmCacheRows=await Promise.all([
+const initialBootPromise=window.touxianBoot||Promise.resolve(null);
+let previewTrendVer='';
+const currentTrends=()=>!activeSubVers?.trends||(trendsReady?cachedVers.trends:previewTrendVer)===activeSubVers.trends;
+const cachedSearch=Promise.all([
   readCachedData('./data/catalog-core.json.gz',{gz:true}),
-  readCachedData('./data/trends.json.gz',{gz:true}),
-  readCachedData('./data/radar.json.gz',{gz:true}),
-  readCachedData('./data/book-dates.json.gz',{gz:true}),
-  readCachedData('./data/hot.json',{gz:false}),
-  readCachedData('./data/catalog-covers.json.gz',{gz:true}),
-  readCachedData('./data/intros-hot.json.gz',{gz:true})
+  readCachedData('./data/hot.json',{gz:false})
 ]);
-const [warmCore,warmTrends,warmRadar,warmDates,warmHot,warmCovers,warmIntrosHot]=warmCacheRows;
-if(warmCovers?.data&&typeof warmCovers.data==='object'){
-  for(const [bid,url] of Object.entries(warmCovers.data)){
-    if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
-  }
-  cachedVers.covers=warmCovers.ver||'';
-}
-if(warmIntrosHot?.data&&typeof warmIntrosHot.data==='object'){
-  for(const [bid,text] of Object.entries(warmIntrosHot.data)){
-    if(typeof text==='string'&&text)introStore.set(String(bid),text);
-  }
-  cachedVers.introsHot=warmIntrosHot.ver||'';
-  introsHotReady=true;
-}
-if(warmCore?.data?.books?.length){
+function restoreSearch([warmCore,warmHot]){
+  if(coreReady||!warmCore?.data?.books?.length)return;
   source=warmCore.data;
   cachedVers.core=warmCore.ver||warmCore.data.dataVer||'';
-  activeDataVer=cachedVers.core;
+  if(!activeDataVer)activeDataVer=cachedVers.core;
   introChunkTotal=Number(warmCore.data.introChunks||0);
   coreReady=catalogReady=true;
-  if(warmTrends?.data?.books){trends=warmTrends.data;cachedVers.trends=warmTrends.ver||'';trendsReady=true;}
-  if(warmRadar?.data?.sweep){radar=warmRadar.data;cachedVers.radar=warmRadar.ver||'';radarReady=true;}
-  if(warmDates?.data){starts=warmDates.data;cachedVers.dates=warmDates.ver||'';datesReady=true;}
-  if(warmHot?.data?.ids){hotOrder=new Map((warmHot.data.ids||[]).map((id,index)=>[String(id),index]));cachedVers.hot=warmHot.ver||'';hotReady=true;}
+  if(!hotReady&&warmHot?.data?.ids){setHotOrder(warmHot.data.ids);cachedVers.hot=warmHot.ver||'';hotReady=true;}
   refreshCategoryIndex();
-  hydrateBooks(source.books||[]);
-  hydrateExtraBooks();
+  hydrateBooks(source.books);
+  setMetaUpdated(source.updated);
+  el('size').textContent=number.format(books.length);
+  refreshViewAfter('all');
 }
 const modes={
   search:['搜作品','按题材、字数、开书时长和近期涨幅自由找书，收录全部 ≥8,000 在读作品。'],
@@ -1331,7 +1345,7 @@ function knownCardPreview(book){
 function dailyCardStatus(b,t){
   if(b._debutLatestDate && activeSubVers?.debutPool && cachedVers.debutPool!==activeSubVers.debutPool)
     return failedTasks.has('debutPool')?'failed':'loading';
-  if(!b._debutLatestDate && activeSubVers?.trends && cachedVers.trends!==activeSubVers.trends && trendsReady)
+  if(!b._debutLatestDate && !currentTrends())
     return failedTasks.has('trends')?'failed':'loading';
   if(t || trendsReady)return 'ready';
   return failedTasks.has('trends')?'failed':'loading';
@@ -1987,7 +2001,7 @@ function renderPage(opts={}){
     }else if(!bootData&&!books.length){
       el('count').textContent='正在读取首批书目…';
     }else if(isDefaultUnfilteredSearch()){
-      el('count').innerHTML=fmtTotal(bootData?.stats?.totalBooks||results.length)+'<span class="syncBadge">热门先显 · 同步中</span>';
+      el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge">热门可看 · 正在加载全库</span>';
     }else{
       el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge">全库检索中</span>';
     }
@@ -2607,7 +2621,7 @@ function resolveDetailBook(id){
   return merged;
 }
 function resolveDetailTrend(id,merged){
-  const freshTrends=!activeSubVers?.trends||!trendsReady||cachedVers.trends===activeSubVers.trends;
+  const freshTrends=currentTrends();
   const storedTrend=getTrend(trends,id);
   const liveT=!freshTrends&&storedTrend?{...storedTrend,state:null}:storedTrend;
   if(liveT&&Array.isArray(liveT.series)&&liveT.series.length){
@@ -3883,7 +3897,10 @@ function applyStartupData(data){
       if(Array.isArray(b._tRaw))bootTrendsBooks[bid]=b._tRaw;
     }
     if(!datesReady)starts=bootStarts;
-    if(!trendsReady)trends={latestDate:data.latestDate||null,prevDate:data.prevDate||null,dates:data.dates||[],stats:data.stats||{},books:bootTrendsBooks};
+    if(!trendsReady){
+      previewTrendVer=data.subVers?.trends||'';
+      trends={latestDate:data.latestDate||null,prevDate:data.prevDate||null,dates:data.dates||[],stats:data.stats||{},books:bootTrendsBooks};
+    }
     if(!hotReady)setHotOrder(data.books.map(b=>b.id));
     source={updated:data.updated,coverage:data.coverage||[],books:data.books};
     refreshCategoryIndex();
@@ -3970,8 +3987,12 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
   const startCore=()=>runSyncTask('core',async()=>{
     let data, usedVer=vOf('core');
     try{
-      const res=await fetchCached('./data/catalog-core.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:usedVer,forceNetwork:onlyFailed});
+      const path='./data/catalog-core.json.gz';
+      const res=await fetchWithRetry(path,{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:usedVer});
       data=res.data;usedVer=usedVer||data?.dataVer||'';
+      if(!data?.books?.length)throw Error('EMPTY_CATALOG');
+      // The cache was already checked during startup. Do not wait on storage to paint.
+      void writeCachedData(path,res.buf,usedVer);
     }catch(e){
       if(e?.status===404){
         const fb=await fetchWithRetry('./catalog.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:120000,retries:1,ver:usedVer});
@@ -4060,21 +4081,27 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
     if(touched&&filters().raw)applyFilters({keepPage:true,preserveIfSame:true});
   });
 
-  const wave1=[], queued=new Set();
-  if((mode==='sweep'||mode==='debut'||priorityMode==='radar')&&need('radar')){wave1.push(startRadar());queued.add('radar');}
-  if(need('core')){wave1.push(startCore());queued.add('core');}
-  if(need('covers')&&(!coreReady||source?.separateCovers!==false)){wave1.push(startCovers());queued.add('covers');}
-  if(need('hot')){wave1.push(startHot());queued.add('hot');}
-  if(need('dates')){wave1.push(startDates());queued.add('dates');}
-  if(need('trends')){wave1.push(startTrends());queued.add('trends');}
-  if(wave1.length)await Promise.allSettled(wave1);
+  // Give explicit navigation priority without starting a second background queue.
+  if(priorityMode==='radar')return need('radar')?startRadar():undefined;
+  if(priorityMode==='trends')return need('trends')?startTrends():undefined;
+  const radarFirst=mode==='sweep'||mode==='debut';
+  const trendsFirst=mode==='rank'&&mold===8;
+  const priority=[];
+  if(radarFirst&&need('radar'))priority.push(startRadar());
+  if(trendsFirst&&need('trends'))priority.push(startTrends());
+  if(need('hot'))priority.push(startHot());
+  // The normal search path reserves the connection for the searchable catalog.
+  if(need('core'))await startCore();
+  const wave1=[...priority];
+  if(need('covers')&&source?.separateCovers!==false)wave1.push(startCovers());
+  if(need('dates'))wave1.push(startDates());
+  if(!trendsFirst&&need('trends'))wave1.push(startTrends());
+  await Promise.allSettled(wave1);
 
   const wave2=[];
-  if(!queued.has('trends')&&need('trends'))wave2.push(startTrends());
-  if(!queued.has('radar')&&need('radar'))wave2.push(startRadar());
-  if(!queued.has('covers')&&need('covers')&&coreReady&&source?.separateCovers!==false)wave2.push(startCovers());
+  if(!radarFirst&&need('radar'))wave2.push(startRadar());
   if(onlyFailed?failedTasks.has('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))wave2.push(startIntrosHot());
-  if(wave2.length)await Promise.allSettled(wave2);
+  await Promise.allSettled(wave2);
   if(mode==='debut'){
     if(onlyFailed?failedTasks.has('debutPool'):need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});
     if(debutScope==='with_pre'&&(onlyFailed?failedTasks.has('debutPre'):need('debutPre')))void ensureDebutPre({forceNetwork:onlyFailed});
@@ -4082,26 +4109,34 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode=''}={}){
 }
 
 async function initBackgroundSync(bootP){
+  let embedded;
+  try{embedded=JSON.parse(el('firstPage').textContent);}catch{}
+  if(embedded){
+    activeDataVer=embedded.dataVer;
+    introChunkTotal=embedded.introChunks;
+    applyStartupData(embedded);
+  }
+  document.documentElement.classList.add('started');
+  // A slow Cache Storage lookup must not hide the embedded first page.
+  let timer;
+  await Promise.race([cachedSearch.then(restoreSearch),new Promise(resolve=>{timer=setTimeout(resolve,2000);})]);
+  clearTimeout(timer);
   if(isColdDetailStart&&!coreReady)await initialShardPromise;
-  const cachedCatalog=coreReady;
   const renderStartup=bootP.then(data=>{
-    if(data&&(cachedCatalog||!coreReady)){
-      if(data.dataVer)activeDataVer=data.dataVer;
-      if(data.subVers&&typeof data.subVers==='object')activeSubVers=data.subVers;
-      if(data.introChunks)introChunkTotal=Number(data.introChunks);
-    }
+    if(!data)return;
+    if(data.dataVer)activeDataVer=data.dataVer;
+    if(data.introChunks)introChunkTotal=Number(data.introChunks);
     applyStartupData(data);
   });
-  if(cachedCatalog){
-    await renderStartup;
-  }else{
-    let startupTimer;
-    const startupBudget=new Promise(resolve=>{startupTimer=setTimeout(resolve,2500);});
-    await Promise.race([renderStartup,startupBudget]);
-    clearTimeout(startupTimer);
-  }
+  await Promise.race([renderStartup,new Promise(resolve=>{timer=setTimeout(resolve,2500);})]);
+  clearTimeout(timer);
   dataSyncStarted=true;
+  const publication=()=>JSON.stringify([activeDataVer,activeSubVers]);
+  const startedVer=publication();
   await syncDatasets(activeDataVer);
+  // A late boot can describe a newer publication than the cached HTML.
+  await renderStartup;
+  if(startedVer!==publication())await syncDatasets(activeDataVer);
 }
 
 let visibleReaderDay=dayString();
