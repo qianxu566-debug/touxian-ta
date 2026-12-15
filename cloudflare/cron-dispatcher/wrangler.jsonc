@@ -3,6 +3,7 @@
   "main": "src/index.mjs",
   "compatibility_date": "2026-12-05",
   "workers_dev": false,
+  "preview_urls": false,
   "observability": {
     "enabled": true,
     "traces": {
@@ -19,6 +20,7 @@
   "vars": {
     "GITHUB_OWNER": "qianxu566-debug",
     "GITHUB_REPO": "touxian-ta",
-    "GITHUB_REF": "main"
+    "GITHUB_REF": "main",
+    "SCHEDULE_METADATA": "true"
   }
 }
