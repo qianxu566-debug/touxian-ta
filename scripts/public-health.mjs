@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {plannedSlots} from './run-health.mjs';
+import {verifiedCoverProbe} from './health-audit.mjs';
 
 const taskNames = {
   daily: '全库日更', deep: '每周深度扫描', refresh: '榜单和封面刷新',
@@ -97,7 +98,14 @@ export function publicHealth(audit, runId = process.env.GITHUB_RUN_ID) {
 }
 
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
-  const [, , input, output] = process.argv;
+  const [, , input, output, probeFile] = process.argv;
   const report = publicHealth(JSON.parse(fs.readFileSync(input, 'utf8')));
+  if (probeFile && fs.existsSync(probeFile)) {
+    const probe = verifiedCoverProbe(JSON.parse(fs.readFileSync(probeFile, 'utf8')));
+    if (probe) report.probe = {
+      measuredAt:new Date(probe.measuredAt).toISOString(),
+      tested:probe.tested, decoded:probe.decoded, status:probe.status,
+    };
+  }
   fs.writeFileSync(output, JSON.stringify(report) + '\n');
 }

@@ -48,6 +48,11 @@ footer{margin-top:20px}
     <p id="reader"></p>
     <p id="action"></p>
   </section>
+  <section>
+    <header><h2>封面抽测</h2><span id="quality" class="pill">等待结果</span></header>
+    <p id="probe">正在读取巡检结果…</p>
+    <small>巡检浏览器直接加载原图，手机上的备用图片可能仍可用。</small>
+  </section>
   <header><h2>每日巡检</h2><small>计划每天 08:30 检查前一天</small></header>
   <p><small id="stamp">正在读取最近的日报…</small></p>
   <p id="notice" role="status" hidden></p>
@@ -110,6 +115,12 @@ function add(parent, tag, text, style){
 }
 function render(report, local){
   const latest = report.days[0].day;
+  const probe = report.probe;
+  const isToday = probe && time(probe.measuredAt).slice(0,10) === today;
+  el('quality').className = 'pill ' + (isToday ? probe.status === 'passed' ? 'complete' : 'failed' : '');
+  el('quality').textContent = isToday ? probe.status === 'passed' ? '达标' : '有异常' : '今天待核实';
+  el('probe').textContent = probe ? time(probe.measuredAt) + ' · 抽测 ' + count(probe.tested) +
+    ' 张，成功 ' + count(probe.decoded) + ' 张，失败 ' + count(probe.tested - probe.decoded) + ' 张。' : '本次暂无可核实的抽测结果。';
   el('stamp').textContent = '生成于 ' + time(report.generatedAt) + (local ? ' · 随网站发布的副本' : '');
   const late = latest < yesterday && minute >= 510;
   const warnings = [];
@@ -160,7 +171,11 @@ get(remote).then(data => {
   fresh = data;
   showLatest();
 }).catch(() => {
-  if (!saved) el('stamp').textContent = '日报暂时无法读取，请稍后刷新。';
+  if (!saved) {
+    el('stamp').textContent = '日报暂时无法读取，请稍后刷新。';
+    el('quality').textContent = '未知';
+    el('probe').textContent = '暂时无法确认抽测结果。';
+  }
 });
 </script>
 </html>

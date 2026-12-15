@@ -30,8 +30,8 @@ jobs:
             study-summary.json
           retention-days: 16
   public-report:
-    needs: audit
-    if: github.ref == 'refs/heads/main' && needs.audit.result == 'success'
+    needs: [audit, cover-probe]
+    if: always() && !cancelled() && github.ref == 'refs/heads/main' && needs.audit.result == 'success'
     permissions:
       contents: write
       actions: read
@@ -48,9 +48,14 @@ jobs:
         with:
           name: health-audit-latest
           path: audit-output
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: cover-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: audit-output
       - name: 更新中文运行日报
         run: |
-          node scripts/public-health.mjs audit-output/audit.json data/status.json
+          node scripts/public-health.mjs audit-output/audit.json data/status.json audit-output/cover-probe.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- data/status.json
