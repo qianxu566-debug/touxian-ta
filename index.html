@@ -270,10 +270,10 @@
 
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=47';
+import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=48';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
-import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=35';
+import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=36';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
 import {accountHost} from './assets/account-client.js?v=42';
 import {createAccountController} from './assets/account-controller.js?v=42';
@@ -428,8 +428,7 @@ function hydrateExtraBooks(){
 const lookupBook=id=>byBook.get(String(id))||debutPoolById.get(String(id))||debutPreById.get(String(id))||extraById.get(String(id))||((!coreReady||!radarReady)&&startupBooks.get(String(id)))||null;
 function trendsForBook(b,id){
   const bid=String(id||b?.id||'');
-  if(trends?.books?.[bid])return trends;
-  const src=b?._t?b:debutPoolById.get(bid);
+  const src=b?._debutDates?.length?b:(!trends?.books?.[bid]?debutPoolById.get(bid):null);
   if(src?._t&&src._debutDates?.length){
     return {
       latestDate:src._debutLatestDate||debutPool?.latestDate||trends.latestDate||null,
@@ -438,6 +437,17 @@ function trendsForBook(b,id){
     };
   }
   return trends;
+}
+function renderCardTrend(card,range){
+  const bid=card.dataset.id;
+  const book=results.find(row=>String(row.id)===bid)||lookupBook(bid);
+  const payload=trendsForBook(book,bid);
+  const trend=getTrend(payload,bid);
+  const fresh=dailyCardStatus(book||{},trend)==='ready'&&(mode!=='rank'||rankDay?.date===payload.latestDate);
+  const readers=fresh&&card.dataset.readers?Number(card.dataset.readers):null;
+  const box=card.querySelector('.trendBox');
+  box.innerHTML=renderTrendPanel(payload,bid,range,{readers});
+  bindTrendChart(box);
 }
 
 const initParams=new URLSearchParams(location.search);
@@ -589,6 +599,13 @@ function pool(){
   if(mode==='sweep')return sweepBooks;
   if(mode==='debut')return debutBooks;
   return books;
+}
+function currentSweepGain(book, fallback){
+  if(sweepWin!==1)return fallback;
+  const trend=book._t||getTrend(trends,book.id);
+  const readers=Number.isFinite(trend?.readers)?trend.readers:book.readers;
+  return dailyCardStatus(book,trend)==='ready'
+    ?visibleDailyTrend(trend,{date:book._debutLatestDate||trends.latestDate,readers})?.d1:null;
 }
 function rebuildSweep(){
   const next=[];
@@ -1114,7 +1131,7 @@ function queryBooks(f){
     if(mode==='sweep'){
       const ev=evaluateSweepBook(radar,b.id,{winDays:sweepWin,depth:sweepDepth,scope:sweepScope,rankKind:sweepKind,channel,category});
       if(!ev)return false;
-      b._sweep=ev;
+      b._sweep={...ev,gain:currentSweepGain(b,ev.gain)};
     }
     if(trendFilter&&mode!=='rank'){
       const st=b._sweep?.trendState||radar?.sweep?.[b.id]?.[6]||classifyTrend(b._t||getTrend(trends,b.id));
@@ -1312,6 +1329,8 @@ function knownCardPreview(book){
   return knownCardIntro(book)||book?.introPreview||cardIntroPreviews.get(bid)||sb?.introPreview||sb?.intro||'';
 }
 function dailyCardStatus(b,t){
+  if(b._debutLatestDate && activeSubVers?.debutPool && cachedVers.debutPool!==activeSubVers.debutPool)
+    return failedTasks.has('debutPool')?'failed':'loading';
   if(!b._debutLatestDate && activeSubVers?.trends && cachedVers.trends!==activeSubVers.trends && trendsReady)
     return failedTasks.has('trends')?'failed':'loading';
   if(t || trendsReady)return 'ready';
@@ -1320,7 +1339,7 @@ function dailyCardStatus(b,t){
 function bookSig(b){
   const t=b._t||getTrend(trends,b.id);
   const rv=mode==='rank'&&Number.isFinite(b.readers)?b.readers:(Number.isFinite(t?.readers)?t.readers:b.readers);
-  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.state||'',b._debutLatestDate||trends.latestDate,dayString(),dailyCardStatus(b,t),t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
+  return [b.id,b.title?1:0,knownCardPreview(b)?1:0,coverSource(b)?1:0,rv??'',b.score??'',t?.d1??'',t?.p1??'',t?.state||'',mode==='rank'?rankDay?.date:'',b._debutLatestDate||trends.latestDate,dayString(),dailyCardStatus(b,t),t?.dw1??'',(radar?.badges?.[b.id]?.length||b._badges?.length||0),b._sweep?b._sweep.daysOnRank:0,b._sweep?.gain??'',b._debut?b._debut.dayNum:0,hasBook(b.id)?1:0].join('|');
 }
 function bookCard(b,index){
   const pos=b.positions?.[category]??(b.positions?Math.min(...Object.values(b.positions)):null);
@@ -1356,7 +1375,8 @@ function bookCard(b,index){
     }
   }else{
     const state=dailyCardStatus(b,t);
-    const label=dailyLabel(state==='ready'&&effTrendRefDate===dayString()?t:null);
+    const label=dailyLabel(state==='ready'&&(mode!=='rank'||rankDay?.date===effTrendRefDate)
+      ?visibleDailyTrend(t,{date:effTrendRefDate,readers:readersVal}):null);
     deltaHtml=state==='failed'
       ?'<button type="button" class="deltaPill flat" data-retry-sync="1">趋势加载失败 · 重试</button>'
       :label.text?'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+esc(label.text)+'</span>':'';
@@ -1409,7 +1429,7 @@ function bookCard(b,index){
   const denseScoreHtml=scoreVal!==null?'<span class="denseScore '+sCls+'" title="'+esc(sTip)+'">· ★ '+scoreVal.toFixed(1)+(cntStr?'<em class="scoreCnt"> '+esc(cntStr)+'</em>':'')+'</span>':'';
   const specRowHtml=(scoreSpecHtml||specItems)?'<div class="spec">'+scoreSpecHtml+(scoreSpecHtml&&specItems?'<span class="specSep" aria-hidden="true"></span>':'')+(specItems?'<span class="specMeta">'+specItems+'</span>':'')+'</div>':'';
   const intro=knownCardPreview(b);
-  return '<article class="book" data-id="'+esc(b.id)+'" data-sig="'+esc(sig)+'">'+denseIdx
+  return '<article class="book" data-id="'+esc(b.id)+'" data-sig="'+esc(sig)+'" data-readers="'+esc(readersVal??'')+'">'+denseIdx
     +'<div class="lead"><div class="leadMain"><h3>'+title+'</h3>'
     +'<div class="bookmeta">'+(primaryLinks||'分类待核')+'<span>· '+esc(b.author)+'</span>'+denseScoreHtml+'</div>'
     +specRowHtml
@@ -1868,10 +1888,7 @@ listing.addEventListener('click',e=>{
   }
   const rangeBtn=e.target.closest('.tmCell[data-range]');
   if(rangeBtn){
-    const box=card.querySelector('.trendBox');
-    const bid=card.dataset.id;
-    box.innerHTML=renderTrendPanel(trendsForBook(lookupBook(bid),bid),bid,Number(rangeBtn.dataset.range));
-    bindTrendChart(box);
+    renderCardTrend(card,Number(rangeBtn.dataset.range));
     return;
   }
   const appA=e.target.closest('.readApp');
@@ -1888,11 +1905,7 @@ listing.addEventListener('click',e=>{
     card.classList.toggle('trendOpen',willOpen);
     button.setAttribute('aria-expanded',String(willOpen));
     button.textContent=willOpen?'收起 ▴':'走势 ▾';
-    if(willOpen){
-      const bid=card.dataset.id;
-      box.innerHTML=renderTrendPanel(trendsForBook(lookupBook(bid),bid),bid,7);
-      bindTrendChart(box);
-    }
+    if(willOpen)renderCardTrend(card,7);
     return;
   }
   if(listing.classList.contains('dense')&&!e.target.closest('a,button,input,.trendBox')){
@@ -2594,7 +2607,9 @@ function resolveDetailBook(id){
   return merged;
 }
 function resolveDetailTrend(id,merged){
-  const liveT=getTrend(trends,id);
+  const freshTrends=!activeSubVers?.trends||!trendsReady||cachedVers.trends===activeSubVers.trends;
+  const storedTrend=getTrend(trends,id);
+  const liveT=!freshTrends&&storedTrend?{...storedTrend,state:null}:storedTrend;
   if(liveT&&Array.isArray(liveT.series)&&liveT.series.length){
     return {trendObj:liveT,trendsPayload:trends};
   }
@@ -2603,16 +2618,16 @@ function resolveDetailTrend(id,merged){
   if(Array.isArray(raw)){
     const shardDates=Array.isArray(shard.td)&&shard.td.length?shard.td:(shardMeta.dates.length?shardMeta.dates:(trends.dates||[]));
     return {
-      trendObj:{state:raw[9],readers:raw[0],d1:raw[1],p1:raw[2],d7:raw[3],p7:raw[4],d30:raw[5],p30:raw[6],dw1:raw[7],series:Array.isArray(raw[8])?raw[8]:[]},
-      trendsPayload:{latestDate:shardDates[shardDates.length-1]||shardMeta.latestDate||trends.latestDate||null,dates:shardDates}
+      trendObj:{state:(!activeDataVer||activeDataVer===shard._dataVer)?raw[9]:null,readers:raw[0],d1:raw[1],p1:raw[2],d7:raw[3],p7:raw[4],d30:raw[5],p30:raw[6],dw1:raw[7],series:Array.isArray(raw[8])?raw[8]:[]},
+      trendsPayload:{latestDate:shard.tDate||shard._trendDate||null,dates:shardDates}
     };
   }
   const dpT=merged?._t||debutPoolById.get(String(id||''))?._t;
   const dpDates=merged?._debutDates||debutPool?.dates||[];
   if(dpT&&dpDates.length){
     return {
-      trendObj:dpT,
-      trendsPayload:{latestDate:debutPool?.latestDate||dpDates[dpDates.length-1]||trends.latestDate||null,dates:dpDates}
+      trendObj:activeSubVers?.debutPool&&cachedVers.debutPool!==activeSubVers.debutPool?{...dpT,state:null}:dpT,
+      trendsPayload:{latestDate:merged?._debutLatestDate||debutPool?.latestDate||dpDates[dpDates.length-1]||trends.latestDate||null,dates:dpDates}
     };
   }
   if(liveT)return {trendObj:liveT,trendsPayload:trends};
@@ -2689,7 +2704,7 @@ function ingestShardPayload(payload){
   for(const [id,item] of Object.entries(payload.books||{})){
     if(!item||typeof item!=='object')continue;
     const sid=String(item.id||id);
-    shardByBook.set(sid,item);
+    shardByBook.set(sid,{...item,_dataVer:payload.v,_trendDate:payload.d});
     if(item.intro&&!introStore.has(sid))introStore.set(sid,item.intro);
   }
 }
@@ -4088,6 +4103,19 @@ async function initBackgroundSync(bootP){
   dataSyncStarted=true;
   await syncDatasets(activeDataVer);
 }
+
+let visibleReaderDay=dayString();
+function refreshReaderDay(){
+  const today=dayString();
+  if(today===visibleReaderDay)return;
+  visibleReaderDay=today;
+  refreshViewAfter('all');
+}
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden)refreshReaderDay();
+});
+window.addEventListener('pageshow',refreshReaderDay);
+window.setInterval(()=>{if(!document.hidden)refreshReaderDay();},60_000);
 
 bindAccountPanel(el('mySubView'),accountController);
 setShelfIdentityResolver(accountController.beforeShelfOperation);

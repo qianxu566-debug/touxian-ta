@@ -1,5 +1,5 @@
 import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=33';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap } from './daily.js?v=47';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap, visibleDailyTrend, matchesDailyPoints } from './daily.js?v=48';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -372,7 +372,7 @@ export function bindWordBarChart(container) {
   }
 }
 
-export function renderDailyDetailTable(series, wordSeries, dates = [], rangeDays = 7) {
+export function renderDailyDetailTable(series, wordSeries, dates = [], rangeDays = 7, daily = null) {
   const rPts = Array.isArray(series) ? series.filter((p) => Array.isArray(p) && dates[p[0]] && Number.isFinite(p[1])) : [];
   const wPts = Array.isArray(wordSeries) ? wordSeries.filter((p) => Array.isArray(p) && dates[p[0]] && Number.isFinite(p[1])) : [];
   if (!rPts.length && !wPts.length) return '';
@@ -419,21 +419,17 @@ export function renderDailyDetailTable(series, wordSeries, dates = [], rangeDays
       continue;
     }
 
-    let rDeltaTxt = '首次';
+    let rDeltaTxt = '';
     let rDeltaCls = 'flat';
     if (rCur) {
-      if (prevR) {
-        const rg = calendarDayGap(prevR.date, dStr, prevR.idx, rCur.idx);
-        const rd = rCur.val - prevR.val;
-        rDeltaCls = deltaClass(rd);
-        const sign = rd > 0 ? '+' : rd < 0 ? '-' : '';
-        const num = rd === 0 ? '0' : `${sign}${nf.format(Math.abs(rd))}`;
-        rDeltaTxt = rg > 1 ? `跨${rg}日 ${num}` : num;
+      if (prevR && matchesDailyPoints(daily, dStr, rCur.val, prevR.date, prevR.val)) {
+        rDeltaCls = deltaClass(daily.d1);
+        const sign = daily.d1 > 0 ? '+' : daily.d1 < 0 ? '-' : '';
+        rDeltaTxt = sign + nf.format(Math.abs(daily.d1));
       }
       prevR = { date: dStr, idx: rCur.idx, val: rCur.val };
     } else {
       gapCount++;
-      rDeltaTxt = '缺测';
     }
 
     let wDeltaTxt = '—';
@@ -572,7 +568,8 @@ export function renderDetailMarkup(ctx) {
   const readersVal = Number.isFinite(trendObj?.readers) ? trendObj.readers : book.readers;
   const scoreVal = Number.isFinite(book.score) && book.score > 0 ? book.score : null;
   const scoreCntStr = fmtScoreCnt(book.scoreCount);
-  const m1 = trendObj ? windowMetric(trendObj, 1, trendsPayload?.dates) : { d: null };
+  const daily = visibleDailyTrend(trendObj, { date: trendsPayload?.latestDate, readers: readersVal });
+  const m1 = windowMetric(daily, 1, trendsPayload?.dates);
   const m7 = trendObj ? windowMetric(trendObj, 7, trendsPayload?.dates) : { d: null };
 
   const renderIntroParas = (paras) => paras.map((p, i) => `<p${i === 0 && (p.startsWith('【') || p.includes('｜') || p.includes('|')) ? ' class="blurbHook"' : ''}>${esc(p)}</p>`).join('');
@@ -600,10 +597,10 @@ export function renderDetailMarkup(ctx) {
     : null;
   const activeTrendRange = [1, 7, 30].includes(Number(trendRange)) ? Number(trendRange) : 7;
   const trendPanelHtml = trendDataObj
-    ? renderTrendPanel(trendDataObj, book.id, activeTrendRange)
+    ? renderTrendPanel(trendDataObj, book.id, activeTrendRange, { readers: readersVal })
     : '<div class="trendEmpty">暂无足够历史在读序列，次日采集后将自动生成折线。</div>';
   const wordBarHtml = renderWordBarPanel(wordSeries, trendsPayload?.dates || [], activeTrendRange);
-  const dailyDetailsHtml = renderDailyDetailTable(trendObj?.series || [], wordSeries, trendsPayload?.dates || [], activeTrendRange);
+  const dailyDetailsHtml = renderDailyDetailTable(trendObj?.series || [], wordSeries, trendsPayload?.dates || [], activeTrendRange, daily);
 
   const hasPool = Array.isArray(pool) && pool.length > 0;
   const sameAuthor = (coreReady || (!coreFailed && hasPool))

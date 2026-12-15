@@ -23,7 +23,7 @@ import shutil
 import sys
 import time
 import urllib.parse as urlparse
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 BOARD_NAMES = {3: '巅峰榜', 4: '黑马榜', 5: '热搜榜', 6: '推荐榜'}
@@ -251,6 +251,7 @@ for day_str in kept_rank_dates:
 
     compact_boards = {}
     for mk, bdata in (s.get('boards') or {}).items():
+        sdk_board = str(mk) == '4'
         b_rows = []
         for r in bdata.get('rows') or []:
             bid = str(r.get('id') or '')
@@ -258,14 +259,17 @@ for day_str in kept_rank_dates:
                 b_row = {
                     'id': bid,
                     'pos': r.get('pos'),
-                    'readers': r.get('readers'),
                 }
+                if not sdk_board:
+                    b_row['readers'] = r.get('readers')
                 if r.get('ch'):
                     b_row['ch'] = r['ch']
                 b_rows.append(b_row)
             else:
                 sc_val, sc_cnt = resolve_score(bid, r)
                 b_copy = dict(r)
+                if sdk_board:
+                    b_copy.pop('readers', None)
                 if 'coverUrl' in b_copy:
                     b_copy['coverUrl'] = safe_cover_url(b_copy.get('coverUrl'))
                 if sc_val is not None:
@@ -296,7 +300,7 @@ for day_str in kept_rank_dates:
 day_files = sorted(Path('data/days').glob('????-??-??.json.gz'))[-35:]
 daily_obs = {}  # date_str -> {id: (readers, words_or_None)}
 daily_unavail = {}  # date_str -> set(id)
-from reader_delta import daily_delta
+from reader_delta import daily_delta, debut_daily_delta, is_reader_count
 reader_meta = {}
 daily_targets = {}
 for f in day_files:
@@ -315,12 +319,20 @@ for f in day_files:
         if not isinstance(arr, list) or len(arr) < 2:
             continue
         rc = arr[1]
-        if not isinstance(rc, int) or rc < 0:
+        if not is_reader_count(rc):
             continue
         wn = arr[2] if len(arr) >= 3 and isinstance(arr[2], int) and arr[2] > 0 else None
         parsed[str(bid)] = (rc, wn)
     if parsed:
-        reader_meta[day_str] = (d.get('sourceById') or {}, set(d.get('provisional') or []))
+        start = int(datetime.fromisoformat(f'{day_str}T05:23:00+08:00').timestamp())
+        end = start + (24 * 60 - 5 * 60 - 23) * 60
+        sources = {
+            bid: source for bid, source in (d.get('sourceById') or {}).items()
+            if source != 'detail' or (
+                bid in parsed and type(rows[bid][0]) is int and start <= rows[bid][0] < end
+            )
+        }
+        reader_meta[day_str] = (sources, set(d.get('provisional') or []))
         daily_obs[day_str] = parsed
         daily_unavail[day_str] = unavail_ids
         daily_targets[day_str] = d.get('targetsCount') or len(d.get('targets') or []) or len(parsed)
@@ -341,18 +353,9 @@ if all_obs_dates:
         if streak > 0:
             consec_unavail[bid] = streak
 
-# Choose latestDate: prefer newest day unless it's severely incomplete (<35% of previous day)
-latest_date = None
-if all_obs_dates:
-    newest = all_obs_dates[-1]
-    if len(all_obs_dates) >= 2:
-        prev_day = all_obs_dates[-2]
-        if len(daily_obs[newest]) < len(daily_obs[prev_day]) * 0.35:
-            latest_date = prev_day
-        else:
-            latest_date = newest
-    else:
-        latest_date = newest
+# Publish verified pairs from the newest observation day, including partial runs.
+latest_date = all_obs_dates[-1] if all_obs_dates else None
+build_day_cn = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
 
 quarantined_ids = set()
 newest_detail_day = all_obs_dates[-1] if all_obs_dates else ''
@@ -663,7 +666,7 @@ for d_str in all_rank_dates:
             pos = r.get('pos')
             if not bid or not isinstance(pos, int) or pos <= 0:
                 continue
-            rc = r.get('readers')
+            rc = r.get('readers') if mold != 4 else None
             if isinstance(rc, int) and rc >= 0:
                 rank_readers_by_day[(bid, d_str)] = max(rank_readers_by_day.get((bid, d_str), -1), rc)
             r_ch = r.get('ch')
@@ -876,7 +879,7 @@ for bid, ms_list in milestones_map.items():
 debut_books = {}
 candidate_debut_ids = sorted(set(first_mold1_100.keys()) | set(first_hot_100.keys()) | set(cross10k.keys()) | set(catalog_ids))
 obs_and_rank_dates = sorted(set(all_obs_dates) | set(all_rank_dates))
-ref_today = latest_rank_date or latest_date or CATALOG_BASE_DATE
+ref_today = max(latest_rank_date or '', latest_date or '', CATALOG_BASE_DATE)
 
 for bid in candidate_debut_ids:
     if bid in quarantined_ids:
@@ -1205,7 +1208,7 @@ def eff_readers(book_item):
 
 INTRO_CHUNKS = 4
 BOOK_BUCKETS = 100
-ver_sig = f"{boot_updated}|{latest_date or ''}|{latest_rank_date or ''}|{latest_rank_observed}|{hot_observed}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
+ver_sig = f"reader-delta-2|{boot_updated}|{latest_date or ''}|{latest_rank_date or ''}|{latest_rank_observed}|{hot_observed}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
 data_ver = f"{(latest_date or latest_rank_date or '0')}_{hashlib.sha1(ver_sig.encode('utf-8')).hexdigest()[:8]}"
 
 ordered_slim = sorted(
@@ -1416,16 +1419,14 @@ def compute_debut_metrics(bid, debut_date, obs_map, rad_row, fallback_tr):
         period_gain = None
         daily_avg = None
 
-    d1, d7, dw1 = None, None, None
+    d7, dw1 = None, None
     if sorted_days:
         last_d = sorted_days[-1]
         last_rc, last_wn = obs_map[last_d]
         if len(sorted_days) >= 2:
             prev_d = sorted_days[-2]
-            prev_rc, prev_wn = obs_map[prev_d]
+            _, prev_wn = obs_map[prev_d]
             if (date.fromisoformat(last_d) - date.fromisoformat(prev_d)).days <= 3:
-                if last_rc is not None and prev_rc is not None:
-                    d1 = last_rc - prev_rc
                 if last_wn is not None and prev_wn is not None:
                     dw1 = max(0, last_wn - prev_wn)
         min_7d = str(date.fromisoformat(last_d) - timedelta(days=7))
@@ -1433,7 +1434,7 @@ def compute_debut_metrics(bid, debut_date, obs_map, rad_row, fallback_tr):
         if cands7 and last_rc is not None:
             d7 = last_rc - obs_map[cands7[0]][0]
 
-    return day_num, period_gain, daily_avg, d1, d7, dw1, sorted_days
+    return day_num, period_gain, daily_avg, d7, dw1, sorted_days
 
 
 unified_debut_ids = sorted(
@@ -1524,25 +1525,34 @@ for bid in unified_debut_ids:
     intro_prev = intro_preview(full_intro)
 
     obs_map = {}
+    obs_sources = {}
+    pending_days = set()
     for d_s in all_obs_dates:
         if bid in daily_obs[d_s]:
             obs_map[d_s] = daily_obs[d_s][bid]
+            main_sources, main_pending = reader_meta[d_s]
+            obs_sources[d_s] = main_sources.get(bid)
+            if bid in main_pending:
+                pending_days.add(d_s)
     for (r_bid, r_d), r_rc in rank_readers_by_day.items():
         if r_bid == bid and r_d not in obs_map:
             obs_map[r_d] = (r_rc, None)
+    hist_sources = (dp_e or {}).get('histSource')
+    if not isinstance(hist_sources, dict):
+        hist_sources = {}
     if dp_e and isinstance(dp_e.get('hist'), dict):
         for h_d, h_arr in dp_e['hist'].items():
-            if isinstance(h_arr, list) and len(h_arr) >= 1 and isinstance(h_arr[0], int):
+            if isinstance(h_arr, list) and h_arr and is_reader_count(h_arr[0]):
                 h_wn = h_arr[1] if len(h_arr) >= 2 and isinstance(h_arr[1], int) and h_arr[1] > 0 else None
                 obs_map[h_d] = (h_arr[0], h_wn)
+                obs_sources[h_d] = hist_sources.get(h_d)
 
     tr = trends_books.get(bid)
-    day_num, period_gain, daily_avg, d1, d7, dw1, sorted_obs_days = compute_debut_metrics(
+    day_num, period_gain, daily_avg, d7, dw1, sorted_obs_days = compute_debut_metrics(
         bid, debut_date, obs_map, rad_r, tr
     )
+    d1, p1, day_state = debut_daily_delta(obs_map, obs_sources, pending_days, debut_latest_date)
     if tr:
-        if d1 is None and tr[1] is not None:
-            d1 = tr[1]
         if d7 is None and tr[3] is not None:
             d7 = tr[3]
         if dw1 is None and tr[7] is not None:
@@ -1630,6 +1640,7 @@ for bid in unified_debut_ids:
         'score': sc_val,
         'scoreCount': sc_cnt if sc_cnt > 0 else None,
         'd1': d1,
+        'dayState': day_state,
         'd7': d7,
         'dw1': dw1,
         'obsDays': recent_obs_days,
@@ -1656,6 +1667,9 @@ for bid in unified_debut_ids:
             'obsDays': recent_obs_days,
             'obsMap': obs_map,
             'd1': d1,
+            'p1': p1,
+            'dayState': day_state,
+            'trendDate': debut_latest_date,
             'd7': d7,
             'dw1': dw1,
         }
@@ -1704,6 +1718,7 @@ def encode_dp_rows(items_list):
             it['dw1'],
             s_pts,
             [],
+            it['dayState'],
         ])
     return rows_out
 
@@ -1942,7 +1957,11 @@ for bid_s, dex in sorted(debut_shard_extra.items()):
             w_pts = [[local_idxs[d], dex['obsMap'][d][1]] for d in obs_days if dex['obsMap'][d][1] is not None]
             s_entry['td'] = obs_days
         if o_pts:
-            s_entry['t'] = [dex.get('readers'), dex.get('d1'), None, dex.get('d7'), None, None, None, dex.get('dw1'), o_pts]
+            s_entry['t'] = [
+                dex.get('readers'), dex.get('d1'), dex.get('p1'), dex.get('d7'), None,
+                None, None, dex.get('dw1'), o_pts, dex.get('dayState'),
+            ]
+            s_entry['tDate'] = dex.get('trendDate')
         if w_pts:
             s_entry['w'] = w_pts
     b_bucket = bucket_maps[book_bucket_id(bid_s)]
@@ -2210,6 +2229,10 @@ boot_payload = {
         'validCovers': valid_covers,
         'observed': trends_payload['stats']['observed'],
         'paired1': paired1,
+        'readerDeltaVisible': sum(
+            1 for book in ge8k_books
+            if book['id'] in trends_books and trends_books[book['id']][9] == 'detail_pair'
+        ) if latest_date == build_day_cn else 0,
         'paired7': paired7,
         'paired30': paired30,
         'wordsPaired1': words_paired1,

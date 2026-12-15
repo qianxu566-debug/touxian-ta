@@ -36,6 +36,62 @@ const root=path.resolve(__dirname,'../..');
     assert.deepEqual(result.map(x=>x[2]),[null,null,null,null,null,null,0,10,-20]);
    }
   }
-  console.log('mobileDelta lateData oldFormat passed');
+  const contextChecks=await page.evaluate(async()=>{
+   const {decodeDebutPool,dailyLabel,renderTrendPanel,visibleDailyTrend}=await import('/assets/daily.js');
+   const {dayString}=await import('/assets/reader.js?v=33');
+   const {renderDailyDetailTable}=await import('/assets/detail.js');
+   const today=dayString();
+   const yesterday=dayString(Date.now()-86400000);
+   const row=(state,readers=100,d1=10)=>{
+    const r=Array(28).fill(null);
+    Object.assign(r,{0:'123',1:'Test',5:[],7:readers,22:d1,23:25,24:200,25:[[0,readers-d1],[1,readers]],27:state});
+    return r;
+   };
+   const makeBook=(r,date=today)=>decodeDebutPool({latestDate:date,dates:[yesterday,today],books:[r]}).books[0];
+   const label=(b,readers=b.readers)=>dailyLabel(visibleDailyTrend(b._t,{date:b._debutLatestDate,readers})).text;
+   const verified=makeBook(row('detail_pair'));
+   const legacy=makeBook(row(undefined));
+   const zeroBase=makeBook(row('detail_pair',100,100));
+   const pending=makeBook(row('pending',100,0));
+   const stale=makeBook(row('detail_pair'),yesterday);
+   const dates=[yesterday,today];
+   const payload={latestDate:today,dates,books:{123:[100,10,11.11,25,33.33,null,null,200,verified._t.series,'detail_pair']}};
+   const panelNode=document.createElement('template');
+   panelNode.innerHTML=renderTrendPanel(payload,'123',1,{readers:90});
+   const verifiedPanel=document.createElement('template');
+   verifiedPanel.innerHTML=renderTrendPanel(payload,'123',1,{readers:100});
+   const dailyTable=document.createElement('template');
+   dailyTable.innerHTML=renderDailyDetailTable(verified._t.series,[],dates,7,verified._t);
+   const hiddenTable=document.createElement('template');
+   hiddenTable.innerHTML=renderDailyDetailTable(verified._t.series,[],dates,7,null);
+   const check={
+    verified:label(verified),
+    legacy:label(legacy),
+    legacyWeek:legacy._t.d7,
+    legacyWords:legacy._t.dw1,
+    zeroBase:label(zeroBase),
+    pending:label(pending),
+    stale:label(stale),
+    mismatch:label(verified,90),
+    trendPanelMismatch:panelNode.content.querySelector('[data-range="1"]').textContent.includes('+11.1%'),
+    chartVerified:verifiedPanel.content.querySelector('.tcDelta').textContent.includes('+10'),
+    chartMismatch:panelNode.content.querySelector('.tcDelta').textContent,
+    tableVerified:dailyTable.content.querySelector('.ddDelta.up').textContent,
+    tableUnverified:hiddenTable.content.querySelector('.ddDelta.up'),
+   };
+   const now=Date.now;
+   try {
+    Date.now=()=>now()+86400000;
+    check.afterMidnight=label(verified);
+   } finally {
+    Date.now=now;
+   }
+   return check;
+  });
+  assert.deepEqual(contextChecks,{
+   verified:'▲ 10 · +11.1%',legacy:'',legacyWeek:25,legacyWords:200,zeroBase:'▲ 100',
+   pending:'',stale:'',mismatch:'',trendPanelMismatch:false,chartVerified:true,chartMismatch:'',tableVerified:'+10',tableUnverified:null,afterMidnight:'',
+  });
+  console.log('mobileDelta lateData oldFormat debutProof date readerMismatch passed');
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -68,6 +68,11 @@ function hasDailyDetailPair(trend) {
   return trend?.state === 'detail_pair' && Number.isFinite(trend.d1);
 }
 
+export function visibleDailyTrend(trend, { date, readers }) {
+  return hasDailyDetailPair(trend) && date === dayString()
+    && Number.isSafeInteger(readers) && trend.readers === readers ? trend : null;
+}
+
 export function dailyLabel(trend) {
   if (!hasDailyDetailPair(trend)) return { kind: 'flat', text: '' };
   const kind = deltaClass(trend.d1);
@@ -307,7 +312,8 @@ export function decodeDebutPool(raw) {
     for (let i = 0; i < triggers.length; i++) {
       if ((trigMask & (1 << i)) !== 0) kinds.push(triggers[i]);
     }
-    const d1 = Number.isFinite(r[22]) ? r[22] : null;
+    const state = r[27];
+    const d1 = state === 'detail_pair' && Number.isFinite(r[22]) ? r[22] : null;
     const d7 = Number.isFinite(r[23]) ? r[23] : null;
     const dw1 = Number.isFinite(r[24]) ? r[24] : null;
     const series = Array.isArray(r[25]) ? r[25] : [];
@@ -336,6 +342,7 @@ export function decodeDebutPool(raw) {
       _wSeries: wordSeries,
       _t: (readers !== null || series.length) ? {
         readers,
+        state,
         d1,
         p1: base1 && base1 > 0 ? (100 * d1) / base1 : null,
         d7,
@@ -512,19 +519,23 @@ export function calendarDayGap(d1, d2, idx1 = 0, idx2 = 1) {
   return Math.max(1, idx2 - idx1);
 }
 
-function fmtDayDelta(delta, pctVal, hasPrev, dayGap = 1) {
-  if (!hasPrev || !Number.isFinite(delta)) {
-    return { text: '首次实测', cls: 'flat' };
-  }
-  const cls = deltaClass(delta);
-  const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
-  const numStr = delta === 0 ? '0' : `${sign}${nf.format(Math.abs(delta))}`;
-  const pctStr = Number.isFinite(pctVal) ? ` (${formatPct(pctVal)})` : '';
-  const prefix = dayGap > 1 ? `跨 ${dayGap} 日净增 ` : '较前日 ';
-  return { text: `${prefix}${numStr}${pctStr}`, cls };
+export function matchesDailyPoints(daily, date, current, previousDate, previous) {
+  return Boolean(daily && date === dayString()
+    && previousDate === shiftDate(date, -1)
+    && Number.isSafeInteger(previous) && current === daily.readers
+    && current - previous === daily.d1);
 }
 
-function buildInteractiveChart(series, dates, rangeDays = 7, bookId = '') {
+function formatChartDailyDelta(daily) {
+  if (!daily) return { text: '', cls: 'flat' };
+  const cls = deltaClass(daily.d1);
+  const sign = daily.d1 > 0 ? '+' : daily.d1 < 0 ? '-' : '';
+  const number = sign + nf.format(Math.abs(daily.d1));
+  const pct = Number.isFinite(daily.p1) ? ` (${formatPct(daily.p1)})` : '';
+  return { text: `较前日 ${number}${pct}`, cls };
+}
+
+function buildInteractiveChart(series, dates, rangeDays = 7, bookId = '', daily = null) {
   if (!Array.isArray(series) || series.length < 2) {
     return '<div class="trendEmpty">已记录 ' + (series?.length || 0) + ' 天数据，满 2 天自动绘制交互走势图。</div>';
   }
@@ -563,14 +574,12 @@ function buildInteractiveChart(series, dates, rangeDays = 7, bookId = '') {
   const pointObjs = pts.map(([idx, val], i) => {
     const prevInWin = i > 0 ? pts[i - 1] : null;
     const prevPt = prevInWin || (startPos > 0 ? series[startPos - 1] : null);
-    const dPrev = prevPt ? val - prevPt[1] : null;
-    const pPrev = prevPt && prevPt[1] > 0 ? (100 * dPrev) / prevPt[1] : null;
-    const dayGap = prevPt ? calendarDayGap(dates[prevPt[0]] || '', dates[idx] || '', prevPt[0], idx) : 1;
-    const winGap = prevInWin ? calendarDayGap(dates[prevInWin[0]] || '', dates[idx] || '', prevInWin[0], idx) : 1;
+    const dateFull = dates[idx] || '';
+    const winGap = prevInWin ? calendarDayGap(dates[prevInWin[0]] || '', dateFull, prevInWin[0], idx) : 1;
     const isGapAfterPrev = Boolean(prevInWin && winGap > 1);
     const gapDays = isGapAfterPrev ? winGap - 1 : 0;
-    const { text: deltaText, cls: deltaCls } = fmtDayDelta(dPrev, pPrev, Boolean(prevPt), dayGap);
-    const dateFull = dates[idx] || '';
+    const comparable = prevPt && matchesDailyPoints(daily, dateFull, val, dates[prevPt[0]], prevPt[1]);
+    const { text: deltaText, cls: deltaCls } = formatChartDailyDelta(comparable ? daily : null);
     const date = dateFull ? dateFull.slice(5) : `#${i + 1}`;
     const xOffset = useCalAxis
       ? (i === 0 ? 0 : calendarDayGap(firstPtDate, dateFull, pts[0][0], idx))
@@ -584,7 +593,6 @@ function buildInteractiveChart(series, dates, rangeDays = 7, bookId = '') {
       dateFull: dateFull || date,
       val,
       valText: fmtReadersDetail(val),
-      hasPrev: Boolean(prevPt),
       isGapAfterPrev,
       gapDays,
       deltaText,
@@ -764,14 +772,15 @@ export function windowMetric(t, rangeDays, dates = null, { requireLatest = false
   return { d: delta, p: pctVal, base, cur, spanDays, note: spanDays < rangeDays ? `（近${spanDays}天）` : '' };
 }
 
-export function renderTrendPanel(trends, id, rangeDays = 7) {
+export function renderTrendPanel(trends, id, rangeDays = 7, { readers } = {}) {
   const t = getTrend(trends, id);
   if (!t) {
     return '<div class="trendEmpty">正在积累该书的每日实测数据，次日采集完成后即可查看变化趋势。</div>';
   }
   const activeRange = [1, 7, 30].includes(Number(rangeDays)) ? Number(rangeDays) : 7;
+  const daily = visibleDailyTrend(t, { date: trends.latestDate, readers: readers === undefined ? t.readers : readers });
   const cols = [
-    { range: 1, label: dayLabel(trends.latestDate), ...windowMetric(t, 1, trends.dates) },
+    { range: 1, label: dayLabel(trends.latestDate), ...windowMetric(daily, 1, trends.dates) },
     { range: 7, label: '近 7 天', ...windowMetric(t, 7, trends.dates) },
     { range: 30, label: '近 30 天', ...windowMetric(t, 30, trends.dates) },
   ];
@@ -788,7 +797,7 @@ export function renderTrendPanel(trends, id, rangeDays = 7) {
     })
     .join('');
 
-  return `<div class="trendMetrics" role="tablist" aria-label="切换走势时间范围">${cells}</div>${buildInteractiveChart(t.series, trends.dates || [], activeRange, id)}`;
+  return `<div class="trendMetrics" role="tablist" aria-label="切换走势时间范围">${cells}</div>${buildInteractiveChart(t.series, trends.dates || [], activeRange, id, daily)}`;
 }
 
 export function bindTrendChart(container) {

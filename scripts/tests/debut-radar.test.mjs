@@ -250,7 +250,9 @@ test('decodeDebutPool, decodeDebutPre, and evaluateDebutBook support new trigger
   assert.equal(b.channel, '男频');
   assert.deepEqual(b.primary, ['都市脑洞']);
   assert.deepEqual(b.tags, ['系统', '神豪']);
-  assert.equal(b._t.d1, 650);
+  assert.equal(b._t.d1, null);
+  rawPool.books[0][27] = 'detail_pair';
+  assert.equal(decodeDebutPool(rawPool).books[0]._t.d1, 650);
   assert.equal(b._t.series.length, 2);
 
   assert.ok(evaluateDebutBook(b, b.id, { winDays: 7, kind: 'w100k', refDate: '2026-12-05' }));
@@ -415,4 +417,53 @@ globalThis.fetch=async(url)=>{
   const bytes = fs.readFileSync(poolFile);
   run();
   assert.deepEqual(fs.readFileSync(poolFile), bytes);
+});
+
+test('D imports verified in-window rows and observes unknown or provisional rows itself', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'debut-proof-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const today = '2026-12-15';
+  const now = Date.parse(today + 'T19:23:00+08:00');
+  const startTs = Date.parse(today + 'T05:23:00+08:00') / 1000;
+  const ids = ['7700000000000000401', '7700000000000000402', '7700000000000000403', '7700000000000000404'];
+  const [verified, unknown, pending, early] = ids;
+  const cover = 'https://p6-novel-sign.byteimg.com/debut.image?x-expires=' + (now / 1000 + 24 * 3600);
+  const poolFile = path.join(dir, 'debut-pool.json.gz');
+  const previous = '2026-12-14';
+  const completed = {status:'complete'};
+  const entries = ids.map(id=>[id,{
+    state:'debut', title:'Fixture', intro:'Preview', ch:'Fixture', tags:['fixture'],
+    debutDate:previous, readers:1700, words:100100, freshCoverUrl:cover,
+    hist:{[previous]:[1700,100100]}, histSource:{[previous]:'detail'},
+  }]);
+  entries[1][1].hist[today]=[991,100100];
+  writeGzJson(poolFile,{
+    baseDate:previous, lastRunDay:previous,
+    healthV1:{[today]:{debutA:completed,debutB:completed,debutC:completed}},
+    books:Object.fromEntries(entries),
+  });
+  writeGzJson(path.join(dir,'data','days',today+'.json.gz'),{
+    date:today,
+    rows:Object.fromEntries(ids.map(id=>[id,[id===early?startTs-1:startTs,2200,120000]])),
+    sourceById:{[verified]:'detail',[pending]:'detail',[early]:'detail'},
+    provisional:[pending],
+  });
+  const mock = path.join(dir,'mock.mjs');
+  fs.writeFileSync(mock,`Date.now=()=>${now};
+globalThis.fetch=async(url)=>{
+  const id=new URL(url).searchParams.get('bookId');
+  if(!${JSON.stringify([unknown,pending,early])}.includes(id)) throw Error('Unexpected request: '+url);
+  return Response.json({code:0,data:{bookId:id,bookName:'Fixture',readCount:id==='${pending}'?null:2600,wordNumber:120000}});
+};`);
+  const script = fileURLToPath(new URL('../debut-radar.mjs', import.meta.url));
+  execFileSync(process.execPath,[
+    '--import',pathToFileURL(mock).href,script,poolFile,'--slot=fallback','--date-limit=0','--observe-delay=0',
+  ],{cwd:dir,encoding:'utf8'});
+  const result=readGzJson(poolFile);
+  assert.deepEqual(result.books[verified].hist[today],[2200,120000]);
+  assert.deepEqual(result.books[unknown].hist[today],[2600,120000]);
+  assert.equal(result.books[pending].hist[today],undefined);
+  assert.equal(result.books[pending].readers,1700);
+  assert.deepEqual(result.books[early].hist[today],[2600,120000]);
+  assert.deepEqual(ids.map(id=>result.books[id].histSource[today]),['detail','detail',undefined,'detail']);
 });

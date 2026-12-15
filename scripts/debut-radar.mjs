@@ -21,6 +21,7 @@ import {
   writeGzJson,
   decodeLibrary,
   decodeRank,
+  detailReaderCount,
   parseCount,
   sanitizeImageUrl,
   urlExpiresMs,
@@ -30,6 +31,7 @@ import {
   fetchJson,
   runPool,
 } from './lib.mjs';
+import { readerWindow } from './reader-quality.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const DAY_MS = 86_400_000;
@@ -118,6 +120,19 @@ function computeDebutTriggers({ status, words, readers, isNewRank, ageDays }) {
   return triggers;
 }
 
+function hasDebutDetail(entry, day) {
+  const value = entry.hist?.[day]?.[0];
+  return entry.histSource?.[day] === 'detail' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function recordDebutDetail(entry, day, readers, words) {
+  entry.exactDay = day;
+  entry.hist ??= {};
+  entry.histSource ??= {};
+  entry.hist[day] = Number.isFinite(words) ? [readers, words] : [readers];
+  entry.histSource[day] = 'detail';
+}
+
 /**
  * Pure state machine transition for a single book in debut-pool.json.gz.
  * States:
@@ -142,6 +157,9 @@ export function evaluateDebutTransition(existing, incoming, ctx = {}) {
 
   const next = existing ? { ...existing } : { firstSeen: today };
   if (existing?.hist) next.hist = { ...existing.hist };
+  if (existing?.histSource) next.histSource = { ...existing.histSource };
+  const validReaders = Number.isSafeInteger(incoming.readers) && incoming.readers >= 0;
+  const exactToday = incoming.exactToday === true && validReaders;
 
   if (incoming.title && (!next.title || incoming.preferMeta)) next.title = String(incoming.title).trim();
   if (incoming.author && (!next.author || incoming.preferMeta)) next.author = String(incoming.author).trim();
@@ -164,13 +182,13 @@ export function evaluateDebutTransition(existing, incoming, ctx = {}) {
     next.status = incoming.status;
   }
   if (Number.isFinite(incoming.words) && incoming.words > 0) {
-    if (!next.words || incoming.words >= next.words || incoming.exactToday) {
+    if (!next.words || incoming.words >= next.words || exactToday) {
       next.words = Math.round(incoming.words);
     }
   }
-  if (Number.isFinite(incoming.readers) && incoming.readers >= 0) {
-    if (incoming.exactToday || next.readers == null || !next.exactDay || next.exactDay < today) {
-      next.readers = Math.round(incoming.readers);
+  if (validReaders) {
+    if (exactToday || next.readers == null || !hasDebutDetail(next, today)) {
+      next.readers = incoming.readers;
     }
   }
   if (Number.isSafeInteger(incoming.lpt) && incoming.lpt > 946684800) {
@@ -193,11 +211,7 @@ export function evaluateDebutTransition(existing, incoming, ctx = {}) {
   }
 
   next.lastSeen = today;
-  if (incoming.exactToday && Number.isFinite(next.readers)) {
-    next.exactDay = today;
-    next.hist ??= {};
-    next.hist[today] = Number.isFinite(next.words) ? [next.readers, next.words] : [next.readers];
-  }
+  if (exactToday) recordDebutDetail(next, today, incoming.readers, incoming.words ?? next.words);
 
   const effWords = Number.isFinite(next.words) ? next.words : null;
   const effReaders = Number.isFinite(next.readers) ? next.readers : null;
@@ -563,13 +577,12 @@ async function main() {
       const snap = readGzJson(mainDayFile);
       const provisional = new Set(snap?.provisional || []);
       for (const [id, arr] of Object.entries(snap?.rows || {})) {
-        if (provisional.has(id) || snap.sourceById?.[id] === 'rank') continue;
-        if (Array.isArray(arr) && arr.length >= 2 && Number.isFinite(arr[1])) {
-          mainDayRows.set(String(id), {
-            readers: arr[1],
-            words: Number.isFinite(arr[2]) && arr[2] > 0 ? arr[2] : null,
-          });
-        }
+        if (snap.date !== today || !/^\d+$/.test(id) || provisional.has(id) ||
+            snap.sourceById?.[id] !== 'detail' || !Array.isArray(arr)) continue;
+        const [observedAtSec, readers, words] = arr;
+        if (!Number.isSafeInteger(readers) || readers < 0 || !Number.isSafeInteger(observedAtSec) ||
+            readerWindow({nowMs: Date.now(), scheduled: false, observedAtSec}) !== 'keep') continue;
+        mainDayRows.set(id, {readers, words: Number.isSafeInteger(words) && words > 0 ? words : null});
       }
     } catch {}
   }
@@ -591,12 +604,10 @@ async function main() {
       if (!entry.intro && mb?.intro) entry.intro = trimIntro(mb.intro);
       if (!entry.tags?.length && mb?.tags?.length) entry.tags = mergeTags(entry.tags, mb.tags, entry.cat);
       const dr = mainDayRows.get(id);
-      if (dr && !entry.hist?.[today]) {
+      if (dr && !hasDebutDetail(entry, today)) {
         entry.readers = dr.readers;
         if (dr.words) entry.words = dr.words;
-        entry.exactDay = today;
-        entry.hist ??= {};
-        entry.hist[today] = entry.words ? [dr.readers, entry.words] : [dr.readers];
+        recordDebutDetail(entry, today, dr.readers, entry.words);
       }
     }
   }
@@ -876,6 +887,7 @@ async function main() {
   const tier2 = [];
   const tier3 = [];
   const tier4 = [];
+  const coverOnlyIds = new Set();
   let active14dTotal = 0;
   let active14dAlreadyExact = 0;
 
@@ -884,7 +896,7 @@ async function main() {
       const ageFromDebut = dayDiff(entry.debutDate, today);
       const is14d = ageFromDebut <= 14;
       if (is14d) active14dTotal++;
-      const hasExactToday = Boolean(entry.hist?.[today]);
+      const hasExactToday = hasDebutDetail(entry, today);
       if (is14d && hasExactToday) active14dAlreadyExact++;
       const needsCover = bestCoverExpiryMs(entry) < minCoverExpMs;
       const needsMeta = !entry.intro || !entry.ch || !entry.tags?.length;
@@ -895,10 +907,13 @@ async function main() {
       } else {
         if (entry.debutDate === today && (!hasExactToday || needsCover || needsMeta)) {
           tier1.push(id);
+          if (hasExactToday && !needsMeta) coverOnlyIds.add(id);
         } else if (is14d && (!hasExactToday || needsCover || needsMeta)) {
           tier2.push(id);
+          if (hasExactToday && !needsMeta) coverOnlyIds.add(id);
         } else if (ageFromDebut <= 30 && (entry.readers || 0) >= 1000 && needsCover) {
           tier3.push(id);
+          coverOnlyIds.add(id);
         }
       }
     } else if (entry.state === 'pre') {
@@ -906,6 +921,7 @@ async function main() {
       const needsMeta = !entry.intro || !entry.tags?.length;
       if ((needsCover || (!coversOnly && needsMeta)) && ((entry.words || 0) >= 80000 || (entry.readers || 0) >= 500 || !entry.intro)) {
         tier4.push(id);
+        if (hasDebutDetail(entry, today) && !needsMeta) coverOnlyIds.add(id);
       }
     }
   }
@@ -935,6 +951,8 @@ async function main() {
   let obsOk = 0;
   let obsErrs = 0;
   let coversUpdated = 0;
+  let coversOk = 0;
+  let coversErrs = 0;
   let consecutiveErrs = 0;
   let cooldownUntil = 0;
   let obsRateLimited = '';
@@ -962,19 +980,20 @@ async function main() {
           if (data?.code !== 0 || String(d?.bookId) !== id) {
             throw new Error(`code=${data?.code}`);
           }
-          if (coversOnly) {
+          if (coversOnly || coverOnlyIds.has(id)) {
             const receivedAt = Date.now();
             const cover = sanitizeImageUrl(d.thumbUrl || d.thumbUri);
             if (!cover || urlExpiresMs(cover) - receivedAt <= MIN_DURABLE_COVER_TTL_MS) {
               throw new Error('missing or expired cover');
             }
             if (sanitizeDurableCover(pool.books[id], cover, receivedAt)) coversUpdated++;
-            obsOk++;
+            coversOk++;
             consecutiveErrs = 0;
             return;
           }
           consecutiveErrs = 0;
-          const rc = Number(d.readCount);
+          const rc = detailReaderCount(d, id);
+          if (rc === null) throw new Error('missing readCount');
           const wn = Number(d.wordNumber);
           const lpt = Number(d.lastPublishTime);
           const status = d.creationStatus === '0' || d.creationStatus === 0
@@ -993,7 +1012,7 @@ async function main() {
             tags: catParsed?.tags || [],
             status,
             words: Number.isSafeInteger(wn) && wn > 0 ? wn : undefined,
-            readers: Number.isSafeInteger(rc) && rc >= 0 ? rc : undefined,
+            readers: rc,
             lpt: Number.isSafeInteger(lpt) && lpt > 946684800 ? lpt : undefined,
             coverUrl: d.thumbUrl || d.thumbUri,
             preferCh: Boolean(catParsed?.channel && catParsed.channel !== '共用'),
@@ -1006,7 +1025,8 @@ async function main() {
             console.log(`[channel-D progress] ok=${obsOk}/${observeQueue.length} errs=${obsErrs}`);
           }
         } catch (e) {
-          obsErrs++;
+          if (coversOnly || coverOnlyIds.has(id)) coversErrs++;
+          else obsErrs++;
           consecutiveErrs++;
           if (e.rateLimited || consecutiveErrs >= 18) {
             obsRateLimited = e.message || 'consecutive-errors';
@@ -1024,7 +1044,7 @@ async function main() {
 
   if (coversOnly) {
     const summary = {
-      date: today, coversOnly, attempted: obsOk + obsErrs, observed: obsOk, obsErrs,
+      date: today, coversOnly, attempted: coversOk + coversErrs, observed: coversOk, obsErrs: coversErrs,
       coversUpdated, scrubbed, stopped: obsRateLimited || 'complete',
     };
     pool.updated = new Date().toISOString();
@@ -1093,7 +1113,7 @@ async function main() {
       if (entry.debutDate === today) newDebutsToday++;
       if (dayDiff(entry.debutDate, today) <= 14) {
         active14dNow++;
-        if (entry.hist?.[today]) active14dObservedNow++;
+        if (hasDebutDetail(entry, today)) active14dObservedNow++;
       }
     } else if (entry.state === 'pre') {
       preTotal++;
@@ -1125,6 +1145,7 @@ async function main() {
     observedRatio: active14dNow > 0 ? Number((active14dObservedNow / active14dNow).toFixed(3)) : 1,
     preCount: preTotal,
     baselineCount: baselineTotal,
+    coversOk, coversErrs, coversUpdated,
     stopped: obsRateLimited || rateLimited || listCircuitBroken || 'complete',
   };
 
