@@ -8,6 +8,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readGzJson, writeGzJson } from '../lib.mjs';
 import {
   createListRateController,
+  debutSchedule,
+  selectDebutPhases,
   evaluateDebutTransition,
   pruneDebutPool,
   sanitizeDurableCover,
@@ -466,4 +468,29 @@ globalThis.fetch=async(url)=>{
   assert.equal(result.books[pending].readers,1700);
   assert.deepEqual(result.books[early].hist[today],[2600,120000]);
   assert.deepEqual(ids.map(id=>result.books[id].histSource[today]),['detail','detail',undefined,'detail']);
+});
+
+
+test('planned debut slots survive delayed start and prioritize C with D reserved', () => {
+  const day = '2026-12-15';
+  const startTime = Date.parse(day + 'T23:41:00+08:00');
+  const plan = {day, startTime, planStatus:'scheduled', planDay:day, planSlot:'23:23', automatic:true};
+  const schedule = debutSchedule(plan);
+  assert.equal(schedule.slot, 'fallback');
+  assert.equal(schedule.observationLimit, 8);
+  assert.equal(schedule.cutoff - startTime, 17 * 60000);
+  assert.equal(debutSchedule({...plan,planDay:'2026-12-14'}), null);
+  assert.equal(debutSchedule({...plan,planSlot:'07:23'}), null);
+  const pool = {healthV1:{[day]:{debutA:{status:'complete'},debutB:{status:'partial'}}}};
+  assert.deepEqual(selectDebutPhases(pool,day,schedule.slot), ['debutC','debutD','debutB']);
+  pool.healthV1[day].debutC = {status:'complete'};
+  pool.healthV1[day].debutD = {status:'complete'};
+  assert.deepEqual(selectDebutPhases(pool,day,schedule.slot), ['debutD','debutB']);
+});
+
+test('late primary trigger keeps A and B even after fallback clock hour', () => {
+  const day = '2026-12-15';
+  const plan = {day, startTime:Date.parse(day + 'T22:05:00+08:00'), planStatus:'scheduled', planDay:day, planSlot:'19:23'};
+  assert.equal(debutSchedule(plan).slot,'primary');
+  assert.deepEqual(selectDebutPhases({},day,'primary'), ['debutA','debutB','debutD']);
 });

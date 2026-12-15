@@ -1,0 +1,297 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath} from 'node:url';
+import {cnDay, readGzJson} from './lib.mjs';
+import {summarizeExitAudit} from './audit-exits.mjs';
+import {comparePanel} from './reader-study.mjs';
+import {plannedSlots} from './run-health.mjs';
+
+const workflows = ['pages.yml', 'refresh-12h.yml', 'debut-radar.yml'];
+const failedRun = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
+const knownCoverFailure = /^[a-z0-9.-]+$/i;
+const DAY_MS = 86400000;
+const phaseKeys = ['ranks', 'watermark', 'sdk', 'midrange', 'rotation', 'deep', 'debutA', 'debutB', 'debutC', 'debutD'];
+const phaseReasons = new Set([
+  'budget', 'budget-exhausted', 'page-budget', 'max-pages', 'time-budget', 'rate-limited',
+  'empty-taxonomy', 'empty-streak', 'page-error', 'partial', 'complete', 'pending', 'pause',
+  'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
+]);
+const sumPhaseKeys = ['status', 'okPages', 'duePages', 'remaining'];
+const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
+
+export function summarizeDay({day, expected = [], runs = [], phases = {}, metrics = {}}) {
+  const reasons = [];
+  if (!runs.length) return {status: 'missing', reasons: ['no-runs']};
+  const statuses = [];
+  for (const target of expected) {
+    const key = typeof target === 'string' ? target : target.key;
+    const matches = runs.filter(run => run.key === key);
+    if (matches.some(run => run.publish === 'success')) continue;
+    // A guarded skip only proves a task was unnecessary when earlier work
+    // meets the same purpose; old unknown or cancelled attempts stay visible.
+    if (matches.some(run => run.guarded && run.conclusion === 'success')
+      && typeof target !== 'string' && target.fallbackFor
+      && runs.some(run => run.key === target.fallbackFor && run.publish === 'success')) continue;
+    const failed = matches.some(run => failedRun.has(run.conclusion) || failedRun.has(run.publish));
+    statuses.push(failed ? 'failed' : 'partial');
+    reasons.push((failed ? 'run-failed:' : matches.length ? 'publish-unconfirmed:' : 'slot-missing:') + key);
+  }
+  if (runs.some(run => !run.key)) {
+    reasons.push('unattributed-runs');
+    statuses.push('partial');
+  }
+  for (const key of phaseKeys) {
+    const required = ['ranks', 'watermark', 'sdk', 'midrange', 'rotation', 'debutA', 'debutB', 'debutC', 'debutD'].includes(key)
+      || expected.some(slot => slot.task === 'deep');
+    if (!required && key === 'deep') continue;
+    if (phases[key]?.status !== 'complete') {
+      statuses.push('partial');
+      reasons.push((phases[key] ? 'phase-incomplete:' : 'phase-unreported:') + key);
+    }
+  }
+  if (metrics.coverProbe?.tested == null) {
+    statuses.push('partial');
+    reasons.push('cover-probe-missing');
+  }
+  if (!metrics.searchable) {
+    statuses.push('partial');
+    reasons.push('searchable-ids-missing');
+  }
+  return {status: statuses.includes('failed') ? 'failed' : statuses.length ? 'partial' : 'complete', reasons};
+}
+
+function readGz(file) {
+  return fs.existsSync(file) ? readGzJson(file) : null;
+}
+
+function projectedPhases(source = {}) {
+  return Object.fromEntries(phaseKeys.filter(key => Object.hasOwn(source, key)).map(key => [
+    key,
+    {
+      ...Object.fromEntries(sumPhaseKeys.filter(field => Object.hasOwn(source[key], field)).map(field => [field, source[key][field]])),
+      ...(source[key].reason ? {reason: phaseReasons.has(source[key].reason) ? source[key].reason : 'other'} : {}),
+    },
+  ]));
+}
+
+function normalizedProbe(probe) {
+  if (Array.isArray(probe?.results)) {
+    probe = {
+      tested: probe.results.length,
+      firstPassDecoded: probe.results.filter(row => row.status === 'ok').length,
+      decoded: probe.results.filter(row => row.status === 'ok' || row.recovered === true).length,
+      failedDomains: probe.results.reduce((totals, row) => {
+        if (row.status !== 'ok' && row.recovered !== true && knownCoverFailure.test(row.host || '')) {
+          totals[row.host] = (totals[row.host] || 0) + 1;
+        }
+        return totals;
+      }, Object.create(null)),
+    };
+  }
+  if (!Number.isInteger(probe?.tested) || probe.tested <= 0 ||
+    !Number.isInteger(probe.decoded) || probe.decoded < 0 || probe.decoded > probe.tested) return null;
+  const failedDomains = Object.entries(probe.failedDomains || {})
+    .filter(([host, count]) => knownCoverFailure.test(host) && Number.isInteger(count) && count > 0);
+  const first = probe.firstPassDecoded;
+  const firstPassDecoded = Number.isInteger(first) && first >= 0 && first <= probe.decoded ? first : null;
+  return {tested: probe.tested, firstPassDecoded, decoded: probe.decoded, failedDomains: Object.fromEntries(failedDomains)};
+}
+
+export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons}) {
+  const day = plan.day;
+  return {
+    day,
+    key: plan.key || null,
+    guarded,
+    slotStatus: pool?.healthV1?.[day]?.slots?.[plan.key]?.status ?? catalog?.healthV1?.[day]?.slots?.[plan.key]?.status ?? null,
+    phases: projectedPhases({...catalog?.healthV1?.[day], ...pool?.healthV1?.[day]}),
+    // Valueless IDs make the set diff possible without exposing response data.
+    searchable: Array.isArray(searchable) ? [...new Set(searchable.map(String).filter(id => /^\d+$/.test(id)))] : null,
+    coverProbe: normalizedProbe(probe),
+    exitAudit: catalog ? summarizeExitAudit(catalog.exitAudit) : null,
+    exitReasons: catalog ? Object.fromEntries(Object.entries(exitReasons || {}).filter(([id, reason]) =>
+      /^\d+$/.test(id) && ['below','unavailable'].includes(reason))) : null,
+  };
+}
+
+export function catalogMovement(previous, current, exitReasons = {}) {
+  if (!Array.isArray(previous) || !Array.isArray(current)) return null;
+  const from = new Set(previous);
+  const to = new Set(current);
+  const entered = [...to].filter(id => !from.has(id)).length;
+  const exited = [...from].filter(id => !to.has(id));
+  const reasons = {below: 0, unavailable: 0, unknown: 0};
+  for (const id of exited) reasons[Object.hasOwn(reasons, exitReasons[id]) ? exitReasons[id] : 'unknown']++;
+  return {entered, exited: exited.length, net: to.size - from.size, reasons};
+}
+
+function expectedForDay(day) {
+  return workflows.flatMap(workflow => plannedSlots(workflow, day)).map(slot => {
+    if (slot.slot === '10:23') return {...slot, fallbackFor: day + '/daily/05:23'};
+    if (slot.slot === '23:23') return {...slot, fallbackFor: day + '/debut/19:23'};
+    return slot;
+  });
+}
+
+function jobPublication(jobs) {
+  const publish = jobs.filter(job => job.name === 'publish' || job.name === 'deploy');
+  return publish.at(-1)?.conclusion || null;
+}
+
+function collectActions({repo, branch, from, dir, gh = execFileSync}) {
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw Error('Set GITHUB_REPOSITORY to owner/repo');
+  const call = (args, options = {}) => gh('gh', args, {encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...options});
+  const api = (endpoint, collection) => {
+    const result = JSON.parse(call(['api', endpoint, '--paginate', '--slurp']));
+    return result.flatMap(page => page[collection]);
+  };
+  const latestAudit = api('repos/' + repo + '/actions/artifacts?name=health-audit-latest&per_page=100', 'artifacts')
+    .filter(asset => !asset.expired).sort((a,b) => b.id-a.id)[0];
+  let history = {};
+  if (latestAudit) {
+    call(['run', 'download', String(latestAudit.workflow_run.id), '--repo', repo, '--name', 'health-audit-latest', '--dir', dir]);
+    history = JSON.parse(fs.readFileSync(path.join(dir, 'audit.json'), 'utf8'));
+  }
+  const reports = {};
+  for (const workflow of workflows) {
+    const filters = new URLSearchParams({branch, created: '>=' + from + 'T00:00:00+08:00', per_page: '100'});
+    for (const run of api('repos/' + repo + '/actions/workflows/' + workflow + '/runs?' + filters, 'workflow_runs')) {
+      if (!['schedule','workflow_dispatch'].includes(run.event)) continue;
+      const expectedName = 'health-run-' + run.id + '-' + run.run_attempt;
+      const endpoint = 'repos/' + repo + '/actions/runs/' + run.id;
+      const artifacts = api(endpoint + '/artifacts?per_page=100', 'artifacts');
+      let captured = null;
+      if (artifacts.some(asset => asset.name === expectedName && !asset.expired)) {
+        const dest = path.join(dir, expectedName);
+        call(['run', 'download', String(run.id), '--repo', repo, '--name', expectedName, '--dir', dest]);
+        captured = JSON.parse(fs.readFileSync(path.join(dest, 'health.json'), 'utf8'));
+      }
+      const readerStudies = [];
+      for (const asset of artifacts.filter(asset => !asset.expired && /^reader-study-\d{4}-\d\d-\d\d-\d{4}-\d+$/.test(asset.name))) {
+        const dest = path.join(dir, asset.name);
+        call(['run', 'download', String(run.id), '--repo', repo, '--name', asset.name, '--dir', dest]);
+        const report = JSON.parse(fs.readFileSync(path.join(dest, 'reader-study.json'), 'utf8'));
+        if (Array.isArray(report.samples)) readerStudies.push({
+          day: report.day, slot: report.slot, start: report.start, baselineSha256: report.baselineSha256,
+          attempts: report.attempts, elapsedMs: report.elapsedMs, reason: report.reason, samples: report.samples,
+        });
+      }
+      const createdDay = cnDay(Date.parse(run.created_at));
+      const day = captured?.day ?? createdDay;
+      (reports[day] ??= []).push({
+        ...captured, key: captured?.key || null, conclusion: run.conclusion,
+        publish: jobPublication(api(endpoint + '/attempts/' + run.run_attempt + '/jobs?per_page=100', 'jobs')),
+        completedAt: run.updated_at, readerStudies,
+      });
+    }
+  }
+  return {history, reports};
+}
+
+function auditDays({reports, history = {}, lastDay, limit}) {
+  const results = {};
+  const metricsForDay = day => {
+    const runs = (reports[day] || []).sort((a,b) => a.completedAt.localeCompare(b.completedAt));
+    const phases = Object.assign({}, ...runs.map(run => run.phases));
+    const published = runs.filter(run => run.publish === 'success');
+    return {
+      runs, phases,
+      coverProbe: runs.findLast(run => run.coverProbe)?.coverProbe,
+      exitAudit: runs.findLast(run => run.exitAudit)?.exitAudit,
+      exitReasons: Object.assign({}, ...published.map(run => run.exitReasons)),
+      searchable: published.findLast(run => run.searchable)?.searchable,
+      readerStudies: runs.flatMap(run => run.readerStudies || []),
+    };
+  };
+  for (let delta = limit - 1; delta >= 0; delta--) {
+    const day = new Date(Date.parse(lastDay) - delta * DAY_MS).toISOString().slice(0,10);
+    if (history[day]?.status === 'complete' && day !== lastDay) {
+      results[day] = history[day];
+      continue;
+    }
+    const {runs, phases, searchable, coverProbe, exitAudit, exitReasons, readerStudies} = metricsForDay(day);
+    const movement = catalogMovement(metricsForDay(yesterday(day)).searchable, searchable, exitReasons);
+    results[day] = {
+      ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe}}),
+      phases, coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
+      readerStudy: summarizeStudy(day, readerStudies),
+    };
+  }
+  return results;
+}
+
+function summarizeStudy(day, reports) {
+  const bySlot = new Map();
+  for (const report of reports) {
+    if (report.day === day && !bySlot.has(report.slot)) bySlot.set(report.slot, report);
+  }
+  if (!bySlot.size) return null;
+  const slots = [...bySlot.values()];
+  const baseline = slots.find(row => row.baselineSha256)?.baselineSha256;
+  const samples = slots.filter(slot => baseline && slot.baselineSha256 === baseline).flatMap(slot => slot.samples);
+  return {
+    coverage: comparePanel(samples),
+    hot: comparePanel(samples.filter(sample => sample.group === 'hot')),
+    other: comparePanel(samples.filter(sample => sample.group === 'other')),
+    slots: slots.map(({slot, reason, samples, attempts, elapsedMs}) => ({
+      slot, valid: samples.filter(sample => Number.isSafeInteger(sample.detail)).length, reason, attempts, elapsedMs,
+    })),
+  };
+}
+
+function snapshot(file, args) {
+  const catalog = readGz(args.catalog || 'catalog.gz');
+  const pool = readGz(args.pool || 'debut-pool.json.gz');
+  const plan = {day: process.env.TX_PLAN_DAY || cnDay(), key: process.env.TX_PLAN_KEY};
+  const rawExits = catalog?.exitsV1?.[plan.day] || {};
+  const exits = Object.fromEntries(Object.entries(rawExits).map(([id, record]) => [
+    id, record?.reason ?? (Number.isFinite(record?.readers) && record.readers < 8000 ? 'below' : null),
+  ]));
+  const core = readGz(path.join(args['site-dir'] || '_site', 'data', 'catalog-core.json.gz'));
+  const trends = readGz(path.join(args['site-dir'] || '_site', 'data', 'trends.json.gz'));
+  const searchable = core && trends
+    ? core.books.filter(book => (trends.books[book.id]?.[0] ?? book.readers) >= 8000).map(book => book.id)
+    : null;
+  const optionalJson = name => args[name] && fs.existsSync(args[name]) ? JSON.parse(fs.readFileSync(args[name], 'utf8')) : null;
+  fs.writeFileSync(file, JSON.stringify(captureRun({
+    plan, catalog, pool, exitReasons: exits, searchable: optionalJson('searchable') ?? searchable, probe: optionalJson('probe'),
+    guarded: process.env.TX_GUARDED === 'true',
+  })) + '\n');
+}
+
+if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  const args = Object.fromEntries(process.argv.slice(2).map(arg => arg.slice(2).split(/=(.*)/s).slice(0,2)));
+  if (args.snapshot) snapshot(args.snapshot, args);
+  else {
+    const limit = 14;
+    const day = args.day || yesterday(cnDay());
+    const from = new Date(Date.parse(day) - limit * DAY_MS).toISOString().slice(0, 10);
+    let data;
+    if (args.input) data = JSON.parse(fs.readFileSync(args.input, 'utf8'));
+    else {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'touxian-health-'));
+      try {
+        data = collectActions({repo: process.env.GITHUB_REPOSITORY, branch: args.branch || 'main', from, dir});
+      } finally {
+        if (path.dirname(path.resolve(dir)) === path.resolve(os.tmpdir()) && path.basename(dir).startsWith('touxian-health-')) {
+          fs.rmSync(dir, {recursive: true, force: true});
+        }
+      }
+    }
+    const results = auditDays({...data, lastDay: day, limit});
+    fs.writeFileSync(args.out || 'audit.json', JSON.stringify(results, null, 2) + '\n');
+    const summary = ['|业务日|状态|可搜净变化|封面首轮 / 最终解码|历史退出核实 / 补回|原因|', '|---|---|---:|---|---|---|',
+      ...Object.entries(results).map(([date, result]) => {
+        const probe = result.coverProbe;
+        const covers = probe ? (probe.firstPassDecoded ?? '未知') + ' / ' + probe.decoded + '（抽测 ' + probe.tested + '）' : '未测';
+        const audit = result.exitAudit;
+        return '|' + [date, result.status, result.movement?.net ?? '未知', covers,
+          audit ? audit.verified + ' / ' + audit.restored : '未知', result.reasons.join(', ')].join('|') + '|';
+      })
+    ].join('\n') + '\n';
+    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
+    console.log(summary);
+  }
+}

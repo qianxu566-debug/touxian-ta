@@ -19,3 +19,13 @@ test('missing day and stalled midrange are visible',()=>{
  const report=renderDailyReport({day:'2026-12-14',catalog:{healthV1:{'2026-12-14':{midrange:{status:'partial',okPages:0,reason:'empty'}}}}});
  assert.match(report,/missing/);assert.match(report,/partial/);assert.match(report,/empty/);
 });
+
+test('reader report distinguishes raw pairs, verified pairs and searchable coverage', () => {
+ const current={rows:{a:[1,9000],b:[1,10000]},sourceById:{a:'detail',b:'rank'}};
+ const previous={rows:{a:[1,9000],b:[1,10000]},sourceById:{a:'detail',b:'detail'}};
+ const report=renderDailyReport({day:'2026-12-14',current,previous,
+   stats:{totalBooks:4,readerDeltaVisible:1}});
+ assert.match(report,/\u539f\u59cb\u6301\u5e73 2\/2/);
+ assert.match(report,/\u8be6\u60c5\u6301\u5e73 1\/1/);
+ assert.match(report,/1\/4.*25\.00%/);
+});

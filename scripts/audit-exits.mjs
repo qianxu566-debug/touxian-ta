@@ -18,20 +18,56 @@ export function classifyExits(days,from,to) {
   return result;
 }
 
+const auditedStatuses = new Set(['recovered', 'below', 'unavailable', 'pending', 'retry']);
+const verifiedStatuses = new Set(['recovered', 'below', 'unavailable']);
+
+export function recordExitAuditResult(catalog, id, {day, status, count, restored = false} = {}) {
+  const row = catalog.exitAudit?.byId?.[id];
+  if (!row || !/^\d{4}-\d\d-\d\d$/.test(day || '') || !auditedStatuses.has(status)) return false;
+  if (day < row.queuedDay || day < (row.evidenceDay || '') || verifiedStatuses.has(row.status)) return false;
+  if (['recovered', 'below'].includes(status)) {
+    if (!Number.isSafeInteger(count) || count < 0 || (status === 'recovered') !== (count >= MIN_READERS)) return false;
+    row.count = count;
+  }
+  row.status = status;
+  if (status === 'recovered' && restored) row.restored = true;
+  row.evidenceDay = day;
+  return true;
+}
+
+export function summarizeExitAudit(audit = {}) {
+  const rows = Object.values(audit.byId || {});
+  const counts = {queued: rows.length, verified: 0, restored: 0, recovered: 0, below: 0, unavailable: 0, pending: 0, retry: 0};
+  for (const row of rows) {
+    counts[row.status]++;
+    if (verifiedStatuses.has(row.status)) counts.verified++;
+    if (row.restored) counts.restored++;
+  }
+  return counts;
+}
+
 export function queueHistoricalExits(catalog,books,today,ids) {
   if (!ids) ids=JSON.parse(fs.readFileSync(new URL('./audit-20261214.json',import.meta.url),'utf8'));
   const audit=catalog.exitAudit??={offset:0};
-  if(audit.day===today||audit.offset>=ids.length) return;
+  if (audit.day===today) return;
   audit.day=today;
   catalog.supplement??={pending:{},cursors:{},sdkCursors:{},midrange:{}};
   const pending=catalog.supplement.pending??={};
+  // Revisit IDs advanced by the old offset. Old queues did not retain outcome evidence.
+  const ledger=audit.byId??={};
+  audit.offset=Number.isInteger(audit.cursorV2)?audit.cursorV2:0;
   let added=0;
   while(audit.offset<ids.length && added<100) {
-    const id=ids[audit.offset++];
-    if(books.has(id)||pending[id])continue;
-    pending[id]={source:'exit-audit',foundAt:today,nextCheck:today};
+    const id=String(ids[audit.offset++]);
+    if(ledger[id]) continue;
+    ledger[id]={queuedDay:today,status:'pending',presentAtQueue:books.has(id)};
+    // Existing books still need a fresh detail response. The caller may share one
+    // with the regular observation path or verify it through the audit queue.
+    const candidate = pending[id] ??= {source:'exit-audit',foundAt:today,nextCheck:today};
+    if (candidate.lastCheck !== today) candidate.nextCheck = today;
     added++;
   }
+  audit.cursorV2=audit.offset;
 }
 
 if(path.resolve(process.argv[1]||'')===fileURLToPath(import.meta.url)){

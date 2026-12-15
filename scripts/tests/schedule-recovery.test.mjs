@@ -1,0 +1,75 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {claimSlot, finishSlot, pendingPhases, resolveRunSlot} from '../run-health.mjs';
+import {queueHistoricalExits, recordExitAuditResult, summarizeExitAudit} from '../audit-exits.mjs';
+import {captureRun, catalogMovement, summarizeDay} from '../health-audit.mjs';
+
+const day = '2026-12-15';
+const late = Date.parse(day + 'T14:05:00+08:00');
+const slot = day + '/refresh/13:23';
+const workflow = 'refresh-12h.yml';
+
+test('delayed native and dispatched refresh identify the same planned slot', () => {
+  const native = resolveRunSlot({workflow, event:'schedule', cron:'23 1,5,9,13,17,21 * * *', createdAt:late, now:late});
+  assert.equal(native.key, slot);
+  assert.equal(native.slot, '13:23');
+  const dispatch = resolveRunSlot({workflow, event:'workflow_dispatch', scheduledTime:native.scheduledTime, taskKey:slot, now:late});
+  assert.deepEqual(dispatch, native);
+  assert.equal(resolveRunSlot({workflow, event:'workflow_dispatch', scheduledTime:native.scheduledTime, taskKey:slot, now:late + 86400000}).reason, 'past-business-day');
+  assert.equal(resolveRunSlot({workflow, event:'schedule', cron:'23 5 * * *', now:late}).reason, 'missing-run-created-at');
+  assert.equal(resolveRunSlot({workflow, event:'workflow_dispatch', now:late}).status, 'manual');
+});
+
+test('successful work cannot be claimed again and retries wait 30 minutes', () => {
+  const ledger = {};
+  assert.equal(claimSlot(ledger, day, slot, late), true);
+  assert.equal(finishSlot(ledger, day, slot, 'failed', late), true);
+  assert.equal(claimSlot(ledger, day, slot, late + 29 * 60000), false);
+  assert.equal(claimSlot(ledger, day, slot, late + 30 * 60000), true);
+  assert.equal(finishSlot(ledger, day, slot, 'complete', late + 30 * 60000), true);
+  assert.equal(claimSlot(ledger, day, slot, late + 60 * 60000), false);
+  assert.equal(claimSlot(ledger, day, 'other', late + 86400000), false);
+});
+
+test('debut B remains pending when C succeeds', () => {
+  assert.deepEqual(pendingPhases({[day]:{debutC:{status:'complete'},debutB:{status:'partial'}}},day,['debutB','debutC']), ['debutB']);
+});
+
+test('audit distinguishes missing day, failed publish, partial coverage and untested images', () => {
+  const expected = [{key:slot}];
+  assert.deepEqual(summarizeDay({day, expected}), {status:'missing', reasons:['no-runs']});
+  const partial = summarizeDay({day, expected, runs:[{key:slot, conclusion:'success', publish:null}], metrics:{validCovers:150}});
+  assert.equal(partial.status, 'partial');
+  assert.ok(partial.reasons.includes('publish-unconfirmed:' + slot));
+  assert.ok(partial.reasons.includes('cover-probe-missing'));
+  assert.equal(summarizeDay({day, expected, runs:[{key:slot, conclusion:'failure', publish:'failure'}]}).status,'failed');
+});
+
+test('exit audit separates queue, verification and actual restoration', () => {
+  const catalog = {exitAudit:{offset:100}};
+  queueHistoricalExits(catalog, new Map([['1',{}]]), day, Array.from({length:101}, (_,i)=>String(i+1)));
+  assert.equal(summarizeExitAudit(catalog.exitAudit).queued, 100);
+  assert.equal(summarizeExitAudit(catalog.exitAudit).verified, 0);
+  assert.equal(recordExitAuditResult(catalog,'1',{day,status:'recovered',count:8500}),true);
+  assert.equal(recordExitAuditResult(catalog,'2',{day,status:'recovered',count:9000,restored:true}),true);
+  assert.equal(recordExitAuditResult(catalog,'3',{day,status:'below',count:9000}),false);
+  recordExitAuditResult(catalog,'4',{day,status:'unavailable'});
+  const summary = summarizeExitAudit(catalog.exitAudit);
+  assert.equal(summary.verified,3);
+  assert.equal(summary.restored,1);
+  assert.equal(summary.pending,97);
+  assert.equal(catalog.exitAudit.byId['101'],undefined);
+});
+
+test('catalog movement uses actual search IDs and tracks unknown exit reasons', () => {
+  assert.deepEqual(catalogMovement(['1','2','3'], ['3','4'], {'2':'below'}), {
+    entered:1, exited:2, net:-1, reasons:{below:1,unavailable:0,unknown:1},
+  });
+  const report = captureRun({
+    plan:{day,key:slot},
+    searchable:['1','1','2'],
+    probe:{hosts:{'example.org':{failed:1}},results:[{host:'example.org',status:'failed'},{status:'ok'},{host:'example.org',status:'timeout',recovered:true}]},
+  });
+  assert.deepEqual(report.searchable,['1','2']);
+  assert.deepEqual(report.coverProbe,{tested:3,firstPassDecoded:1,decoded:2,failedDomains:{'example.org':1}});
+});

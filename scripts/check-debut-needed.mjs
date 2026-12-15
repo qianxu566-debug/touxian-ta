@@ -17,8 +17,12 @@ export function evaluateDebutRunNeeded({
   now = Date.now(),
   minNewDebuts = 200,
   minObservedRatio = 0.75,
+  plan,
 } = {}) {
   const today = cnDay(now);
+  if (plan?.status === 'invalid' || (plan?.status === 'scheduled' && plan.day !== today)) {
+    return { date: today, event, mode, skip: true, reason: plan.reason || 'past-business-day' };
+  }
   if (event !== 'schedule') {
     return { date: today, event, mode, skip: false, reason: 'non-schedule' };
   }
@@ -44,8 +48,10 @@ export function evaluateDebutRunNeeded({
   const newDebuts = Number(last.newDebuts || 0);
   const observedRatio = Number(last.observedRatio || 0);
   const phases = pool.healthV1?.[today];
+  const required = ['debutA', 'debutB', 'debutC', 'debutD'];
+  const pending = required.filter(key => phases?.[key]?.status !== 'complete');
   const completeEnough = phases
-    ? ['debutA','debutB','debutC','debutD'].every(key=>phases[key]?.status==='complete')
+    ? !pending.length
     : !last.coversOnly && (!last.stopped || last.stopped==='complete') &&
       newDebuts >= minNewDebuts && observedRatio >= minObservedRatio;
 
@@ -55,6 +61,7 @@ export function evaluateDebutRunNeeded({
     mode,
     skip: completeEnough,
     reason: completeEnough ? 'debut-complete' : 'debut-incomplete',
+    pending: phases ? pending : undefined,
     newDebuts,
     observedRatio,
   };
@@ -80,12 +87,15 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     mode: argStr('--mode=', 'full'),
     minNewDebuts: argNum('--min-new-debuts=', 200),
     minObservedRatio: argNum('--min-observed-ratio=', 0.75),
+    plan: {status: process.env.TX_PLAN_STATUS, day: process.env.TX_PLAN_DAY},
   });
 
   if (process.env.GITHUB_ENV) {
     fs.appendFileSync(process.env.GITHUB_ENV,'TX_DEBUT_AUTO=true\n');
     const hour=new Date(Date.now()+8*3600000).getUTCHours();
-    if(hour<19) Object.assign(result,{skip:true,reason:'before-primary'});
+    if(!result.skip && !process.env.TX_PLAN_SLOT && result.mode==='full' && hour<19) {
+      Object.assign(result,{skip:true,reason:'before-primary'});
+    }
   }
   if (process.env.GITHUB_OUTPUT) {
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${result.skip ? 'true' : 'false'}\n`);

@@ -1,3 +1,4 @@
+import { recordExitAuditResult } from './audit-exits.mjs';
 import { recordPhase } from './run-health.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -191,9 +192,11 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   let pause = false;
 
   const tally = (source) => (stats[source] ??= { requests: 0, found: 0, added: 0, below: 0, retry: 0 });
-  const available = () => !pause && state.requests < lim.requestLimit && clock() < deadline - 1000;
+  const available = () => !pause && state.requests < lim.requestLimit &&
+    clock() < deadline - 1000 && cnDay(clock()) === today;
   const get = async (url, source, sliceKey = '') => {
     if (lim.delayMs > 0) await sleep(lim.delayMs);
+    if (!available()) throw new Error('supplement budget exhausted');
     state.requests++;
     tally(source).requests++;
     if (sliceKey && runSlice[sliceKey]) {
@@ -233,8 +236,11 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   for (const [id, { readers, score }] of options.sdkBoardCandidates ?? []) {
     enqueue(id, 'sdk-board', readers, '', score);
   }
+  const audits = catalog.exitAudit?.byId || {};
+  const isAudit = id => ['pending','retry'].includes(audits[id]?.status);
+  const isHistorical = id => isAudit(id) || state.pending[id]?.source === 'exit-audit';
   for (const id of Object.keys(state.pending)) {
-    if (books.has(id)) delete state.pending[id];
+    if (books.has(id) && !isAudit(id)) delete state.pending[id];
   }
 
   const slices = (taxonomy || [])
@@ -269,9 +275,9 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       const left = state.pending[a];
       const right = state.pending[b];
       return (left.source !== 'reported') - (right.source !== 'reported') ||
-        left.nextCheck.localeCompare(right.nextCheck) ||
+        (isAudit(b) - isAudit(a)) || left.nextCheck.localeCompare(right.nextCheck) ||
         left.foundAt.localeCompare(right.foundAt);
-    }).filter(id=>state.pending[id].source!=='exit-audit' || exitBudget-- > 0);
+    }).filter(id=>!isHistorical(id) || exitBudget-- > 0);
   };
 
   const verifyDueCandidates = async () => {
@@ -280,22 +286,47 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       const item = state.pending[id];
       const sourceStats = tally(item.source);
       state.checks++;
-      if (item.source==='exit-audit') state.exitChecks++;
+      const audit = isAudit(id);
+      if (isHistorical(id)) state.exitChecks++;
       item.lastCheck = today;
       item.nextCheck = cnDay(clock() + dayMs);
       try {
         const { data } = await get(`https://fanqienovel.com/api/book/info?bookId=${id}`, item.source, item.slice || '');
+        if (cnDay(clock()) !== today) break;
         const detail = data?.data;
         const readers = detailReaderCount(detail, id);
-        if (data?.code !== 0 || readers === null || !String(detail.bookName || '').trim()) {
-          item.result = 'retry';
-          sourceStats.retry++;
-          continue;
+        if (audit && data?.code === -1 && available()) {
+          const {data:visibility} = await get(
+            'https://api.fanqiesdk.com/api/novel/book/page/data/v1/?device_platform=android&aid=13&book_id=' + id,
+            item.source);
+          if (cnDay(clock()) !== today) break;
+          const visibilityId = visibility?.data?.book_id ?? visibility?.data?.bookId;
+          if (visibility?.code === 0 && visibility.data?.visibility_status === 0 &&
+              (visibilityId == null || String(visibilityId) === id)) {
+            recordExitAuditResult(catalog,id,{day:today,status:'unavailable'});
+            delete state.pending[id];
+            continue;
+          }
+        }
+        const existingBook = books.get(id);
+        if (data?.code !== 0 || readers === null || (!existingBook && readers >= MIN_READERS && !String(detail.bookName || '').trim())) {
+          throw new Error('detail not verified');
         }
         if (readers < MIN_READERS) {
           item.result = 'below';
-          item.nextCheck = cnDay(clock() + 7 * dayMs);
+          if (audit) {
+            recordExitAuditResult(catalog,id,{day:today,status:'below',count:readers});
+            if (item.source === 'exit-audit' || existingBook) delete state.pending[id];
+            else item.nextCheck = cnDay(clock() + 7 * dayMs);
+          } else {
+            item.nextCheck = cnDay(clock() + 7 * dayMs);
+          }
           sourceStats.below++;
+          continue;
+        }
+        if (existingBook) {
+          if (audit) recordExitAuditResult(catalog,id,{day:today,status:'recovered',count:readers});
+          delete state.pending[id];
           continue;
         }
         const now = clock();
@@ -303,6 +334,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         applyDetailToBook(book, detail, new Date(now).toISOString(), now);
         if (item.hintScore && !book.score) book.score = item.hintScore;
         books.set(id, book);
+        if (audit) recordExitAuditResult(catalog,id,{day:today,status:'recovered',count:readers,restored:true});
         delete state.pending[id];
         sourceStats.added++;
         if (item.slice && runSlice[item.slice]) {
@@ -310,6 +342,8 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
           if (item.source === 'midrange') runSlice[item.slice].midrangeAdded++;
         }
       } catch {
+        if (cnDay(clock()) !== today) break;
+        if (audit) recordExitAuditResult(catalog,id,{day:today,status:'retry'});
         item.result = 'retry';
         sourceStats.retry++;
       }

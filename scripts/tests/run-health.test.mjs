@@ -58,7 +58,10 @@ test('guard defers early run, dispatches suspect review and detects incomplete p
   writeGzJson(d,{rows:{1:[at('00:16')/1000,9000]}});
   assert.equal(check('05:23').reason,'early-snapshot');
   writeGzJson(d,{rows:{1:[at('05:30')/1000,9000]},quality:{phase:'suspect'}});
-  assert.equal(check('10:23').reviewOnly,true);
+  const both = check('10:23');
+  assert.equal(both.needsReview,true);
+  assert.equal(both.reviewOnly,false);
+  assert.equal(both.skip,false);
   assert.ok(check('09:23').phases.includes('sdk'));
 });
 

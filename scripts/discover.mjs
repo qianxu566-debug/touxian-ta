@@ -1,4 +1,4 @@
-import { recordPhase, resumePage, claimSlot } from './run-health.mjs';
+import { recordPhase, resumePage, claimSlot, finishSlot } from './run-health.mjs';
 /**
  * Unified discovery + ranks + 7-day cover sweep for touxian-ta.
  * Uses adaptive watermark crawling (stop when 2 consecutive pages fall below 8,000 readers)
@@ -45,7 +45,13 @@ const coverageOnly = process.argv.includes('--coverage-only');
 const maxMinArg = process.argv.find((a) => a.startsWith('--max-minutes='));
 let maxMs = (maxMinArg ? Number(maxMinArg.split('=')[1]) : isDeep ? 35 : 15) * 60 * 1000;
 const startTime = Date.now();
-const today = cnDay();
+const today = cnDay(startTime);
+const plan = process.env.TX_PLAN_STATUS;
+if (plan === 'invalid' || (plan === 'scheduled' && process.env.TX_PLAN_DAY !== today)) {
+  console.warn('[discovery] invalid business slot');
+  process.exit(0);
+}
+const recoveryKey = process.env.TX_PLAN_KEY || slot;
 
 const catalog = fs.existsSync(catalogPath)
   ? readGzJson(catalogPath)
@@ -58,7 +64,7 @@ const initialCount = books.size;
 
 const ledger = catalog.healthV1 ??= {};
 if (isolated && (!initialCount || !catalog.supplement)) throw Error('Recovery requires full release with cursors');
-if (isolated && !claimSlot(ledger,today,slot,startTime)) {
+if (isolated && !claimSlot(ledger,today,recoveryKey,startTime)) {
   console.log('Skipped duplicate recovery slot',slot);
   process.exit(0);
 }
@@ -491,7 +497,7 @@ async function fetchRanksAndBoards() {
   if (!ranksOnly) recordPhase(ledger,{day:today,phase:'ranks',status:rankOk===rankJobs.length?'complete':'partial',
     reason:rankOk===rankJobs.length?'':'missing-scopes',okPages:rankOk});
   delete snap.catalogObservations;
-  writeGzJson(histFile, snap);
+  if (cnDay(Date.now()) === today) writeGzJson(histFile, snap);
   console.log(
     `[ranks] ok=${rankOk}/${rankJobs.length} boards=${Object.keys(snap.boards).length} newFromRanks=${rankNewBooks}`
   );
@@ -796,14 +802,24 @@ if (!ranksOnly && !coverageOnly && !rateLimited && !isolated) {
   if (!rateLimited) await watermarkCrawl(taxonomy,{phase,resume:!prior?.done && (isDeep || prior?.day===today)});
   catalogMutated=true;
 }
-const hour=new Date(startTime+8*3600000).getUTCHours();
+const plannedRefreshSlot = plan === 'scheduled' ? process.env.TX_PLAN_SLOT :
+  new Date(startTime + 8 * 3600000).toISOString().slice(11,13) + ':23';
 const extraSlot=actions && ranksOnly && initialCount && catalog.supplement &&
-  (hour===13?'midrange':hour===17?'resume':'');
+  (plannedRefreshSlot==='13:23'?'midrange':plannedRefreshSlot==='17:23'?'resume':'');
 const recoveryNeeded=extraSlot==='midrange'?ledger[today]?.midrange?.status!=='complete':
     ledger[today]?.rotation?.status!=='complete' || catalog.crawlProgress?.deep?.done===false ||
     (catalog.crawlProgress?.watermark?.day===today && !catalog.crawlProgress.watermark.done);
-const recovery=extraSlot && recoveryNeeded && claimSlot(ledger,today,extraSlot,startTime) ? extraSlot : '';
+const extraKey = process.env.TX_PLAN_KEY || extraSlot;
+const recovery=extraSlot && recoveryNeeded && claimSlot(ledger,today,extraKey,startTime) ? extraSlot : '';
 const activeSlot=recovery||slot;
+if (ranksOnly && !recovery && sdkBoardCandidates.size && catalog.supplement) {
+  const pending = catalog.supplement.pending ??= {};
+  for (const [id, {score}] of sdkBoardCandidates) {
+    if (!/^\d{10,24}$/.test(id) || pending[id]) continue;
+    pending[id] = {source:'sdk-board',foundAt:today,nextCheck:today,...(score ? {hintScore:score} : {})};
+    catalogMutated = true;
+  }
+}
 // Web listing empty bodies only stop this endpoint. An explicit rate limit still stops all requests.
 const sdkAfterWebFailure=activeSlot==='primary' && rateLimited.startsWith('连续错误过多: 空响应');
 if ((!ranksOnly || recovery) && !isDeep && (!rateLimited || sdkAfterWebFailure) && !process.argv.includes('--skip-coverage')) {
@@ -824,6 +840,18 @@ if (activeSlot==='resume' && !rateLimited) {
   const prior=catalog.crawlProgress;
   if (prior?.deep && !prior.deep.done) await watermarkCrawl(taxonomy,{phase:'deep',resume:true});
   else if (prior?.watermark?.day===today && !prior.watermark.done) await watermarkCrawl(taxonomy,{phase:'watermark',resume:true});
+}
+if (cnDay(Date.now()) !== today) {
+  console.warn('[discovery] crossed business day before catalog save');
+  process.exit(1);
+}
+if (isolated || recovery) {
+  const phase = activeSlot === 'midrange' ? 'midrange' : 'rotation';
+  const unfinished = activeSlot === 'resume' && (catalog.crawlProgress?.deep?.done === false ||
+    (catalog.crawlProgress?.watermark?.day === today && catalog.crawlProgress.watermark.done === false));
+  finishSlot(ledger,today,recovery ? extraKey : recoveryKey,
+    !rateLimited && !unfinished && ledger[today]?.[phase]?.status === 'complete' ? 'complete' : 'partial');
+  catalogMutated = true;
 }
 console.log('[health]',JSON.stringify(ledger[today]||{}));
 

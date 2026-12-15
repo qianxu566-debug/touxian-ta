@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import worker, { dispatchWorkflow, resolveDispatchTarget } from '../src/index.mjs';
+import worker, { dispatchWorkflow, resolveDispatchTarget, withScheduleMetadata } from '../src/index.mjs';
 
 test('resolveDispatchTarget maps all 11 Beijing Time schedule slots accurately', () => {
   const utcMs = (iso) => Date.parse(iso);
@@ -79,4 +79,15 @@ test('Worker fetch exposes read-only /health endpoint', async () => {
 
   const missRes = await worker.fetch(new Request('https://example.workers.dev/'));
   assert.equal(missRes.status, 404);
+});
+
+test('metadata names the original Beijing business day and distinguishes publish tasks', () => {
+  const instant = Date.parse('2026-12-04T21:23:00Z');
+  const target = resolveDispatchTarget(instant);
+  const withTime = withScheduleMetadata(target, instant);
+  assert.equal(withTime.inputs.scheduled_time, '2026-12-04T21:23:00.000Z');
+  assert.equal(withTime.inputs.task_key, '2026-12-05/daily/05:23');
+  assert.equal(withTime.inputs.only_if_needed, 'true');
+  assert.equal(resolveDispatchTarget(Date.parse('2026-12-04T21:24:00Z')), null);
+  assert.equal(resolveDispatchTarget('53 19 * * 6', instant), null);
 });

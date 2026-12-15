@@ -2,8 +2,11 @@ import fs from 'node:fs';
 import {cnDay,readGzJson} from './lib.mjs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {dailyQuality} from './reader-quality.mjs';
+import {comparePanel} from './reader-study.mjs';
+import {summarizeExitAudit} from './audit-exits.mjs';
 
-export function renderDailyReport({day,catalog={},pool={},current,previous,stats={}}){
+export function renderDailyReport({day,catalog={},pool={},current,previous,stats={},study=[]}){
  const lines=['## 偷闲獭巡检 '+day];
  const date=Date.parse(day);
  const elapsed=Object.values(catalog.supplement?.midrange||{}).flatMap(s=>{
@@ -20,11 +23,37 @@ export function renderDailyReport({day,catalog={},pool={},current,previous,stats
  if(current&&previous){
   const eligible=s=>new Set(Object.keys(s.rows).filter(k=>s.rows[k][1]>=8000));
   const a=eligible(previous),b=eligible(current);
-  const paired=Object.keys(current.rows).filter(k=>previous.rows[k]);
-  const flat=paired.filter(k=>current.rows[k][1]===previous.rows[k][1]).length;
-  lines.push('达标进入 '+[...b].filter(k=>!a.has(k)).length+' · 退出 '+[...a].filter(k=>!b.has(k)).length+
-   ' · 持平 '+flat+'/'+paired.length+' · 复核 '+(current.quality?.phase||'未知'));
- }else lines.push('相邻快照 missing，无法计算净变化');
+  const entered=[...b].filter(k=>!a.has(k)).length;
+  const exited=[...a].filter(k=>!b.has(k)).length;
+  lines.push('两天快照达标新增 '+entered+' · 达标减少 '+exited+
+   ' · 复核 '+(current.quality?.phase||'未知'));
+ }else lines.push('missing adjacent snapshot');
+ const denominator=stats.totalBooks;
+ const visible=stats.readerDeltaVisible;
+ const percent=Number.isInteger(visible)&&Number.isInteger(denominator)&&denominator>0
+   ? (100*visible/denominator).toFixed(2)+'%' : '未知';
+ lines.push('可显示日差 '+(visible??'未知')+'/'+(denominator??'未知')+'（'+percent+'）');
+ if(current){
+   const evidence=dailyQuality(current,previous,current.quality?.topIds);
+   const print=q=>q.flat+'/'+q.paired+'（前百 '+q.topFlat+'/'+q.topPaired+'）';
+   lines.push('原始持平 '+print(evidence.raw)+' · 详情持平 '+print(evidence.detail));
+   const top=current.quality?.topIds;
+   const hits=top?.filter(id=>current.sourceById?.[id]==='detail'&&current.rows?.[id]).length;
+   lines.push('前百详情命中 '+(hits??'未知')+'/'+(top?.length??'未知')+
+     ' · 待核 '+(current.provisional?.length??0)+' · 复核完成 '+(current.quality?.checked??'未知')+
+     ' · 复核原因 '+(current.quality?.reviewReason||'未记录'));
+   if(current.quality?.before) lines.push('复核前原始持平 '+print(current.quality.before.raw)+
+     ' · 复核前详情持平 '+print(current.quality.before.detail));
+ }
+ if(study.length){
+   const samples=study.filter(record=>record.day===day).flatMap(record=>record.samples||[]);
+   const s=comparePanel(samples);
+   lines.push('对照四时段同书 '+s.matched+' · 分时有变化 '+s.changed+' · 缺测 '+s.missing+
+     ' · 榜单详情不同 '+s.rankDifferent+'/'+s.rankPairs);
+ }
+ const audit=summarizeExitAudit(catalog.exitAudit);
+ lines.push('历史退出核验入队 '+audit.queued+' · 已核实 '+audit.verified+
+   ' · 实际补回 '+audit.restored+' · 待查 '+audit.pending+' · 重试 '+audit.retry);
  lines.push('中段到期 '+due.length+' 页 · 最长 '+age+' 天 · 历史队列已检查位置 '+(catalog.exitAudit?.offset||0));
  lines.push('过滤记录 '+Object.keys(catalog.exitsV1?.[day]||{}).length+' · 有效地址 '+(stats.validCovers??'未知')+' · 解码另查探测结果');
  lines.push('','|分项|状态|成功页|原因|','|---|---|---:|---|');
@@ -41,8 +70,14 @@ if(path.resolve(process.argv[1]||'')===fileURLToPath(import.meta.url)){
  const out=process.argv.find(s=>s.startsWith('--site-dir='))?.slice(11)||'_site';
  const read=p=>fs.existsSync(p)?readGzJson(p):undefined;
  const snap=d=>read('data/days/'+d+'.json.gz');
- const report=renderDailyReport({day,catalog:read('catalog.gz'),pool:read('debut-pool.json.gz'),
-  current:snap(day),previous:snap(cnDay(Date.parse(day)-86400000)),stats:read(path.join(out,'data','boot.json.gz'))?.stats});
+ const studyDir=process.argv.find(s=>s.startsWith('--study-dir='))?.slice(12);
+ const study=studyDir && fs.existsSync(studyDir) ? fs.readdirSync(studyDir)
+  .filter(name=>name.endsWith('.json')).sort()
+  .map(name=>JSON.parse(fs.readFileSync(path.join(studyDir,name),'utf8'))) : [];
+ const boot=read(path.join(out,'data','boot.json.gz'));
+ const stats=boot?.latestDate===day || day===cnDay() ? boot?.stats : undefined;
+ const report=renderDailyReport({day,study,catalog:read('catalog.gz'),pool:read('debut-pool.json.gz'),
+  current:snap(day),previous:snap(cnDay(Date.parse(day)-86400000)),stats});
  if(process.env.GITHUB_STEP_SUMMARY)fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY,report);
  console.log(report);
 }

@@ -23,17 +23,37 @@ const DEEP_WEEKLY_SLOT = Object.freeze({
   inputs: { mode: 'deep', only_if_needed: 'true' },
 });
 
-export function resolveDispatchTarget(cronOrMs, scheduledTimeMs = Date.now()) {
+export function slotIdentity(workflow, ts) {
+  const beijing = new Date(ts + 8 * 3600000).toISOString();
+  const day = beijing.slice(0, 10);
+  const slot = beijing.slice(11, 16);
+  const task = ({
+    'pages.yml': { '03:53': 'deep', '05:23': 'daily', '10:23': 'daily' },
+    'refresh-12h.yml': Object.fromEntries(
+      ['01:23','05:23','09:23','13:23','17:23','21:23'].map(time => [time, 'refresh'])
+    ),
+    'debut-radar.yml': { '07:23': 'debut-covers', '19:23': 'debut', '23:23': 'debut' },
+  })[workflow]?.[slot];
+  if (!task) return null;
+  return {day, slot, task, key: day + '/' + task + '/' + slot, scheduledTime: new Date(ts).toISOString()};
+}
 
+export function resolveDispatchTarget(cronOrMs, scheduledTimeMs = Date.now()) {
   const ts = typeof cronOrMs === 'number' ? cronOrMs : scheduledTimeMs;
   const d = new Date(ts);
   const utcDay = d.getUTCDay();
   const utcHour = d.getUTCHours();
   const utcMin = d.getUTCMinutes();
-  if (utcDay === 6 && utcHour === 19 && utcMin === 53) {
-    return DEEP_WEEKLY_SLOT;
-  }
-  return SLOT_BY_UTC_HOUR[utcHour] || null;
+  const deep = utcDay === 6 && utcHour === 19 && utcMin === 53;
+  if (typeof cronOrMs !== 'number' && cronOrMs === '53 19 * * 6') return deep ? DEEP_WEEKLY_SLOT : null;
+  if (typeof cronOrMs === 'number' && deep) return DEEP_WEEKLY_SLOT;
+  return utcMin === 23 ? SLOT_BY_UTC_HOUR[utcHour] || null : null;
+}
+
+export function withScheduleMetadata(target, scheduledTime) {
+  const plan = slotIdentity(target.workflow, scheduledTime);
+  if (!plan) throw new Error('Dispatch has no planned slot');
+  return {...target, inputs: {...target.inputs, scheduled_time: plan.scheduledTime, task_key: plan.key}};
 }
 
 export async function dispatchWorkflow(target, env, fetchFn = fetch) {
@@ -106,7 +126,9 @@ export default {
         );
         return;
       }
-      const result = await dispatchWorkflow(target, env);
+      const dispatchTarget = env?.SCHEDULE_METADATA === 'true'
+        ? withScheduleMetadata(target, controller.scheduledTime) : target;
+      const result = await dispatchWorkflow(dispatchTarget, env);
       console.log(
         JSON.stringify({
           event: 'cron_dispatched',

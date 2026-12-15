@@ -12,6 +12,7 @@
  *     [--max-slices=0] [--skip-observe]
  */
 import fs from 'node:fs';
+import {claimSlot, finishSlot} from './run-health.mjs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -436,38 +437,41 @@ export function createListRateController({
   };
 }
 
-async function loadScopes(maxSlices = 0) {
-  let scopes = [];
-  try {
-    for (const g of ['1', '0']) {
+async function loadScopes(maxSlices = 0, deadline = Infinity) {
+  const scopes = [];
+  for (const g of ['1', '0']) {
+    const timeLeft = deadline - Date.now();
+    if (timeLeft <= 0) break;
+    try {
       const { data, headers } = await fetchJson(
-        `https://fanqienovel.com/api/author/book/category_list/v0/?gender=${g}`
+        'https://fanqienovel.com/api/author/book/category_list/v0/?gender=' + g,
+        {timeoutMs:Math.min(15000,timeLeft),retries:0},
       );
-      if (data.code === 0 && Array.isArray(data.data)) {
-        const font = headers.get('x-tt-zhal') || '';
-        for (const item of data.data) {
-          if (item.label === '主分类') {
-            scopes.push({
-              gender: g,
-              channel: g === '1' ? '男频' : '女频',
-              cid: String(item.category_id),
-              name: decodeLibrary(item.name, font),
-            });
-          }
+      if (data.code !== 0 || !Array.isArray(data.data)) continue;
+      const font = headers.get('x-tt-zhal') || '';
+      for (const item of data.data) {
+        if (item.label === '\u4e3b\u5206\u7c7b' && /^\\d+$/.test(String(item.category_id))) {
+          scopes.push({
+            gender: g,
+            channel: g === '1' ? '\u7537\u9891' : '\u5973\u9891',
+            cid: String(item.category_id),
+            name: decodeLibrary(item.name, font),
+          });
         }
       }
+    } catch (e) {
+      console.warn('[debut-radar] category_list fallback to scopes.json');
+      if (e.rateLimited) break;
     }
-  } catch (e) {
-    console.warn(`[debut-radar] category_list fallback to scopes.json: ${e.message}`);
   }
-  if (!scopes.length) {
-    const raw = JSON.parse(fs.readFileSync(path.join(HERE, 'scopes.json'), 'utf8').replace(/^\uFEFF/, ''));
-    scopes = raw.map(([gender, cid, name]) => ({
-      gender: String(gender),
-      channel: String(gender) === '1' ? '男频' : '女频',
-      cid: String(cid),
-      name,
-    }));
+  const observedGenders = new Set(scopes.map(scope => scope.gender));
+  if (observedGenders.size < 2) {
+    const raw = JSON.parse(fs.readFileSync(path.join(HERE, 'scopes.json'), 'utf8').replace(/^\\uFEFF/, ''));
+    for (const [gender, cid, name] of raw) {
+      const g = String(gender);
+      if (observedGenders.has(g)) continue;
+      scopes.push({gender:g,channel:g === '1' ? '\u7537\u9891' : '\u5973\u9891',cid:String(cid),name});
+    }
   }
   if (maxSlices > 0 && scopes.length > maxSlices) {
     // Pick balanced male + female slices for bounded smoke tests
@@ -485,12 +489,26 @@ async function loadScopes(maxSlices = 0) {
 
 export function selectDebutPhases(pool,day,slot) {
   if (slot === 'covers') return [];
-  const phases = slot === 'primary' ? ['debutA','debutB'] :
-    slot === 'recent' ? ['debutC'] : ['debutA','debutB','debutC'];
-  const pending = phases.filter(k=>pool.healthV1?.[day]?.[k]?.status !== 'complete');
-  if (pending.length || pool.healthV1?.[day]?.debutD?.status !== 'complete') pending.push('debutD');
-  return pending;
+  let order;
+  if (slot === 'primary') order = ['debutA', 'debutB', 'debutD'];
+  else if (slot === 'recent') order = ['debutC', 'debutD'];
+  else order = ['debutC', 'debutD', 'debutA', 'debutB'];
+  const unfinished = order.filter(key => pool.healthV1?.[day]?.[key]?.status !== 'complete');
+  // A resumed discovery can add books that still need a detail request.
+  return unfinished.length ? order.filter(key => key === 'debutD' || unfinished.includes(key)) : [];
 }
+
+export function debutSchedule({day, startTime, planStatus, planDay, planSlot, automatic, coversOnly = false, explicitSlot}) {
+  if (planStatus === 'invalid' || (planStatus === 'scheduled' && planDay !== day)) return null;
+  const hour = new Date(startTime + 28800000).getUTCHours();
+  const scheduled = planStatus === 'scheduled';
+  const planned = {'07:23':'covers', '19:23':'primary', '23:23':'fallback'}[planSlot];
+  if (scheduled && (!planned || (planned === 'covers') !== coversOnly)) return null;
+  const slot = scheduled ? planned : coversOnly ? 'covers' : (explicitSlot || (automatic && hour < 22 ? 'primary' : 'fallback'));
+  const lateRound = scheduled ? planSlot === '23:23' : hour === 23;
+  return {slot, observationLimit: lateRound ? 8 : 65, cutoff: Date.parse(day + 'T23:58:00+08:00')};
+}
+
 export function resumePage(cursor,day) {
   return Math.max(0,(cursor.nextPage || 0) - (cursor.lastOkDay === day ? 0 : 1));
 }
@@ -515,7 +533,7 @@ async function main() {
   const skipObserve = args.includes('--skip-observe');
   const windowHours = argNum('--window-hours=', 16);
   const maxMinutes = argNum('--max-minutes=', coversOnly ? 25 : 65);
-  const observeMinutes = Math.min(argNum('--observe-minutes=', 22),new Date(Date.now()+28800000).getUTCHours()===23?8:65);
+  const requestedObserveMinutes = argNum('--observe-minutes=', 22);
   const listConcurrency = Math.max(1, Math.min(4, Math.trunc(argNum('--concurrency=', 1))));
   const observeConcurrency = Math.max(1, Math.min(12, Math.trunc(argNum('--observe-concurrency=', 8))));
   const listDelayMs = Math.max(80, Math.trunc(argNum('--delay=', 550)));
@@ -525,39 +543,52 @@ async function main() {
 
   const startTime = Date.now();
   const today = cnDay(startTime);
-  const untilMidnight = Date.parse(today+'T00:00:00+08:00')+86400000-startTime;
-  const maxMs = Math.min(maxMinutes * 60000,untilMidnight-120000);
-  if(maxMs<60000) throw Error('Insufficient time before daily rollover');
-
+  const automatic = process.env.TX_DEBUT_AUTO === 'true' || process.env.TX_PLAN_STATUS === 'scheduled';
+  const schedule = debutSchedule({
+    day: today, startTime, planStatus: process.env.TX_PLAN_STATUS, planDay: process.env.TX_PLAN_DAY,
+    planSlot: process.env.TX_PLAN_SLOT, automatic, coversOnly,
+    explicitSlot: args.find(v => v.startsWith('--slot='))?.slice(7),
+  });
+  if (!schedule) {
+    console.warn('[debut-radar] invalid planned slot');
+    return;
+  }
+  const {slot, observationLimit, cutoff} = schedule;
+  const maxMs = Math.min(maxMinutes * 60000, cutoff - startTime);
+  const observeMinutes = Math.min(requestedObserveMinutes, observationLimit);
+  if (maxMs < 60000) throw Error('Insufficient time before daily rollover');
   const pool = fs.existsSync(poolPath)
     ? readGzJson(poolPath)
     : { version: 1, baseDate: today, lastRunDay: '', updated: '', stats: {}, books: {} };
   pool.books ??= {};
   pool.stats ??= {};
-  const hour=new Date(startTime+8*3600000).getUTCHours();
-  const automatic=process.env.TX_DEBUT_AUTO==='true';
-  if ((automatic || process.env.GITHUB_ACTIONS==='true') && (!fs.existsSync(poolPath) || !Object.keys(pool.books).length)) throw Error('Missing existing debut pool');
-  const slot = coversOnly ? 'covers' : args.find(v=>v.startsWith('--slot='))?.slice(7) ||
-    (automatic && hour<22 ? 'primary':'fallback');
+  if ((automatic || process.env.GITHUB_ACTIONS === 'true') && (!fs.existsSync(poolPath) || !Object.keys(pool.books).length)) {
+    throw Error('Missing existing debut pool');
+  }
   const phases = selectDebutPhases(pool,today,slot);
-  const recentFirst=slot==='fallback' && phases.includes('debutC') && pool.healthV1?.[today]?.debutB;
-  if (recentFirst) phases.splice(0,phases.length,'debutC','debutD');
-  let health;
+  let health, ledger, priorHealth;
   if (!coversOnly) {
-    const ledger = pool.healthV1 ??= {};
+    ledger = pool.healthV1 ??= {};
     health = ledger[today] ??= {};
     for (const d of Object.keys(ledger).sort().slice(0,-14)) delete ledger[d];
+    const priorDay = Object.keys(ledger).filter(day => day < today).sort().at(-1);
+    priorHealth = ledger[priorDay];
   }
   const mark = (key,ok,reason,extra={})=>{
     health[key]={status:ok?'complete':'partial',reason:ok?'complete':reason,
       attempts:(health[key]?.attempts||0)+1,updatedAt:new Date().toISOString(),...extra};
   };
+  const phaseCursor = key => health[key]?.cursor || Object.fromEntries(
+    Object.entries(priorHealth?.[key]?.cursor || {}).filter(([, point]) => !point.done)
+  );
   let rankErrors = 0;
   if (!coversOnly && !phases.length) return;
+  const slotKey = process.env.TX_PLAN_KEY || slot;
   if (automatic && !coversOnly) {
-    const prior=health[slot];
-    if(prior && (prior.attempts>=2 || startTime-prior.at<1800000)) return;
-    health[slot]={at:startTime,attempts:(prior?.attempts||0)+1};
+    const old = health[slot];
+    // Migrate the old per-slot retry count when the old receiver is still in use.
+    if (old && !process.env.TX_PLAN_KEY) (health.slots ??= {})[slot] ??= old;
+    if (!claimSlot(ledger,today,slotKey,startTime)) return;
   }
   if (!coversOnly) pool.baseDate ||= today;
   const isBootstrapDay = !pool.lastRunDay || pool.baseDate === today;
@@ -642,94 +673,111 @@ async function main() {
   };
 
   if (!coversOnly) {
-    const scopes = await loadScopes(maxSlices);
-    console.log(
-      `[debut-radar] today=${today} bootstrap=${isBootstrapDay} existingPool=${Object.keys(pool.books).length} scopes=${scopes.length}`
-    );
+    // Reserve time for D and start-date lookups, including during taxonomy discovery.
+    const reserve = skipObserve ? 0 : (observeMinutes + 4) * 60000;
+    const discoveryDeadline = startTime + Math.max(0, maxMs - reserve);
+    const needScopes = phases.some(phase => phase !== 'debutD');
+    const scopes = needScopes ? await loadScopes(maxSlices,discoveryDeadline) : [];
+    console.log('[debut-radar] today=' + today + ' bootstrap=' + isBootstrapDay +
+      ' existingPool=' + Object.keys(pool.books).length + ' scopes=' + scopes.length);
+    listCtrl = createListRateController({ baseDelayMs: listDelayMs });
 
     // Channel A: Official 40-category New Book Rank deep sweep (1..300+)
-    if (phases.includes('debutA')) await runPool(
-      scopes,
-      4,
-      async (scope) => {
-        if (rateLimited || Date.now() - startTime > maxMs) return;
-        let version = '';
-        let lastSig = '';
-        for (const offset of [0, 100, 200, 300]) {
-          if (rateLimited || Date.now() - startTime > maxMs) break;
-          await sleep(160);
-          try {
-            rankRequests++;
-            const q = new URLSearchParams({
-              app_id: 2503,
-              rank_list_type: 3,
-              offset,
-              limit: 100,
-              category_id: scope.cid,
-              gender: scope.gender,
-              rankMold: 1,
-              rank_version: version,
-            });
-            const { data, headers } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`);
-            if (cnDay() !== today || data.code !== 0) { rankErrors++; break; }
-            const list = data.data?.book_list || [];
-            if (!list.length) break;
-            const sig = list.map((b) => b.bookId).join(',');
-            if (sig === lastSig) break;
-            lastSig = sig;
-            version = data.data.rankVersion || version;
-            const font = headers.get('x-tt-zhal') || '';
-            for (const b of list) {
-              const id = String(b.bookId || '');
-              if (!/^\d+$/.test(id)) continue;
-              const pos = /^\d+$/.test(String(b.currentPos)) ? Number(b.currentPos) : null;
-              const readers = /^\d+$/.test(String(b.read_count)) ? Number(b.read_count) : null;
-              const words = /^\d+$/.test(String(b.wordNumber)) ? Number(b.wordNumber) : null;
-              const rawLpt = /^\d+$/.test(String(b.lastChapterUpdateTime)) ? Number(b.lastChapterUpdateTime) : null;
-              const lpt = rawLpt && rawLpt > 946684800 ? rawLpt : null;
-              const status = ({ '0': '已完结', '1': '连载中' })[String(b.creationStatus)] || '';
-              const res = upsertBook({
-                id,
-                title: decodeRank(b.bookName, font),
-                author: decodeRank(b.author, font),
-                intro: decodeRank(b.abstract, font),
-                ch: scope.channel,
-                cat: scope.name,
-                status,
-                words,
-                readers,
-                lpt,
-                coverUrl: b.thumbUri,
-                isNewRank: true,
-                newRankPos: pos,
-                newRankCat: scope.name,
-                exactToday: true,
+    const rankCursor = phaseCursor('debutA');
+    const rankKey = scope => scope.gender + '/' + scope.cid;
+    const rankCarryover = Object.values(rankCursor).filter(point => !point.done && point.lastOkDay && point.lastOkDay !== today).length;
+    const runChannelA = async () => {
+      if (!phases.includes('debutA')) return;
+      await runPool(
+        scopes,
+        4,
+        async (scope) => {
+          if (rateLimited || Date.now() >= discoveryDeadline) return;
+          const point = rankCursor[rankKey(scope)] ??= {};
+          if (point.done) return;
+          let version = point.lastOkDay === today ? point.version || '' : '';
+          let lastSig = point.lastOkDay === today ? point.lastSig || '' : '';
+          for (let page = resumePage(point,today); page <= 3; page++) {
+            const offset = page * 100;
+            if (rateLimited || Date.now() >= discoveryDeadline) break;
+            await sleep(160);
+            if (Date.now() >= discoveryDeadline) break;
+            try {
+              rankRequests++;
+              const q = new URLSearchParams({
+                app_id: 2503,
+                rank_list_type: 3,
+                offset,
+                limit: 100,
+                category_id: scope.cid,
+                gender: scope.gender,
+                rankMold: 1,
+                rank_version: version,
               });
-              if (res.becameDebut) rankNewDebuts++;
+              const { data, headers } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`, {
+                timeoutMs: Math.min(15000, discoveryDeadline - Date.now()), retries: 0,
+              });
+              if (cnDay() !== today || data.code !== 0 || !Array.isArray(data.data?.book_list)) {
+                rankErrors++;
+                break;
+              }
+              const list = data.data.book_list;
+              if (!list.length) { point.done = true; break; }
+              const sig = list.map((b) => b.bookId).join(',');
+              if (sig === lastSig) { rankErrors++; break; }
+              lastSig = sig;
+              version = data.data.rankVersion || version;
+              const font = headers.get('x-tt-zhal') || '';
+              for (const b of list) {
+                const id = String(b.bookId || '');
+                if (!/^\d+$/.test(id)) continue;
+                const pos = /^\d+$/.test(String(b.currentPos)) ? Number(b.currentPos) : null;
+                const readers = /^\d+$/.test(String(b.read_count)) ? Number(b.read_count) : null;
+                const words = /^\d+$/.test(String(b.wordNumber)) ? Number(b.wordNumber) : null;
+                const rawLpt = /^\d+$/.test(String(b.lastChapterUpdateTime)) ? Number(b.lastChapterUpdateTime) : null;
+                const lpt = rawLpt && rawLpt > 946684800 ? rawLpt : null;
+                const status = ({ '0': '已完结', '1': '连载中' })[String(b.creationStatus)] || '';
+                const res = upsertBook({
+                  id,
+                  title: decodeRank(b.bookName, font),
+                  author: decodeRank(b.author, font),
+                  intro: decodeRank(b.abstract, font),
+                  ch: scope.channel,
+                  cat: scope.name,
+                  status,
+                  words,
+                  readers,
+                  lpt,
+                  coverUrl: b.thumbUri,
+                  isNewRank: true,
+                  newRankPos: pos,
+                  newRankCat: scope.name,
+                  exactToday: true,
+                });
+                if (res.becameDebut) rankNewDebuts++;
+              }
+              Object.assign(point, {nextPage:page + 1, lastOkDay:today, version, lastSig});
+              if (list.length < 100 || page === 3) { point.done = true; break; }
+            } catch (e) {
+              rankErrors++;
+              if (e.rateLimited) rateLimited = e.message;
+              break;
             }
-            if (list.length < 100) break;
-          } catch (e) {
-            rankErrors++;
-            if (e.rateLimited) rateLimited = e.message;
-            break;
           }
-        }
-      },
-      { shouldStop: () => Boolean(rateLimited) || Date.now() - startTime > maxMs }
-    );
-    if (phases.includes('debutA')) mark('debutA',!rankErrors && !rateLimited && Date.now()-startTime<=maxMs,'rank-incomplete',{rankRequests,rankErrors});
-    console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
-
-    // Reserve observeMinutes for Channel D + start-date lookup; split discovery budget 50/50 between B and C
-    const discoveryDeadline = startTime + Math.max(60_000, maxMs - (skipObserve ? 0 : (observeMinutes + 4) * 60 * 1000));
-    const remDiscoveryMs = Math.max(30_000, discoveryDeadline - Date.now());
-    const channelBDeadline = Math.min(discoveryDeadline, Date.now() + Math.floor(remDiscoveryMs * 0.5));
-    listCtrl = createListRateController({ baseDelayMs: listDelayMs });
+        },
+        { shouldStop: () => Boolean(rateLimited) || Date.now() >= discoveryDeadline }
+      );
+      mark('debutA',scopes.length > 0 && scopes.every(scope => rankCursor[rankKey(scope)]?.done),
+        'rank-incomplete',{rankRequests,rankErrors,cursor:rankCursor,carryoverScopes:rankCarryover,
+          remaining:scopes.filter(scope => !rankCursor[rankKey(scope)]?.done).length});
+      console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
+    };
 
     const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows }) => {
       const key = sort ? 'debutC' : 'debutB';
       if (!phases.includes(key)) return;
-      const cursor = health[key]?.cursor || {};
+      const cursor = phaseCursor(key);
+      const carryoverScopes = Object.values(cursor).filter(point => !point.done && point.lastOkDay && point.lastOkDay !== today).length;
       const slice = s=>[s.gender,s.cid,sort].join('/');
       await runPool(
         scopes,
@@ -759,9 +807,12 @@ async function main() {
                 book_type: -1,
                 sort,
               });
-              const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`);
+              const timeLeft = deadlineMs - Date.now();
+              if (timeLeft <= 0) break;
+              const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`, {
+                timeoutMs: Math.min(15000, timeLeft), retries: 0,
+              });
               if (cnDay() !== today) { listCircuitBroken='day-rollover'; break; }
-              listCtrl.onSuccess();
               if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
               const { book_list: rows, has_more: hasMore } = data.data;
               if (![true, false, 0, 1].includes(hasMore) || rows.some(row => !row?.book_id)) {
@@ -769,11 +820,13 @@ async function main() {
               }
               if (!rows.length) {
                 if (hasMore) throw new Error('Empty library page with more results');
+                listCtrl.onSuccess();
                 point.done = true;
                 break;
               }
               const sig = rows.map((r) => r.book_id).join(',');
               if (sig === lastSig) throw new Error('Repeated library page');
+              listCtrl.onSuccess();
               lastSig = sig;
               pageRetries = 0;
               const font = headers.get('x-tt-zhal') || '';
@@ -806,7 +859,8 @@ async function main() {
         { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs }
       );
       mark(key,scopes.length>0 && scopes.every(s=>cursor[slice(s)]?.done),
-        listCircuitBroken || rateLimited || 'unfinished-scopes',{cursor,okPages:sort?sort1Pages:sort0Pages});
+        listCircuitBroken || rateLimited || 'unfinished-scopes',{cursor,okPages:sort?sort1Pages:sort0Pages,carryoverScopes,
+          remaining:scopes.filter(scope => !cursor[slice(scope)]?.done).length});
     };
 
     const parseLibraryRows = (rows, font, scope) => {
@@ -837,47 +891,54 @@ async function main() {
     };
 
     // Channel B: Web library sort=0 & word_count=0 (<=300k words) down to 1,000 readers waterline
-    await runLibraryChannel({
-      sort: 0,
-      maxPage: 100,
-      deadlineMs: channelBDeadline,
-      onRows: (rows, font, scope) => {
-        sort0Pages++;
-        let hasGe1k = false;
-        for (const it of parseLibraryRows(rows, font, scope)) {
-          if (it.readers !== null && it.readers >= 1000) hasGe1k = true;
-          if (it.becameDebut) channelBNew++;
-        }
-        return { shouldBreakStreak: !hasGe1k };
-      },
-    });
-    console.log(
-      `[channel-B sort=0] pages=${sort0Pages} newDebuts=${channelBNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
-    );
+    const runChannelB = async () => {
+      await runLibraryChannel({
+        sort: 0,
+        maxPage: 100,
+        deadlineMs: discoveryDeadline,
+        onRows: (rows, font, scope) => {
+          sort0Pages++;
+          let hasGe1k = false;
+          for (const it of parseLibraryRows(rows, font, scope)) {
+            if (it.readers !== null && it.readers >= 1000) hasGe1k = true;
+            if (it.becameDebut) channelBNew++;
+          }
+          return { shouldBreakStreak: !hasGe1k };
+        },
+      });
+      console.log(
+        `[channel-B sort=0] pages=${sort0Pages} newDebuts=${channelBNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
+      );
+    };
 
     // Channel C: Web library sort=1 (latest updates) & word_count=0 over last 26h
     const cutoffSec = phases.includes('debutC') ? (health.cutoffSec ??= Math.floor(startTime / 1000) - 26 * 3600) : 0;
-    await runLibraryChannel({
-      sort: 1,
-      maxPage: 300,
-      deadlineMs: discoveryDeadline,
-      onRows: (rows, font, scope) => {
-        sort1Pages++;
-        let validLpt = 0;
-        let recentHits = 0;
-        for (const it of parseLibraryRows(rows, font, scope)) {
-          if (it.lpt !== null) {
-            validLpt++;
-            if (it.lpt >= cutoffSec) recentHits++;
+    const runChannelC = async () => {
+      await runLibraryChannel({
+        sort: 1,
+        maxPage: 300,
+        deadlineMs: discoveryDeadline,
+        onRows: (rows, font, scope) => {
+          sort1Pages++;
+          let validLpt = 0;
+          let recentHits = 0;
+          for (const it of parseLibraryRows(rows, font, scope)) {
+            if (it.lpt !== null) {
+              validLpt++;
+              if (it.lpt >= cutoffSec) recentHits++;
+            }
+            if (it.becameDebut) channelCNew++;
           }
-          if (it.becameDebut) channelCNew++;
-        }
-        return { shouldBreakStreak: validLpt > 0 && recentHits === 0 };
-      },
-    });
-    console.log(
-      `[channel-C sort=1] pages=${sort1Pages} newDebuts=${channelCNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
-    );
+          return { shouldBreakStreak: validLpt > 0 && recentHits === 0 };
+        },
+      });
+      console.log(
+        `[channel-C sort=1] pages=${sort1Pages} newDebuts=${channelCNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
+      );
+    };
+    if (slot === 'fallback' || slot === 'recent') await runChannelC();
+    await runChannelA();
+    await runChannelB();
   }
 
   // Channel D: Exact /api/book/info observation & durable 24h cover renewal
@@ -957,9 +1018,9 @@ async function main() {
   let cooldownUntil = 0;
   let obsRateLimited = '';
   const obsStart = Date.now();
-  const obsMaxMs = Math.min(observeMinutes * 60 * 1000, Math.max(30_000, maxMs - (obsStart - startTime) - 60_000));
+  const obsMaxMs = Math.min(observeMinutes * 60000, Math.max(0, maxMs - (obsStart - startTime) - (coversOnly ? 0 : 4 * 60000)));
 
-  if (!skipObserve && observeQueue.length > 0) {
+  if (!skipObserve && obsMaxMs > 0 && observeQueue.length > 0) {
     await runPool(
       observeQueue,
       observeConcurrency,
@@ -970,10 +1031,12 @@ async function main() {
           await sleep(400);
         }
         if (observeDelayMs > 0) await sleep(observeDelayMs);
+        const timeLeft = obsStart + obsMaxMs - Date.now();
+        if (timeLeft <= 0) return;
         try {
           const { data } = await fetchJson(`https://fanqienovel.com/api/book/info?bookId=${id}`, {
-            timeoutMs: 12000,
-            retries: 1,
+            timeoutMs: Math.min(12000, timeLeft),
+            retries: 0,
           });
           if (!coversOnly && cnDay() !== today) { obsRateLimited='day-rollover'; return; }
           const d = data?.data;
@@ -991,9 +1054,9 @@ async function main() {
             consecutiveErrs = 0;
             return;
           }
-          consecutiveErrs = 0;
           const rc = detailReaderCount(d, id);
           if (rc === null) throw new Error('missing readCount');
+          consecutiveErrs = 0;
           const wn = Number(d.wordNumber);
           const lpt = Number(d.lastPublishTime);
           const status = d.creationStatus === '0' || d.creationStatus === 0
@@ -1042,6 +1105,7 @@ async function main() {
     console.log(`[channel-D done] ok=${obsOk} errs=${obsErrs} stopped=${obsRateLimited || 'ok'}`);
   }
 
+  if (cnDay(Date.now()) !== today) throw Error("Debut observation crossed the business day");
   if (coversOnly) {
     const summary = {
       date: today, coversOnly, attempted: coversOk + coversErrs, observed: coversOk, obsErrs: coversErrs,
@@ -1075,10 +1139,12 @@ async function main() {
       async (id) => {
         if (Date.now() > dateDeadline) return;
         await sleep(220);
+        const timeLeft = dateDeadline - Date.now();
+        if (timeLeft <= 0) return;
         try {
           const { data } = await fetchJson(
             `https://fanqienovel.com/api/reader/directory/detail?bookId=${id}`,
-            { timeoutMs: 12000, retries: 1 }
+            { timeoutMs: Math.min(12000, timeLeft), retries: 0 }
           );
           if (data?.code !== 0 || !Array.isArray(data.data?.chapterListWithVolume)) return;
           const chapters = data.data.chapterListWithVolume.flat();
@@ -1099,6 +1165,7 @@ async function main() {
     console.log(`[debut-dates] fetched=${dateOk}/${dateQueue.length}`);
   }
 
+  if (cnDay() !== today) throw Error('Crossed business day before saving debut pool');
   const pruned = pruneDebutPool(pool, today);
 
   let newDebutsToday = 0;
@@ -1122,6 +1189,7 @@ async function main() {
     }
   }
 
+  if (cnDay(Date.now()) !== today) throw Error('Debut update crossed the business day');
   pool.lastRunDay = today;
   pool.updated = new Date().toISOString();
   const summary = {
@@ -1135,6 +1203,7 @@ async function main() {
     cooldowns: listCtrl?.state.cooldownTotal || 0,
     finalDelayMs: listCtrl?.state.currentDelayMs || listDelayMs,
     observed: obsOk,
+    plannedSlot: process.env.TX_PLAN_SLOT || slot,
     obsErrs,
     dateOk,
     pruned,
@@ -1152,7 +1221,14 @@ async function main() {
   mark('debutD',!skipObserve && !obsRateLimited && summary.observedRatio>=0.75,'observations-incomplete',{obsOk,obsErrs});
   pool.stats.lastRun=summary;
   const pending=selectDebutPhases(pool,today,'fallback');
-  if (pending.length) console.warn('::warning::首秀尚待完成 '+pending.join(','));
+  if (automatic) {
+    const incomplete = phases.some(phase => health[phase]?.status !== 'complete');
+    finishSlot(ledger,today,slotKey,incomplete ? 'partial' : 'complete');
+  }
+  if (pending.length) {
+    if (summary.stopped === 'complete') summary.stopped = 'unfinished-phases';
+    console.warn('::warning::首秀尚待完成 '+pending.join(','));
+  }
   writeGzJson(poolPath, pool);
   console.log(`[debut-radar done] ${JSON.stringify(summary)}`);
 }
