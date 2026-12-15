@@ -52,7 +52,10 @@ export function resolveRunSlot({workflow, event, cron, createdAt, scheduledTime,
   if (scheduledTime || taskKey) {
     const ts = timeMs(scheduledTime);
     if (!Number.isFinite(ts) || ts > now || !taskKey) return invalid('invalid-dispatch-metadata');
-    plan = plannedSlots(workflow, beijingDay(ts)).find(candidate => Date.parse(candidate.scheduledTime) === ts);
+    // Cloudflare can report seconds inside the scheduled minute. Keep the
+    // canonical slot time and still require the full task key to agree.
+    const minute = Math.floor(ts / 60000) * 60000;
+    plan = plannedSlots(workflow, beijingDay(ts)).find(candidate => Date.parse(candidate.scheduledTime) === minute);
     if (!plan || plan.key !== taskKey) return invalid('invalid-dispatch-metadata');
   } else {
     const created = timeMs(createdAt);

@@ -38,6 +38,17 @@ const late = Date.parse(day + 'T14:05:00+08:00');
 const slot = day + '/refresh/13:23';
 const workflow = 'refresh-12h.yml';
 
+test('Cloudflare seconds normalize to the planned minute without accepting wrong keys or future times', () => {
+  const metadata = {workflow, event:'workflow_dispatch', scheduledTime:'2026-12-15T09:23:42.000Z',
+    taskKey:day+'/refresh/17:23', now:Date.parse('2026-12-15T09:24:06Z')};
+  const plan = resolveRunSlot(metadata);
+  assert.equal(plan.status,'scheduled');
+  assert.equal(plan.scheduledTime,'2026-12-15T09:23:00.000Z');
+  assert.equal(resolveRunSlot({...metadata,taskKey:day+'/refresh/21:23'}).status,'invalid');
+  assert.equal(resolveRunSlot({...metadata,scheduledTime:'2026-12-15T09:22:59.999Z'}).status,'invalid');
+  assert.equal(resolveRunSlot({...metadata,now:Date.parse('2026-12-15T09:23:41Z')}).status,'invalid');
+});
+
 test('delayed native and dispatched refresh identify the same planned slot', () => {
   const native = resolveRunSlot({workflow, event:'schedule', cron:'23 1,5,9,13,17,21 * * *', createdAt:late, now:late});
   assert.equal(native.key, slot);
