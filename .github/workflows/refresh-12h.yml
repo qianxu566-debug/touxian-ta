@@ -118,12 +118,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download catalog-latest -p catalog.gz -O catalog.gz 2>/dev/null && gzip -t catalog.gz; then
-            echo "已从 Release catalog-latest 获取书目"
-          else
-            curl -fsSL --retry 3 --max-time 120 "https://qianxu566-debug.github.io/touxian-ta/catalog.gz?t=$GITHUB_RUN_ID" -o catalog.gz
-            gzip -t catalog.gz
-          fi
+          bash scripts/download-catalog.sh
           echo "sha=$(sha256sum catalog.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
       - name: 刷新今日榜单与热门顺序
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
@@ -137,7 +132,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gzip -t catalog.gz
+          python3 scripts/check_intro_coverage.py --source-only catalog.gz
           AFTER_SHA=$(sha256sum catalog.gz | awk '{print $1}')
           if [[ "$AFTER_SHA" != "${{ steps.prep.outputs.sha }}" ]]; then
             if ! gh release view catalog-latest >/dev/null 2>&1; then
@@ -154,6 +149,7 @@ jobs:
         run: |
           gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
           python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
+          bash scripts/check-reader.sh
       - uses: actions/upload-pages-artifact@v3
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         with:

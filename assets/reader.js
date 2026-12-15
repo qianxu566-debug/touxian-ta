@@ -11,12 +11,15 @@ async function decodeBuf(buf,gz){
   if(gz)return new Response(new Response(buf).body.pipeThrough(new DecompressionStream('gzip'))).json();
   return JSON.parse(new TextDecoder().decode(buf));
 }
-export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false}={}){
+export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal}={}){
   const url=ver?path+(path.includes('?')?'&':'?')+'v='+encodeURIComponent(ver):path;
   const effStallMs=stallMs>0?stallMs:Math.max(timeoutMs,15000);
   const effMaxTotalMs=Math.max(maxTotalMs||90000,timeoutMs+effStallMs);
   for(let attempt=0;attempt<=retries;attempt++){
+    if(signal?.aborted)throw Error('CANCELLED');
     const ctrl=new AbortController();
+    const cancel=()=>ctrl.abort();
+    signal?.addEventListener('abort',cancel,{once:true});
     let headTimer=setTimeout(()=>ctrl.abort(Error('TIMEOUT')),timeoutMs);
     let stallTimer=0;
     const totalTimer=setTimeout(()=>ctrl.abort(Error('TIMEOUT_TOTAL')),effMaxTotalMs);
@@ -54,9 +57,10 @@ export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,max
       const data=await decodeBuf(buf,gz);
       return {data,buf};
     }catch(err){
-      if(attempt>=retries||err?.status===404)throw err;
+      if(signal?.aborted||attempt>=retries||err?.status===404)throw err;
       await new Promise(res=>setTimeout(res,(attempt+1)*900));
     }finally{
+      signal?.removeEventListener('abort',cancel);
       if(headTimer)clearTimeout(headTimer);
       if(stallTimer)clearTimeout(stallTimer);
       clearTimeout(totalTimer);

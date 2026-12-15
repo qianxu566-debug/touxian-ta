@@ -1459,18 +1459,22 @@ const listing=el('list');
 const cardIntroRequests=new Map();
 const MAX_CARD_INTRO_CONC=4;
 let cardIntroActive=0;
-const cardIntroWaiters=[];
-function runCardIntroLimited(fn,{priority=false}={}){
-  if(priority)return Promise.resolve().then(fn);
-  if(cardIntroActive<MAX_CARD_INTRO_CONC){
-    cardIntroActive++;
-    return Promise.resolve().then(fn).finally(()=>{
-      cardIntroActive--;
-      const next=cardIntroWaiters.shift();
-      if(next)next();
-    });
+// Pending requests double as the queue. A tap promotes the existing request.
+function drainIntroQueue(){
+  for(const job of cardIntroRequests.values()){
+    if(cardIntroActive>=MAX_CARD_INTRO_CONC)break;
+    if(!job.started)job.start();
   }
-  return new Promise(resolve=>cardIntroWaiters.push(()=>resolve(runCardIntroLimited(fn))));
+}
+function retireOldCardRequests(){
+  if(!cardIntroRequests.size)return;
+  const ids=new Set([...listing.querySelectorAll('article.book')].map(c=>c.dataset.id));
+  for(const [key,job] of cardIntroRequests){
+    if(job.priority||[...job.ids].some(id=>ids.has(id)))continue;
+    cardIntroRequests.delete(key);
+    job.controller.abort();
+    job.finish(false);
+  }
 }
 function introBucketDirFor(id){
   const bid=String(id||'').trim();
@@ -1485,7 +1489,8 @@ function hydrateVisibleCardIntros(){
     const book=lookupBook(id)||{id};
     const preview=knownCardPreview(book);
     const blurbBtn=card.querySelector('.blurb');
-    if(preview&&blurbBtn&&blurbBtn.hidden){
+    if(preview&&blurbBtn&&(blurbBtn.hidden||blurbBtn.dataset.retry)){
+      delete blurbBtn.dataset.retry;
       blurbBtn.textContent=preview;blurbBtn.hidden=false;
     }
     const full=knownCardIntro(book);
@@ -1498,42 +1503,75 @@ function hydrateVisibleCardIntros(){
     }
   }
 }
-function fetchIntroBucket(dir,bucket,{priority=false}={}){
-  const ver=verFor(dir==='debut-intros'?'debutIntros':'cardIntros');
+function fetchIntroBucket(dir,bucket,bid,priority){
+  const pages=dir==='intro-pages';
+  const versionKey=pages?'introPages':dir==='debut-intros'?'debutIntros':'cardIntros';
+  const ver=verFor(versionKey);
   const key=dir+':'+ver+':'+bucket;
-  if(!cardIntroRequests.has(key)){
-    const request=runCardIntroLimited(()=>fetchCached('./data/'+dir+'/b'+bucket+'.json.gz',{gz:true,ver,timeoutMs:15000,stallMs:15000,maxTotalMs:35000,retries:2}),{priority})
-      .then(res=>{
-        const map=res.data;
-        if(map&&typeof map==='object'){
-          applyIntroMap(map);
-          hydrateVisibleCardIntros();
+  let job=cardIntroRequests.get(key);
+  if(!job){
+    job={ids:new Set(),controller:new AbortController()};
+    job.promise=new Promise(resolve=>{job.finish=resolve;});
+    job.start=async()=>{
+      if(job.started)return;
+      job.started=true;
+      cardIntroActive++;
+      const {signal}=job.controller;
+      try{
+        const path='./data/'+dir+'/b'+bucket+'.json.gz';
+        const cached=ver&&await readCachedData(path);
+        if(signal.aborted)return;
+        let data=cached?.ver===ver?cached.data:null;
+        if(!data){
+          const res=await fetchWithRetry(path,{ver,signal,retries:0,timeoutMs:pages?4500:9000,stallMs:5000,maxTotalMs:15000});
+          if(signal.aborted||ver!==verFor(versionKey))return;
+          data=res.data;
+          void writeCachedData(path,res.buf,ver);
         }
-        return map;
-      }).catch(()=>{cardIntroRequests.delete(key);return null;});
-    cardIntroRequests.set(key,request);
+        if(ver!==verFor(versionKey))return;
+        applyIntroMap(data);
+        hydrateVisibleCardIntros();
+      }catch{
+        // Try the independent ID bucket on failure. The card also retries.
+      }finally{
+        if(cardIntroRequests.get(key)===job)cardIntroRequests.delete(key);
+        cardIntroActive--;
+        job.finish(!signal.aborted);
+        drainIntroQueue();
+      }
+    };
+    cardIntroRequests.set(key,job);
   }
-  return cardIntroRequests.get(key);
+  job.ids.add(bid);
+  if(priority){job.priority=true;job.start();}
+  else drainIntroQueue();
+  return job.promise;
 }
 async function ensureFullIntro(id,{priority=false}={}){
   const bid=String(id||'').trim();
   if(!bid)return '';
   const immediate=knownCardIntro(lookupBook(bid)||{id:bid});
   if(immediate)return immediate;
-  if(!priority&&isIntrosHotInFlight()){
-    await activeTaskPromises.get('introsHot')?.catch(()=>{});
-    const afterHot=knownCardIntro(lookupBook(bid)||{id:bid});
-    if(afterHot)return afterHot;
-  }
   const primaryDir=introBucketDirFor(bid);
+  // The hot pack is opportunistic. Never wait for it to read a visible card.
+  // A cached core may have a different order. Trust only an exact ID hit.
+  if(primaryDir==='card-intros'&&coreReady&&source?.separateCovers&&activeSubVers?.introPages){
+    const book=byBook.get(bid)||belowSearchCutoff.get(bid);
+    const index=book?source.books.indexOf(book):-1;
+    if(index>=0){
+      if(!await fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority))return '';
+      const text=knownCardIntro(lookupBook(bid)||{id:bid});
+      if(text)return text;
+    }
+  }
   const bucket=bookBucketId(bid);
-  await fetchIntroBucket(primaryDir,bucket,{priority});
+  await fetchIntroBucket(primaryDir,bucket,bid,priority);
   let found=knownCardIntro(lookupBook(bid)||{id:bid});
   if(!found&&priority){
     const altDir=primaryDir==='debut-intros'?'card-intros':'debut-intros';
     const hasAlt=altDir==='debut-intros'?(debutPoolById.has(bid)||debutPreById.has(bid)):(byBook.has(bid)||belowSearchCutoff.has(bid)||extraById.has(bid));
     if(hasAlt){
-      await fetchIntroBucket(altDir,bucket,{priority});
+      await fetchIntroBucket(altDir,bucket,bid,priority);
       found=knownCardIntro(lookupBook(bid)||{id:bid});
     }
   }
@@ -1556,28 +1594,41 @@ async function fillCardIntro(cardOrBtn){
   if(preview&&liveBtn&&liveBtn.hidden){
     liveBtn.textContent=preview;liveBtn.hidden=false;
   }
-  if(!text&&liveCard?.isConnected){
+  if(!text&&liveCard?.isConnected&&(!cardIntroObserver||nearIntroCards.has(liveCard))){
     const tries=Number(liveCard.dataset.introRetry||0);
     if(tries<2){
       liveCard.dataset.introRetry=String(tries+1);
       setTimeout(()=>{
         if(!liveCard.isConnected)return;
         if(knownCardIntro(lookupBook(id)||{id}))return;
-        if(cardIntroObserver)cardIntroObserver.observe(liveCard);
-        else void fillCardIntro(liveCard);
+        if(!cardIntroObserver||nearIntroCards.has(liveCard))void fillCardIntro(liveCard);
       },2500);
+    }else if(!preview&&liveBtn){
+      liveBtn.dataset.retry='1';
+      liveBtn.textContent='简介暂未加载，点击重试';
+      liveBtn.hidden=false;
     }
   }
 }
+const nearIntroCards=new Set();
 const cardIntroObserver=typeof IntersectionObserver==='function'?new IntersectionObserver(entries=>{
   for(const {target,isIntersecting} of entries){
-    if(!isIntersecting)continue;
-    cardIntroObserver.unobserve(target);
+    if(!target.isConnected)continue;
+    if(!isIntersecting){
+      if(nearIntroCards.delete(target)){
+        for(const job of cardIntroRequests.values())job.ids.delete(target.dataset.id);
+      }
+      continue;
+    }
+    nearIntroCards.add(target);
     void fillCardIntro(target);
   }
+  retireOldCardRequests();
 },{rootMargin:'420px 0px'}):null;
 function watchCardIntros(){
   cardIntroObserver?.disconnect();
+  nearIntroCards.clear();
+  retireOldCardRequests();
   if(listing.classList.contains('dense'))return;
   for(const card of listing.querySelectorAll('article.book:not(.skelCard)')){
     const id=card.dataset.id||'';
@@ -1617,7 +1668,7 @@ async function openInlineIntro(card,btn){
   box.hidden=false;
   if(full){renderInlineIntro(box,full);return;}
   if(box.dataset.loading)return;
-  const preview=btn.textContent;
+  const preview=btn.dataset.retry?'':btn.textContent;
   renderInlineIntro(box,preview,'正在加载完整简介…');
   box.dataset.loading='1';
   try{
@@ -1628,8 +1679,9 @@ async function openInlineIntro(card,btn){
       if(typeof text==='string'&&text&&!introStore.has(id))introStore.set(id,text);
     }
     if(typeof text==='string'&&text){
+      if(btn.dataset.retry){delete btn.dataset.retry;btn.textContent=text;}
       if(!box.hidden)renderInlineIntro(box,text);
-    }else if(!box.hidden)renderInlineIntro(box,preview);
+    }else if(!box.hidden)renderInlineIntro(box,preview,'完整简介暂未加载，收起后可重试。');
   }catch{
     if(!box.hidden)renderInlineIntro(box,preview,'完整简介暂未加载，收起后可重试。');
   }finally{
@@ -3994,6 +4046,11 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
       if(e?.status===404){
         const fb=await fetchWithRetry('./catalog.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:120000,retries:1,ver:usedVer});
         data=fb.data;usedVer=usedVer||data?.dataVer||'';
+        // The public fallback contains previews, never authoritative full text.
+        for(const book of data.books||[]){
+          book.introPreview=book.intro||'';
+          delete book.intro;
+        }
       }else{throw e;}
     }
     const prevVer=cachedVers.core;

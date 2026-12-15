@@ -2,6 +2,7 @@
   "name": "touxian-static-build",
   "private": true,
   "dependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "playwright-core": "1.61.1"
   }
 }

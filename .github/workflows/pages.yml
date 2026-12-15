@@ -140,14 +140,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download catalog-latest -p catalog.gz -O catalog.gz 2>/dev/null && gzip -t catalog.gz; then
-            echo "已从 Release catalog-latest 获取书目"
-          elif curl -fsSL --retry 3 --max-time 120 "https://qianxu566-debug.github.io/touxian-ta/catalog.gz?t=$GITHUB_RUN_ID" -o catalog.gz && gzip -t catalog.gz; then
-            echo "已从线上 Pages 获取书目"
-          else
-            echo "无法获取已有书目"
-            exit 1
-          fi
+          bash scripts/download-catalog.sh
       - name: 确定运行模式
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: mode
@@ -196,7 +189,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gzip -t catalog.gz
+          python3 scripts/check_intro_coverage.py --source-only catalog.gz
           if ! gh release view catalog-latest >/dev/null 2>&1; then
             gh release create catalog-latest --title "最新书目快照" --notes "自动滚动更新的 catalog.gz（不占 Git 历史体积）"
           fi
@@ -219,6 +212,7 @@ jobs:
         run: |
           gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
           python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
+          bash scripts/check-reader.sh
           python3 - <<'PY'
           import gzip, json
           from pathlib import Path

@@ -142,12 +142,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release download catalog-latest -p catalog.gz -O catalog.gz 2>/dev/null && gzip -t catalog.gz; then
-            echo "已获取 catalog-latest/catalog.gz"
-          else
-            curl -fsSL --retry 3 --max-time 120 "https://qianxu566-debug.github.io/touxian-ta/catalog.gz?t=$GITHUB_RUN_ID" -o catalog.gz
-            gzip -t catalog.gz
-          fi
+          bash scripts/download-catalog.sh
           if gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null && gzip -t debut-pool.json.gz; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
             echo "sha=$(sha256sum debut-pool.json.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
@@ -192,6 +187,7 @@ jobs:
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true')
         run: |
           python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
+          bash scripts/check-reader.sh
           python3 - <<'PY'
           from pathlib import Path
           fb_size = Path('_site/catalog.gz').stat().st_size

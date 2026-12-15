@@ -1264,6 +1264,18 @@ core_gz = gzip.compress(
 )
 (out / 'data' / 'catalog-core.json.gz').write_bytes(core_gz)
 
+# Nearby cards can share one small response. Keep the ID buckets below for
+# older clients, non-catalog books and cached cores with a different order.
+page_dir = out / 'data' / 'intro-pages'
+page_dir.mkdir(exist_ok=True)
+page_hasher = hashlib.sha1()
+for offset in range(0, len(ordered_slim), 90):
+    page_intros = {b['id']: b['intro'] for b in ordered_slim[offset:offset + 90] if b.get('intro')}
+    page_gz = gzip.compress(json.dumps(page_intros, ensure_ascii=False, separators=(',', ':')).encode(),
+                            compresslevel=6, mtime=0)
+    (page_dir / f'b{offset // 90}.json.gz').write_bytes(page_gz)
+    page_hasher.update(page_gz)
+
 intro_pairs = [
     (b['id'], b['intro'])
     for b in sorted(slim_books, key=lambda b: (-(eff_readers(b) or 0), b['id']))
@@ -2207,6 +2219,7 @@ sub_vers = {
     'intros': intro_vers,
     'introsHot': intros_hot_ver,
     'cardIntros': card_intro_ver,
+    'introPages': page_hasher.hexdigest()[:10],
     'debutPool': debut_pool_ver,
     'debutPre': debut_pre_ver,
     'debutIntros': debut_intros_ver,
