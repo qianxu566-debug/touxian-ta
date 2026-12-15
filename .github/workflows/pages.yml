@@ -55,14 +55,14 @@ jobs:
     outputs:
       skipped: ${{ steps.guard.outputs.skip == 'true' || inputs.dry_run == true || steps.plan.outputs.status == 'invalid' || steps.slot.outputs.skip == 'true' }}
     steps:
+      - name: 记录实验可用时间
+        run: echo "TX_STUDY_DEADLINE_MS=$(( $(date +%s%3N) + 118*60*1000 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: 记录快刷作业的保守截止时间
-        run: echo "TX_STUDY_DEADLINE_MS=$(( $(date +%s%3N) + 119*60*1000 ))" >> "$GITHUB_ENV"
       - name: 识别计划时段
         id: plan
         env:
@@ -241,6 +241,8 @@ jobs:
           path: _site
       - name: 预留实验时段
         id: study
+        continue-on-error: true
+        timeout-minutes: 1
         if: inputs.dry_run != true && success() && vars.STUDY_START_DAY != '' && steps.plan.outputs.status == 'scheduled' && steps.slot.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'daily'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -254,6 +256,10 @@ jobs:
           start="$(date -d "$STUDY_START_DAY" +%s)"
           day="$(date -d "$TX_PLAN_DAY" +%s)"
           if (( day < start || day >= start + 7*86400 )); then exit 0; fi
+          if (( TX_STUDY_DEADLINE_MS - $(date +%s%3N) < 8*60*1000 )); then
+            echo "实验跳过，作业剩余时间不足。" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           name="reader-study-claim-$TX_PLAN_DAY-${TX_PLAN_SLOT//:/}"
           prior="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired == false)] | length')"
           if (( prior > 0 )); then exit 0; fi
@@ -261,14 +267,20 @@ jobs:
           echo "claim=$name" >> "$GITHUB_OUTPUT"
           echo "report=reader-study-$TX_PLAN_DAY-${TX_PLAN_SLOT//:/}-$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
-        if: steps.study.outputs.claim != ''
+        id: study_claim
+        continue-on-error: true
+        timeout-minutes: 1
+        if: steps.study.outcome == 'success' && steps.study.outputs.claim != ''
         with:
           name: ${{ steps.study.outputs.claim }}
           path: study-claim.txt
           retention-days: 14
           if-no-files-found: error
       - name: 记录同书分时对照
-        if: steps.study.outputs.claim != ''
+        id: study_capture
+        continue-on-error: true
+        timeout-minutes: 2
+        if: steps.study_claim.outcome == 'success'
         env:
           STUDY_START_DAY: ${{ vars.STUDY_START_DAY }}
           STUDY_BASELINE_SHA256: ${{ vars.STUDY_BASELINE_SHA256 }}
@@ -277,11 +289,19 @@ jobs:
           TX_STUDY_REQUEST_BUDGET: ${{ vars.STUDY_REQUEST_BUDGET }}
         run: node scripts/reader-study.mjs reader-study.json
       - uses: actions/upload-artifact@v4
-        if: always() && steps.study.outputs.report != '' && hashFiles('reader-study.json') != ''
+        id: study_upload
+        continue-on-error: true
+        timeout-minutes: 1
+        if: steps.study_capture.outcome == 'success' && hashFiles('reader-study.json') != ''
         with:
           name: ${{ steps.study.outputs.report }}
           path: reader-study.json
           retention-days: 14
+      - name: 报告实验失败
+        if: always() && (steps.study.outcome == 'failure' || steps.study_claim.outcome == 'failure' || steps.study_capture.outcome == 'failure' || steps.study_upload.outcome == 'failure')
+        continue-on-error: true
+        timeout-minutes: 1
+        run: echo '七天实验步骤失败，检查预留、采样或上传日志。正式发布按业务结果判断。' >> "$GITHUB_STEP_SUMMARY"
       - name: 保留巡检证据
         if: always() && inputs.dry_run != true
         env:
