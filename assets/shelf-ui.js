@@ -280,6 +280,10 @@ export function renderMyDrawerMarkup(ctx) {
       </div>
       <span class="myMenuRight"><i>›</i></span>
     </button>
+    <a href="./status/" class="myMenuItem" role="menuitem" style="text-decoration:none;color:inherit">
+      <div class="myMenuText"><b>运行日报</b><small>查看在读更新、采集进度和异常</small></div>
+      <span class="myMenuRight"><i>›</i></span>
+    </a>
     <button type="button" class="myMenuItem" data-open-mypage="feedback" role="menuitem">
       <div class="myMenuText"><b>反馈问题</b><small>描述问题或附上截图</small></div>
       <span class="myMenuRight"><i>›</i></span>

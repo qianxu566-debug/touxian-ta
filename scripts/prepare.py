@@ -44,6 +44,11 @@ if out.resolve() != cwd:
     if Path('manifest.json').exists():
         shutil.copyfile('manifest.json', out / 'manifest.json')
     shutil.copytree('assets', out / 'assets', dirs_exist_ok=True)
+    if Path('status/index.html').is_file():
+        (out / 'status').mkdir(exist_ok=True)
+        shutil.copyfile('status/index.html', out / 'status' / 'index.html')
+    if Path('data/status.json').is_file():
+        shutil.copyfile('data/status.json', out / 'data' / 'status.json')
     if Path('data/hot.json').exists():
         shutil.copyfile('data/hot.json', out / 'data/hot.json')
 
@@ -2280,6 +2285,14 @@ boot_payload = {
 
 if out.resolve() != cwd:
     write_startup(out, boot_payload)
+    reader_status = {
+        'day': latest_date,
+        'publishedBuild': datetime.now(timezone.utc).isoformat(),
+        'books': len(ge8k_books),
+        'observed': boot_payload['stats']['observed'],
+        'comparable': boot_payload['stats']['readerDeltaVisible'],
+    }
+    (out / 'data' / 'reader-status.json').write_text(json.dumps(reader_status), encoding='utf-8')
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
     data_dir = out / 'data'

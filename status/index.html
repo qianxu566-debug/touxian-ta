@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>运行日报 · 偷闲獭</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f2;color:#203932;font:16px/1.6 system-ui,sans-serif}
+main{width:min(740px,100%);margin:auto;padding:24px 16px 60px}
+nav,header,.line,summary{display:flex;align-items:center;justify-content:space-between;gap:10px}
+a,button{color:#126153;font:inherit;font-weight:600}
+a{text-underline-offset:4px}
+nav a{text-decoration:none}
+button{background:white;border:1px solid #cbdad2;border-radius:24px;padding:7px 17px;cursor:pointer}
+h1{font-size:30px;margin:22px 0 13px;letter-spacing:.03em}
+h2{font-size:20px;margin:0}
+p{margin:6px 0}
+small,footer{font-size:14px;color:#536a63}
+section,details{border:1px solid #dbe5dd;background:white;border-radius:17px;padding:18px;margin-bottom:12px}
+section:first-of-type{background:#153f38;color:#fff;border:0}
+section:first-of-type small{color:#c1ded5}
+#headline{font-size:23px;margin:5px 0 8px}
+#action{margin-top:13px;padding-top:12px;border-top:1px solid #ffffff40}
+.pill{border-radius:20px;background:#edf0ed;color:#425950;padding:4px 10px;font-size:14px;font-weight:650;white-space:nowrap}
+.complete{background:#ddf4e7;color:#155d43}
+.partial,#notice{background:#fff2d8;color:#80460b}
+.failed{background:#ffe7e1;color:#a63424}
+#notice{border-radius:10px;padding:12px;margin-bottom:12px}
+summary{cursor:pointer;list-style:none;font-weight:600}
+summary::-webkit-details-marker{display:none}
+summary::after{content:'＋'}
+details[open] summary::after{content:'－'}
+summary span{margin-left:auto}
+.line{border-top:1px solid #e5ebe6;padding:9px 0;font-size:15px}
+.line b{text-align:right;font-variant-numeric:tabular-nums}
+ul{padding-left:21px;font-size:15px}
+li+li{margin-top:5px}
+footer{margin-top:20px}
+@media(max-width:400px){section,details{padding:15px}main{padding:16px 12px 44px}}
+</style>
+<main>
+  <nav><a href="../">‹ 返回偷闲獭</a><button id="refresh">刷新</button></nav>
+  <h1>运行日报</h1>
+  <section aria-live="polite">
+    <small>官网当前在读数据 · 北京时间</small>
+    <h2 id="headline">正在核对数据日期…</h2>
+    <p id="reader"></p>
+    <p id="action"></p>
+  </section>
+  <header><h2>每日巡检</h2><small>计划每天 08:30 检查前一天</small></header>
+  <p><small id="stamp">正在读取最近的日报…</small></p>
+  <p id="notice" role="status" hidden></p>
+  <p id="verdict"></p>
+  <div id="history"></div>
+  <footer>点开日期查看当天的补漏、封面和异常。缺少记录时，结果标为未知。<p><a href="https://github.com/qianxu566-debug/touxian-ta/actions/workflows/health-audit.yml">查看巡检运行记录 ↗</a></p></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+el('refresh').onclick = () => location.reload();
+const now = new Date(Date.now() + 8 * 3600000);
+const today = now.toISOString().slice(0,10);
+const minute = now.getUTCHours() * 60 + now.getUTCMinutes();
+const yesterday = new Date(now - 86400000).toISOString().slice(0,10);
+const labels = {complete:'正常',partial:'部分完成',failed:'有任务失败',missing:'缺少记录'};
+const count = value => Number.isSafeInteger(value) ? value.toLocaleString('zh-CN') : '未知';
+const time = date => new Date(Date.parse(date) + 8 * 3600000).toISOString().slice(0,16).replace('T',' ');
+
+async function get(url){
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7500);
+  try {
+    const res = await fetch(url, {credentials:'omit',cache:'no-store',signal:controller.signal});
+    if (!res.ok) throw Error();
+    return await res.json();
+  } finally {clearTimeout(timer)}
+}
+
+get('../data/reader-status.json').then(data => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data.day) || data.day > today) throw Error();
+  const current = data.day === today;
+  const expected = data.day === yesterday && minute < 323;
+  el('headline').textContent = current ? '今天的在读数据已发布' :
+    expected ? '等待今天 05:23 日更' : '今天的在读数据还没发布';
+  el('reader').textContent = '在读日期 ' + data.day + ' · 可搜 ' + count(data.books) + ' 本 · 已采到 ' + count(data.observed) + ' 条在读记录' +
+    (current ? ' · 可显示日涨跌 ' + count(data.comparable) + ' 本' : '');
+  el('action').textContent = current ?
+    (data.comparable === 0 ? '当前没有可比的日涨跌，需要检查连续两天的详情采集。' : '可以正常查看已更新的书。日涨跌只显示连续两天都核实过的记录。') :
+    expected ? '现在无需操作。05:23 开始采集，完成发布后才会显示今天的数据。' :
+    minute < 623 && data.day === yesterday ? '日更通常需要一些时间。系统计划在 10:23 检查是否需要补采。' :
+    '更新可能延迟。请查看日更任务，若任务失败或长时间没有进展，可把这页发给维护者排查。';
+  if (!current && !expected) {
+    const link = document.createElement('a');
+    link.href = 'https://github.com/qianxu566-debug/touxian-ta/actions/workflows/pages.yml';
+    link.textContent = '查看日更任务 ↗';
+    link.style.color = 'white';
+    el('action').append(' ',link);
+  }
+}).catch(() => {
+  el('headline').textContent = '暂时无法确认在读更新';
+  el('action').textContent = '请稍后刷新。下方可查看最近一份巡检记录。';
+});
+
+function add(parent, tag, text, style){
+  const node = document.createElement(tag);
+  node.textContent = text;
+  if (style) node.className = style;
+  parent.append(node);
+  return node;
+}
+function render(report, local){
+  const latest = report.days[0].day;
+  el('stamp').textContent = '生成于 ' + time(report.generatedAt) + (local ? ' · 随网站发布的副本' : '');
+  const late = latest < yesterday && minute >= 510;
+  const warnings = [];
+  if (local) warnings.push('最新日报暂时无法核对，当前显示已保存的副本。');
+  if (late || latest < new Date(now - 2*86400000).toISOString().slice(0,10))
+    warnings.push('日报只更新到 ' + latest + '，请检查巡检运行记录。');
+  else if (latest < yesterday) warnings.push('昨天的日报预计在 08:30 巡检结束后生成。');
+  el('notice').hidden = !warnings.length;
+  el('notice').textContent = warnings.join(' ');
+  const last = report.days[0];
+  el('verdict').textContent = latest + ' ' + ({
+    failed:'有任务失败。请查看下方的失败时段和上方的在读日期。',
+    partial:'有工作尚未完成或缺少记录。系统会按计划继续补采。',
+    complete:'各项巡检通过，无需处理。',
+    missing:'缺少运行记录，需要维护者核对巡检任务。',
+  }[last.status] || '运行情况未知。');
+  el('history').replaceChildren();
+  report.days.slice(0,14).forEach((day,i) => {
+    const box = add(el('history'),'details','');
+    box.open = i === 0;
+    const heading = add(box,'summary',day.day);
+    add(heading,'span',labels[day.status] || '未知','pill ' + day.status);
+    const line = (name,value) => add(add(box,'div',name,'line'),'b',value);
+    if (day.issues?.length) {
+      const list = add(box,'ul','');
+      for (const issue of day.issues) add(list,'li',issue);
+    }
+    line('中段补扫成功 / 待扫页数',count(day.midrange?.okPages)+' / '+count(day.midrange?.duePages));
+    if (day.midrange?.oldestDays != null) line('最久未扫',count(day.midrange.oldestDays)+' 天');
+    line('退出核实 / 补回本数',count(day.exits?.verified)+' / '+count(day.exits?.restored));
+    line('可搜新增 / 退出本数',count(day.movement?.entered)+' / '+count(day.movement?.exited));
+    line('封面解码成功 / 抽测张数',day.cover?.tested != null ? count(day.cover.decoded)+' / '+count(day.cover.tested) : '未测');
+    if (day.study?.slots != null) line('实验时段 / 同书交集',count(day.study.slots)+' / '+count(day.study.matched));
+  });
+}
+const remote = 'https://raw.githubusercontent.com/qianxu566-debug/touxian-ta/main/data/status.json';
+const valid = data => data?.days?.length && Number.isFinite(Date.parse(data.generatedAt));
+let saved, fresh;
+function showLatest(){
+  if (saved && (!fresh || saved.generatedAt > fresh.generatedAt)) render(saved,true);
+  else if (fresh) render(fresh,false);
+}
+get('../data/status.json').then(data => {
+  if (valid(data)) saved = data;
+}).catch(()=>{}).finally(showLatest);
+get(remote).then(data => {
+  if (!valid(data)) throw Error();
+  fresh = data;
+  showLatest();
+}).catch(() => {
+  if (!saved) el('stamp').textContent = '日报暂时无法读取，请稍后刷新。';
+});
+</script>
+</html>
