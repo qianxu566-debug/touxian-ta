@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { gunzipSync } from 'node:zlib';
 import { bestCoverExpiryMs, cnDay, detailReaderCount, fetchJson, MIN_READERS, readGzJson, runPool, UNAVAIL_HIDE_DAYS } from './lib.mjs';
 
 export const STUDY_SLOTS = ['05:23', '09:23', '13:23', '17:23'];
@@ -10,6 +11,18 @@ const DAY_MS = 86400000;
 const TEN_MINUTES = 600000;
 const validCount = n => Number.isSafeInteger(n) && n >= 0;
 const dayTime = day => Date.parse(day + 'T00:00:00+08:00');
+const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const emptySlot = reason => ({ samples:[], attempts:0, reason });
+
+function slotWindow(day, slot) {
+  const index = STUDY_SLOTS.indexOf(slot);
+  if (index < 0) return null;
+  const start = Date.parse(day + 'T' + slot + ':00+08:00');
+  const end = index + 1 < STUDY_SLOTS.length
+    ? Date.parse(day + 'T' + STUDY_SLOTS[index + 1] + ':00+08:00')
+    : dayTime(day) + DAY_MS;
+  return {start,end};
+}
 
 export function selectPanel(rows, excluded = []) {
   const omit = new Set(excluded);
@@ -54,7 +67,7 @@ export function comparePanel(samples) {
 }
 
 export function studyBusinessReady(catalog, details, day, slot, now) {
-  if (!catalog || !details?.rows || details.quality?.reviewReason === 'paused') return false;
+  if (!Array.isArray(catalog?.books) || !details?.rows || details.quality?.reviewReason === 'paused') return false;
   const health = catalog.healthV1?.[day];
   const phases = ['ranks','watermark','sdk'];
   if (slot >= '13:23') phases.push('midrange');
@@ -62,8 +75,8 @@ export function studyBusinessReady(catalog, details, day, slot, now) {
   if (!phases.every(phase => health?.[phase]?.status === 'complete')) return false;
   if (catalog.crawlProgress?.deep?.done === false || catalog.crawlProgress?.watermark?.done === false) return false;
   const start = Date.parse(day + 'T05:23:00+08:00');
-  const books = new Map((catalog.books || [])
-    .filter(book => book.readers >= MIN_READERS && (book.unavailDays || 0) < UNAVAIL_HIDE_DAYS)
+  const books = new Map(catalog.books
+    .filter(book => book?.readers >= MIN_READERS && (book.unavailDays || 0) < UNAVAIL_HIDE_DAYS)
     .map(book => [String(book.id), book]));
   let covered = 0, expiring = 0;
   for (const [id,book] of books) {
@@ -77,12 +90,13 @@ export function studyBusinessReady(catalog, details, day, slot, now) {
 
 function rankSamples(history, day) {
   const ranks = new Map();
-  for (const scope of history?.scopes || []) {
-    if (scope.ok === false) continue;
+  if (!Array.isArray(history?.scopes)) return ranks;
+  for (const scope of history.scopes) {
+    if (!Array.isArray(scope?.rows) || scope.ok === false) continue;
     const at = Date.parse(scope.observed);
     if (!Number.isFinite(at) || cnDay(at) !== day) continue;
-    for (const row of scope.rows || []) {
-      if (!validCount(row.readers)) continue;
+    for (const row of scope.rows) {
+      if (!validCount(row?.readers)) continue;
       const id = String(row.id);
       if (!ranks.has(id)) ranks.set(id, []);
       ranks.get(id).push({value:row.readers, at});
@@ -96,11 +110,12 @@ export async function collectSlot({
   claimed = false, budget = 0, deadline = 0, busy = false,
 }) {
   const started = now();
-  const slotAt = Date.parse(day + 'T' + slot + ':00+08:00');
-  if (!STUDY_SLOTS.includes(slot) || cnDay(started) !== day || started < slotAt) {
-    return {samples:[], attempts:0, reason:'outside-slot'};
+  const window = slotWindow(day, slot);
+  if (!window || cnDay(started) !== day || started < window.start || started >= window.end) {
+    return emptySlot('outside-slot');
   }
-  if (!claimed) return {samples:[], attempts:0, reason:'slot-not-claimed'};
+  if (!claimed) return emptySlot('slot-not-claimed');
+  const slotAt = window.start;
   const rankRows = rankSamples(history, day);
   const pending = new Set(details?.provisional || []);
   const samples = panel.map((id, index) => {
@@ -111,7 +126,7 @@ export async function collectSlot({
     return {id, day, slot, group:index < 50 ? 'hot' : 'other', at:reuse ? at : null, detail:reuse ? row[1] : null, rank:null, rankAt:null};
   });
   let attempts = 0;
-  const stopAt = Math.min(started + 90000, deadline - 300000, dayTime(day) + DAY_MS);
+  const stopAt = Math.min(started + 90000, deadline - 300000, window.end);
   const cap = Number.isSafeInteger(budget) ? Math.max(0, Math.min(budget, 100)) : 0;
   let reason = busy ? 'business-incomplete' : cap === 0 ? 'budget-unconfirmed' : null;
   let nextRequestAt = started;
@@ -153,37 +168,77 @@ export async function collectSlot({
   return {samples,attempts,reason,started,elapsedMs:now() - started};
 }
 
-async function main() {
-  const start = process.env.STUDY_START_DAY;
-  const day = process.env.TX_PLAN_DAY;
-  const slot = process.env.TX_PLAN_SLOT;
-  const now = Date.now();
+function readOptional(file) {
+  try { return readGzJson(file); }
+  catch { return undefined; }
+}
+
+function readDailyDetails(file, day) {
+  if (path.basename(file) !== day + '.json.gz') return { reason:'detail-snapshot-invalid' };
+  if (!fs.existsSync(file)) return { reason:'detail-snapshot-missing' };
+  const details = readOptional(file);
+  if (details?.date !== day || !isRecord(details.rows) ||
+      (details.provisional != null && !Array.isArray(details.provisional))) {
+    return { reason:'detail-snapshot-invalid' };
+  }
+  return {details};
+}
+
+export async function captureStudy({env = process.env, root = '.', now = Date.now, request = fetchJson} = {}) {
+  const start = env.STUDY_START_DAY;
+  const day = env.TX_PLAN_DAY;
+  const slot = env.TX_PLAN_SLOT;
+  const started = now();
   if (!/^\d{4}-\d{2}-\d{2}$/.test(start || '') || !Number.isFinite(dayTime(start)) ||
-      cnDay(dayTime(start)) !== start || day !== cnDay(now) || !STUDY_SLOTS.includes(slot) ||
-      now < dayTime(start) || now >= dayTime(start) + 7 * DAY_MS ||
-      process.env.TX_STUDY_CLAIMED !== 'true') return;
+      cnDay(dayTime(start)) !== start || day !== cnDay(started) || !STUDY_SLOTS.includes(slot) ||
+      started < dayTime(start) || started >= dayTime(start) + 7 * DAY_MS ||
+      env.TX_STUDY_CLAIMED !== 'true') return;
   const baseDay = cnDay(dayTime(start) - DAY_MS);
-  const basePath = path.join('data', 'days', baseDay + '.json.gz');
-  const read = file => fs.existsSync(file) ? readGzJson(file) : undefined;
-  const base = read(basePath);
-  const baselineSha256 = base ? createHash('sha256').update(fs.readFileSync(basePath)).digest('hex') : null;
-  const expectedHash = process.env.STUDY_BASELINE_SHA256;
-  const baseMatches = baselineSha256 && baselineSha256 === expectedHash;
-  const details = baseMatches ? read(path.join('data', 'days', day + '.json.gz')) : undefined;
-  const budget = Number(process.env.TX_STUDY_REQUEST_BUDGET);
-  const businessComplete = baseMatches && budget > 0 && process.env.TX_STUDY_BUSINESS_COMPLETE === 'true' &&
-    studyBusinessReady(read('catalog.gz'), details, day, slot, now);
-  const result = baseMatches ? await collectSlot({
-    panel:selectPanel(base.rows || {}, base.unavailable),
+  const metadata = {day,slot,start,baseDay,baselineSha256:null};
+  const output = result => ({...metadata,...result});
+  const basePath = path.join(root, 'data', 'days', baseDay + '.json.gz');
+  let baselineBytes, baseline;
+  try { baselineBytes = fs.readFileSync(basePath); }
+  catch { return output(emptySlot('baseline-missing')); }
+  const expectedHash = env.STUDY_BASELINE_SHA256 || '';
+  metadata.baselineSha256 = createHash('sha256').update(baselineBytes).digest('hex');
+  if (!/^[0-9a-f]{64}$/i.test(expectedHash) || metadata.baselineSha256 !== expectedHash.toLowerCase()) {
+    return output(emptySlot('baseline-unconfirmed'));
+  }
+  try { baseline = JSON.parse(gunzipSync(baselineBytes)); }
+  catch { return output(emptySlot('baseline-unconfirmed')); }
+  if (baseline?.date !== baseDay || !isRecord(baseline.rows) ||
+      (baseline.unavailable != null && !Array.isArray(baseline.unavailable))) {
+    return output(emptySlot('baseline-unconfirmed'));
+  }
+  const window = slotWindow(day, slot);
+  if (started < window.start || started >= window.end) return output(emptySlot('outside-slot'));
+  const detailFile = env.TX_STUDY_DETAIL_FILE
+    ? path.resolve(root, env.TX_STUDY_DETAIL_FILE)
+    : path.join(root, 'data', 'days', day + '.json.gz');
+  const {details,reason} = readDailyDetails(detailFile, day);
+  const budget = reason ? 0 : Number(env.TX_STUDY_REQUEST_BUDGET);
+  const businessComplete = budget > 0 && env.TX_STUDY_BUSINESS_COMPLETE === 'true' &&
+    studyBusinessReady(readOptional(path.join(root, 'catalog.gz')), details, day, slot, started);
+  const result = await collectSlot({
+    panel:selectPanel(baseline.rows, baseline.unavailable),
     day, slot, claimed:true,
     details,
-    history:read(path.join('history', day + '.json.gz')),
+    history:readOptional(path.join(root, 'history', day + '.json.gz')),
     budget,
-    deadline:Number(process.env.TX_STUDY_DEADLINE_MS) || 0,
+    now, request,
+    deadline:Number(env.TX_STUDY_DEADLINE_MS) || 0,
     busy:budget > 0 && !businessComplete,
-  }) : {samples:[], attempts:0, reason:base ? 'baseline-unconfirmed' : 'baseline-missing'};
+  });
+  if (reason && result.reason === 'budget-unconfirmed') result.reason = reason;
+  return output(result);
+}
+
+async function main() {
+  const result = await captureStudy();
+  if (!result) return;
   const output = process.argv[2] || 'reader-study.json';
-  fs.writeFileSync(output, JSON.stringify({day,slot,start,baseDay,baselineSha256,...result}) + '\n');
+  fs.writeFileSync(output, JSON.stringify(result) + '\n');
 }
 
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) await main();

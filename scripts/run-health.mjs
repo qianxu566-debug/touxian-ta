@@ -7,7 +7,12 @@ const HOUR = 3600000;
 const DAY = 24 * HOUR;
 const RETRY_DELAY = 30 * 60000;
 const publishWorkflows = new Set(['pages.yml', 'refresh-12h.yml', 'debut-radar.yml']);
+const planRejectionReasons = new Set([
+  'unknown-workflow', 'invalid-dispatch-metadata', 'missing-run-created-at', 'unmatched-cron', 'past-business-day',
+]);
 const beijingDay = ms => new Date(ms + 8 * HOUR).toISOString().slice(0, 10);
+
+export const safePlanRejectionReason = reason => planRejectionReasons.has(reason) ? reason : 'other';
 
 export function plannedSlots(workflow, day) {
   const midnight = Date.parse(day + 'T00:00:00+08:00');
@@ -44,8 +49,8 @@ function matchesCron(plan, cron) {
 }
 
 export function resolveRunSlot({workflow, event, cron, createdAt, scheduledTime, taskKey, now = Date.now()} = {}) {
-  const invalid = reason => ({status: 'invalid', reason});
   const day = beijingDay(now);
+  const invalid = reason => ({status: 'invalid', day, reason});
   if (!scheduledTime && !taskKey && event !== 'schedule') return {status: 'manual', day};
   if (!publishWorkflows.has(workflow)) return invalid('unknown-workflow');
   let plan;
@@ -123,6 +128,7 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
   if (process.env.GITHUB_ENV) {
     const fields = {
       TX_PLAN_STATUS: result.status,
+      TX_PLAN_REASON: result.reason,
       TX_PLAN_DAY: result.day,
       TX_PLAN_SLOT: result.slot,
       TX_PLAN_KEY: result.key,

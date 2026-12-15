@@ -19,6 +19,7 @@ Outputs in _site/:
 import gzip
 import hashlib
 import json
+import os
 import shutil
 import sys
 import time
@@ -2280,6 +2281,17 @@ boot_payload = {
 if out.resolve() != cwd:
     write_startup(out, boot_payload)
 
+if os.environ.get('GITHUB_ACTIONS') == 'true':
+    data_dir = out / 'data'
+    assets = ('catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz')
+    publication = {
+        'runId': os.environ['GITHUB_RUN_ID'],
+        'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
+        'sha256': {name: hashlib.sha256((data_dir / name).read_bytes()).hexdigest()
+                   for name in assets},
+    }
+    (data_dir / 'publication.json').write_text(json.dumps(publication) + '\n', encoding='utf-8')
+
 print(
     json.dumps(
         {
@@ -2319,7 +2331,6 @@ print(
 )
 
 # Publish diagnostic evidence separately from the public site.
-import os
 if os.environ.get('GITHUB_STEP_SUMMARY') and Path('scripts/collection-report.mjs').exists():
     import subprocess
     try:

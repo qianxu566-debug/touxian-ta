@@ -202,7 +202,16 @@ jobs:
           TX_STUDY_CLAIMED: 'true'
           TX_STUDY_BUSINESS_COMPLETE: 'true'
           TX_STUDY_REQUEST_BUDGET: ${{ vars.STUDY_REQUEST_BUDGET }}
-        run: node scripts/reader-study.mjs reader-study.json
+        run: |
+          [[ "$TX_PLAN_DAY" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || exit 1
+          mkdir -p "$RUNNER_TEMP/reader-study"
+          export TX_STUDY_DETAIL_FILE="$RUNNER_TEMP/reader-study/$TX_PLAN_DAY.json.gz"
+          # A queued refresh can have checked out before today's snapshot was committed.
+          if timeout 20s git fetch --no-tags origin main &&
+              git show "FETCH_HEAD:data/days/$TX_PLAN_DAY.json.gz" > "$TX_STUDY_DETAIL_FILE.tmp"; then
+            mv "$TX_STUDY_DETAIL_FILE.tmp" "$TX_STUDY_DETAIL_FILE"
+          fi
+          node scripts/reader-study.mjs reader-study.json
       - uses: actions/upload-artifact@v4
         id: study_upload
         continue-on-error: true

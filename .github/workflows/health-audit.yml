@@ -25,5 +25,28 @@ jobs:
         if: always() && hashFiles('audit.json') != ''
         with:
           name: health-audit-latest
-          path: audit.json
+          path: |
+            audit.json
+            study-summary.json
+          retention-days: 16
+  cover-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --prefix scripts/frontend --ignore-scripts --no-audit --no-fund
+      - name: 抽测正式域名封面解码
+        timeout-minutes: 6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NODE_PATH: scripts/frontend/node_modules
+        run: node server/test-browser/live-cover-probe.cjs cover-probe.json
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('cover-probe.json') != ''
+        with:
+          name: cover-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cover-probe.json
           retention-days: 16

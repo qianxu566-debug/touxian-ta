@@ -6,7 +6,8 @@ import {fileURLToPath} from 'node:url';
 import {cnDay, readGzJson} from './lib.mjs';
 import {summarizeExitAudit} from './audit-exits.mjs';
 import {comparePanel, STUDY_SLOTS} from './reader-study.mjs';
-import {plannedSlots} from './run-health.mjs';
+import {summarizeStudyWindows} from './study-report.mjs';
+import {plannedSlots, safePlanRejectionReason} from './run-health.mjs';
 
 const workflows = ['pages.yml', 'refresh-12h.yml', 'debut-radar.yml'];
 const failedRun = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
@@ -19,29 +20,47 @@ const phaseReasons = new Set([
   'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
   'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
 ]);
-const sumPhaseKeys = ['status', 'okPages', 'duePages', 'remaining'];
+const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays'];
+const phaseStatuses = new Set(['pending', 'partial', 'complete', 'failed', 'skipped']);
+const nonnegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
+
+function rejectedRunCounts(runs) {
+  const rejected = {};
+  for (const run of runs) {
+    if (run.planStatus !== 'invalid') continue;
+    const reason = safePlanRejectionReason(run.planReason);
+    rejected[reason] = (rejected[reason] || 0) + 1;
+  }
+  return rejected;
+}
 
 export function summarizeDay({day, expected = [], runs = [], phases = {}, metrics = {}}) {
   const reasons = [];
   if (!runs.length) return {status: 'missing', reasons: ['no-runs']};
   const statuses = [];
+  const attributedRuns = runs.filter(run => !['invalid', 'manual'].includes(run.planStatus));
   for (const target of expected) {
     const key = typeof target === 'string' ? target : target.key;
-    const matches = runs.filter(run => run.key === key);
+    const matches = attributedRuns.filter(run => run.key === key);
     if (matches.some(run => run.publish === 'success')) continue;
     // A guarded skip only proves a task was unnecessary when earlier work
     // meets the same purpose; old unknown or cancelled attempts stay visible.
     if (matches.some(run => run.guarded && run.conclusion === 'success')
       && typeof target !== 'string' && target.fallbackFor
-      && runs.some(run => run.key === target.fallbackFor && run.publish === 'success')) continue;
+      && attributedRuns.some(run => run.key === target.fallbackFor && run.publish === 'success')) continue;
     const failed = matches.some(run => failedRun.has(run.conclusion) || failedRun.has(run.publish));
     statuses.push(failed ? 'failed' : 'partial');
     reasons.push((failed ? 'run-failed:' : matches.length ? 'publish-unconfirmed:' : 'slot-missing:') + key);
   }
-  if (runs.some(run => !run.key)) {
+  if (attributedRuns.some(run => !run.key)) {
     reasons.push('unattributed-runs');
     statuses.push('partial');
+  }
+  const rejected = rejectedRunCounts(runs);
+  if (Object.keys(rejected).length) {
+    statuses.push('partial');
+    reasons.push(...Object.keys(rejected).sort().map(reason => 'plan-rejected:' + reason));
   }
   for (const key of phaseKeys) {
     const required = ['ranks', 'watermark', 'sdk', 'midrange', 'rotation', 'debutA', 'debutB', 'debutC', 'debutD'].includes(key)
@@ -52,9 +71,9 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
       reasons.push((phases[key] ? 'phase-incomplete:' : 'phase-unreported:') + key);
     }
   }
-  if (metrics.coverProbe?.tested == null) {
+  if (metrics.coverProbe?.status !== 'passed') {
     statuses.push('partial');
-    reasons.push('cover-probe-missing');
+    reasons.push(metrics.coverProbe?.status === 'failed' ? 'cover-probe-below-target' : 'cover-probe-missing');
   }
   if (!metrics.searchable) {
     statuses.push('partial');
@@ -67,14 +86,18 @@ function readGz(file) {
   return fs.existsSync(file) ? readGzJson(file) : null;
 }
 
-function projectedPhases(source = {}) {
-  return Object.fromEntries(phaseKeys.filter(key => Object.hasOwn(source, key)).map(key => [
-    key,
-    {
-      ...Object.fromEntries(sumPhaseKeys.filter(field => Object.hasOwn(source[key], field)).map(field => [field, source[key][field]])),
-      ...(source[key].reason ? {reason: phaseReasons.has(source[key].reason) ? source[key].reason : 'other'} : {}),
-    },
-  ]));
+export function projectedPhases(source = {}) {
+  return Object.fromEntries(phaseKeys.filter(key => source[key] && typeof source[key] === 'object').map(key => {
+    const row = source[key];
+    const phase = Object.fromEntries(numericPhaseKeys.filter(field => nonnegativeInteger(row[field])).map(field => [field, row[field]]));
+    if (phaseStatuses.has(row.status)) phase.status = row.status;
+    if (row.reason) phase.reason = phaseReasons.has(row.reason) ? row.reason : 'other';
+    const {completed, total} = row.cursor || {};
+    if (nonnegativeInteger(completed) && nonnegativeInteger(total) && completed <= total) {
+      phase.cursor = {completed, total};
+    }
+    return [key, phase];
+  }));
 }
 
 function normalizedProbe(probe) {
@@ -102,9 +125,13 @@ function normalizedProbe(probe) {
 
 export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons}) {
   const day = plan.day;
+  if (plan.status === 'invalid') {
+    return {day, key: plan.key || null, planStatus: 'invalid', planReason: safePlanRejectionReason(plan.reason)};
+  }
   return {
     day,
     key: plan.key || null,
+    ...(['scheduled', 'manual'].includes(plan.status) ? {planStatus: plan.status} : {}),
     guarded,
     slotStatus: pool?.healthV1?.[day]?.slots?.[plan.key]?.status ?? catalog?.healthV1?.[day]?.slots?.[plan.key]?.status ?? null,
     phases: projectedPhases({...catalog?.healthV1?.[day], ...pool?.healthV1?.[day]}),
@@ -202,22 +229,64 @@ export function collectActions({repo, branch, from, dir, gh = execFileSync}) {
       });
     }
   }
-  return {history, reports};
+  const probes = {};
+  try {
+    const filters = new URLSearchParams({branch, created: '>=' + from + 'T00:00:00+08:00', per_page: '100'});
+    const endpoint = 'repos/' + repo + '/actions/';
+    for (const run of api(endpoint + 'workflows/health-audit.yml/runs?' + filters, 'workflow_runs')) {
+      if (!run.conclusion || run.id === Number(process.env.GITHUB_RUN_ID)) continue;
+      try {
+        const name = 'cover-probe-' + run.id + '-' + run.run_attempt;
+        if (!api(endpoint + 'runs/' + run.id + '/artifacts?per_page=100', 'artifacts')
+          .some(asset => asset.name === name && !asset.expired)) continue;
+        const dest = path.join(dir, name);
+        call(['run', 'download', String(run.id), '--repo', repo, '--name', name, '--dir', dest]);
+        const probe = verifiedCoverProbe(JSON.parse(fs.readFileSync(path.join(dest, 'cover-probe.json'), 'utf8')));
+        if (probe && (!probes[probe.day] || probe.measuredAt > probes[probe.day].measuredAt)) probes[probe.day] = probe;
+      } catch {
+        console.warn('独立封面制品暂不可读。');
+      }
+    }
+  } catch {
+    console.warn('独立封面运行记录暂不可读。');
+  }
+  return {history, reports, probes};
 }
 
-function auditDays({reports, history = {}, lastDay, limit}) {
+export function verifiedCoverProbe(probe) {
+  const at = Date.parse(probe?.measuredAt);
+  const published = Date.parse(probe?.publication?.publishedAt);
+  if (!Number.isFinite(at) || !Number.isFinite(published) || published > at ||
+      cnDay(at) !== probe.day || !/^\d+$/.test(String(probe.publication.runId)) ||
+      !/^\d+$/.test(String(probe.publication.runAttempt)) || !Array.isArray(probe.cohorts) ||
+      probe.cohorts.length !== 2 || !['passed','failed'].includes(probe.status)) return null;
+  const cohorts = probe.cohorts.map(row => normalizedProbe({
+    tested:row.tested, decoded:row.decoded, firstPassDecoded:row.firstPass,
+    failedDomains:Object.fromEntries(Object.entries(row.hosts || {}).map(([host, count]) => [host, count?.failed])),
+  }));
+  if (cohorts.some(row => !row || row.tested !== 150 || row.firstPassDecoded == null)) return null;
+  return {
+    day:probe.day, measuredAt:probe.measuredAt, publication:probe.publication, cohorts,
+    tested:300, decoded:cohorts[0].decoded + cohorts[1].decoded,
+    firstPassDecoded:cohorts[0].firstPassDecoded + cohorts[1].firstPassDecoded,
+    status:cohorts.every(row => row.decoded >= 149) ? 'passed' : 'failed',
+  };
+}
+
+function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
   const results = {};
   const metricsForDay = day => {
     const runs = (reports[day] || []).sort((a,b) => a.completedAt.localeCompare(b.completedAt));
-    const phases = Object.assign({}, ...runs.map(run => run.phases));
-    const published = runs.filter(run => run.publish === 'success');
+    const usable = runs.filter(run => run.planStatus !== 'invalid');
+    const phases = Object.assign({}, ...usable.map(run => run.phases));
+    const published = usable.filter(run => run.publish === 'success');
     return {
       runs, phases,
-      coverProbe: runs.findLast(run => run.coverProbe)?.coverProbe,
-      exitAudit: runs.findLast(run => run.exitAudit)?.exitAudit,
+      coverProbe: probes[day] || usable.findLast(run => run.coverProbe)?.coverProbe,
+      exitAudit: usable.findLast(run => run.exitAudit)?.exitAudit,
       exitReasons: Object.assign({}, ...published.map(run => run.exitReasons)),
       searchable: published.findLast(run => run.searchable)?.searchable,
-      readerStudies: runs.flatMap(run => run.readerStudies || []),
+      readerStudies: usable.flatMap(run => run.readerStudies || []),
     };
   };
   for (let delta = limit - 1; delta >= 0; delta--) {
@@ -230,7 +299,7 @@ function auditDays({reports, history = {}, lastDay, limit}) {
     const movement = catalogMovement(metricsForDay(yesterday(day)).searchable, searchable, exitReasons);
     results[day] = {
       ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe}}),
-      phases, coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
+      phases, rejectedRuns: rejectedRunCounts(runs), coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
       readerStudy: summarizeStudy(day, readerStudies),
     };
   }
@@ -264,9 +333,14 @@ export function summarizeStudy(day, reports) {
 }
 
 function snapshot(file, args) {
+  const plan = {day: process.env.TX_PLAN_DAY || cnDay(), key: process.env.TX_PLAN_KEY,
+    status: process.env.TX_PLAN_STATUS, reason: process.env.TX_PLAN_REASON};
+  if (plan.status === 'invalid') {
+    fs.writeFileSync(file, JSON.stringify(captureRun({plan})) + '\n');
+    return;
+  }
   const catalog = readGz(args.catalog || 'catalog.gz');
   const pool = readGz(args.pool || 'debut-pool.json.gz');
-  const plan = {day: process.env.TX_PLAN_DAY || cnDay(), key: process.env.TX_PLAN_KEY};
   const rawExits = catalog?.exitsV1?.[plan.day] || {};
   const exits = Object.fromEntries(Object.entries(rawExits).map(([id, record]) => [
     id, record?.reason ?? (Number.isFinite(record?.readers) && record.readers < 8000 ? 'below' : null),
@@ -296,14 +370,28 @@ export function renderAuditSummary(results) {
   const latest = days.at(-1);
   if (!latest) return lines.join('\n') + '\n';
   const [day, result] = latest;
+  if (result.coverProbe?.cohorts) {
+    const probe = result.coverProbe;
+    lines.push('', '### 独立封面抽测', '', '实测时间 ' + probe.measuredAt + '，发布批次 ' + probe.publication.runId + '。');
+    for (const [index, batch] of probe.cohorts.entries()) {
+      const failed = Object.entries(batch.failedDomains).map(([host, count]) => host + ' ' + count).join('、');
+      lines.push('- 第 ' + (index + 1) + ' 组首轮 ' + batch.firstPassDecoded + ' / ' + batch.tested +
+        '，最终 ' + batch.decoded + ' / ' + batch.tested + '。' + (failed ? '失败域名 ' + failed + '。' : ''));
+    }
+  }
   lines.push('', '### ' + day + ' 采集分项', '',
-    '|分项|状态|成功页|到期页|剩余页|停止原因|', '|---|---|---:|---:|---:|---|');
+    '|分项|状态|成功页|已用页配额|到期页|剩余页|最老已知（天）|完成分区|停止原因|', '|---|---|---:|---:|---:|---:|---:|---|---|');
   for (const key of phaseKeys) {
     const row = result.phases?.[key];
     if (!row && key === 'deep' && !result.reasons.includes('phase-unreported:deep')) continue;
-    lines.push('|' + [key, row?.status ?? '未报告', row?.okPages ?? '未知', row?.duePages ?? '未知',
-      row?.remaining ?? '未知', row?.reason ?? '未知'].join('|') + '|');
+    const cursor = row?.cursor ? row.cursor.completed + ' / ' + row.cursor.total : '未知';
+    lines.push('|' + [key, row?.status ?? '未报告', row?.okPages ?? '未知', row?.attemptedPages ?? '未知',
+      row?.duePages ?? '未知', row?.remaining ?? '未知', row?.oldestDays ?? '未知', cursor, row?.reason ?? '未知'].join('|') + '|');
   }
+  const rejected = Object.entries(result.rejectedRuns || {}).sort(([a], [b]) => a.localeCompare(b));
+  if (rejected.length) lines.push('', '被拒绝的调度记录 ' + rejected.map(([reason, count]) => reason + ' × ' + count).join('、') + '。');
+  const exits = result.exitAudit;
+  if (exits) lines.push('', '历史退出核验已入队 ' + exits.queued + ' 本，待核实 ' + exits.pending + ' 本，待重试 ' + exits.retry + ' 本。');
   const movement = result.movement;
   if (movement) lines.push('', '新增 ' + movement.entered + ' 本，退出 ' + movement.exited + ' 本。退出原因按低于水线、已确认不可用、未知分别为 ' +
     [movement.reasons.below, movement.reasons.unavailable, movement.reasons.unknown].join(' / ') + ' 本。');
@@ -341,7 +429,21 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     }
     const results = auditDays({...data, lastDay: day, limit});
     fs.writeFileSync(args.out || 'audit.json', JSON.stringify(results, null, 2) + '\n');
-    const summary = renderAuditSummary(results);
+    const windows = summarizeStudyWindows(Object.values(data.reports || {}).flat()
+      .flatMap(run => run.readerStudies || []));
+    const studyLines = windows.flatMap(window => [
+      '', '### 七天实验汇总 · ' + window.start,
+      window.mixedBaseline ? '实验制品的基线不一致，暂停汇总。' : '达标日 ' + window.qualifiedDays + ' / 7。',
+      '|业务日|四时段同书交集|缺制品时段|', '|---|---:|---|',
+      ...window.days.map(day => '|' + [day.day, day.matched ?? '未知', day.missingSlots.join('、') || '无'].join('|') + '|'),
+      ...(window.enoughEvidence ? [
+        '', '|样本|可比书次|在读有变化|榜单与详情可比|两者不同|', '|---|---:|---:|---:|---:|',
+        ...Object.entries(window.statistics).map(([group, row]) =>
+          '|' + [{all:'全部',hot:'热门',other:'其余'}[group],row.matched,row.changed,row.rankPairs,row.rankDifferent].join('|') + '|'),
+      ] : ['', '样本未达到评价时段的条件。']),
+    ]);
+    const summary = renderAuditSummary(results) + studyLines.join('\n') + '\n';
+    if (windows.length) fs.writeFileSync('study-summary.json', JSON.stringify(windows, null, 2) + '\n');
     if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
     console.log(summary);
   }

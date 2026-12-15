@@ -16,8 +16,18 @@ test('unknown records are queued once per day, never auto-added',()=>{
  assert.equal(books.size,0);
 });
 test('missing day and stalled midrange are visible',()=>{
- const report=renderDailyReport({day:'2026-12-14',catalog:{healthV1:{'2026-12-14':{midrange:{status:'partial',okPages:0,reason:'empty'}}}}});
- assert.match(report,/missing/);assert.match(report,/partial/);assert.match(report,/empty/);
+ const day='2026-12-14';
+ const report=renderDailyReport({day,catalog:{
+   healthV1:{[day]:{midrange:{status:'partial',okPages:0,attemptedPages:50,duePages:2,reason:'empty-streak'},
+     watermark:{status:'partial',okPages:187,cursor:{completed:61,total:80}}}},
+   supplement:{date:day,exitChecks:100,midrange:{one:{deepest:4,pages:{3:'2026-12-03'}}}},
+ }});
+ assert.match(report,/missing/);
+ assert.match(report,/\|midrange\|partial\|0\|50\|2\|未知\|empty-streak\|/);
+ assert.match(report,/\|watermark\|partial\|187\|未知\|未知\|61 \/ 80\|未知\|/);
+ assert.match(report,/当前到期 2 页.*日期不明 1 页.*最长 11 天/);
+ assert.match(report,/未取得逐书记录/);
+ assert.match(report,/额度已用 100 \/ 100/);
 });
 
 test('reader report distinguishes raw pairs, verified pairs and searchable coverage', () => {

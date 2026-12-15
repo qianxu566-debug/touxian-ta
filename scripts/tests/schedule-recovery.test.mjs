@@ -21,13 +21,17 @@ test('the audit summary exposes backlog, exit evidence and experiment slots', ()
     '2026-12-14': {status:'partial',reasons:[]},
     '2026-12-15': {
       status:'partial', reasons:['cover-probe-missing'],
-      phases:{midrange:{status:'partial',okPages:0,duePages:8,remaining:8,reason:'rate-limited'}},
+      phases:{midrange:{status:'partial',okPages:0,attemptedPages:4,duePages:8,remaining:8,oldestDays:11,reason:'rate-limited'},
+        watermark:{status:'partial',okPages:42,cursor:{completed:12,total:80}}},
+      rejectedRuns:{'past-business-day':2},
       movement:{entered:3,exited:2,net:1,reasons:{below:0,unavailable:1,unknown:1}},
       readerStudy:{slots:[{slot:'09:23',valid:0,attempts:0,elapsedMs:15,reason:'budget'}]},
     },
   });
-  assert.match(summary, /\|midrange\|partial\|0\|8\|8\|rate-limited\|/);
-  assert.match(summary, /\|rotation\|未报告\|未知\|未知\|未知\|未知\|/);
+  assert.match(summary, /\|midrange\|partial\|0\|4\|8\|8\|11\|未知\|rate-limited\|/);
+  assert.match(summary, /\|watermark\|partial\|42\|未知\|未知\|未知\|未知\|12 \/ 80\|/);
+  assert.match(summary, /\|rotation\|未报告\|(?:未知\|){7}/);
+  assert.match(summary, /past-business-day × 2/);
   assert.match(summary, /新增 3 本，退出 2 本/);
   assert.match(summary, /\|09:23\|0\|0\|15\|budget\|/);
   assert.match(summary, /\|2026-12-15\|partial\|1\|未测\|未知\|/);
@@ -83,6 +87,34 @@ test('audit distinguishes missing day, failed publish, partial coverage and unte
   assert.ok(partial.reasons.includes('publish-unconfirmed:' + slot));
   assert.ok(partial.reasons.includes('cover-probe-missing'));
   assert.equal(summarizeDay({day, expected, runs:[{key:slot, conclusion:'failure', publish:'failure'}]}).status,'failed');
+});
+
+test('invalid and manual dispatches cannot satisfy a planned slot', () => {
+  const rejected = captureRun({plan:{day,key:slot,status:'invalid',reason:'past-business-day'},
+    catalog:{healthV1:{[day]:{midrange:{status:'complete'}}}}});
+  assert.deepEqual(rejected,{day,key:slot,planStatus:'invalid',planReason:'past-business-day'});
+  assert.equal(captureRun({plan:{day,status:'invalid',reason:'https://example.org/secret'}}).planReason,'other');
+  const manual = captureRun({plan:{day,status:'manual'}});
+  const status = summarizeDay({day,expected:[slot],runs:[{...rejected,publish:'success'},{...manual,publish:'success'}]});
+  assert.ok(status.reasons.includes('plan-rejected:past-business-day'));
+  assert.ok(status.reasons.includes('slot-missing:' + slot));
+  assert.ok(!status.reasons.includes('unattributed-runs'));
+  const retry = summarizeDay({day,expected:[slot],runs:[{...rejected,publish:'success'}, {key:slot,publish:'success'}]});
+  assert.ok(!retry.reasons.includes('slot-missing:' + slot));
+});
+
+test('health capture exports only safe phase counters and progress', () => {
+  const catalog = {healthV1:{[day]:{
+    midrange:{status:'partial',attemptedPages:50,okPages:41,duePages:35,oldestDays:9,cursor:13,reason:'quota-backlog'},
+    watermark:{status:'partial',okPages:42,cursor:{completed:61,total:80,private:'ignored'},reason:'https://example.org/secret'},
+    deep:{status:'bad|table',okPages:-1,remaining:'unknown',cursor:{completed:100,total:80}},
+  }}};
+  const {phases} = captureRun({plan:{day,key:slot},catalog});
+  assert.deepEqual(phases,{
+    midrange:{status:'partial',attemptedPages:50,okPages:41,duePages:35,oldestDays:9,reason:'quota-backlog'},
+    watermark:{status:'partial',okPages:42,cursor:{completed:61,total:80},reason:'other'},
+    deep:{},
+  });
 });
 
 test('exit audit separates queue, verification and actual restoration', () => {

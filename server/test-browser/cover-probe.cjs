@@ -1,14 +1,16 @@
 const {chromium}=require('playwright-core');
 const {gunzipSync}=require('node:zlib');
-async function probeCovers({books,covers,limit=150,concurrency=3,timeoutMs=12000}) {
+async function probeCovers({books,covers,limit=150,concurrency=3,timeoutMs=12000,
+  retryConcurrency=2,maxDurationMs=Infinity,channel=process.env.BROWSER_CHANNEL||(process.platform==='win32'?'msedge':'chrome')}) {
   const sorted=[...books].sort((a,b)=>b.readers-a.readers);
   const chosen=new Set(sorted.slice(0,Math.min(limit,90)));
   const remaining=limit-chosen.size,tail=sorted.slice(chosen.size);
   for(let i=0;i<Math.min(remaining,tail.length);i++)chosen.add(tail[Math.floor((i+.5)*tail.length/Math.min(remaining,tail.length))]);
-  const browser=await chromium.launch({channel:'msedge',headless:true,args:['--no-proxy-server']});
+  const browser=await chromium.launch({channel,headless:true,timeout:20000,args:['--no-proxy-server']});
   try {
     const pg=await browser.newPage();
-    return await pg.evaluate(async({jobs,timeoutMs,concurrency})=>{
+    return await pg.evaluate(async({jobs,timeoutMs,concurrency,retryConcurrency,maxDurationMs})=>{
+      const deadline=performance.now()+maxDurationMs;
       async function run(items,n,recheck){
         async function work(){
           while(items.length){
@@ -16,7 +18,9 @@ async function probeCovers({books,covers,limit=150,concurrency=3,timeoutMs=12000
             pic.referrerPolicy='no-referrer';
             const status=await new Promise(done=>{
               if(!row.url)return done('missing');
-              const timer=setTimeout(()=>{done('timeout');pic.removeAttribute('src');},timeoutMs);
+              const remaining=deadline-performance.now();
+              if(remaining<=0)return done('time-budget');
+              const timer=setTimeout(()=>{done('timeout');pic.removeAttribute('src');},Math.min(timeoutMs,remaining));
               const finish=result=>{clearTimeout(timer);done(result)};
               pic.onload=()=>pic.decode().then(()=>finish(pic.naturalWidth?'ok':'decode_error'),()=>finish('decode_error'));
               pic.onerror=()=>finish('decode_error');
@@ -29,9 +33,10 @@ async function probeCovers({books,covers,limit=150,concurrency=3,timeoutMs=12000
         await Promise.all(Array.from({length:n},work));
       }
       await run([...jobs],concurrency,false);
-      await run(jobs.filter(j=>j.status!=='ok'),2,true);
+      await run(jobs.filter(j=>j.status!=='ok'),retryConcurrency,true);
       return jobs.map(({url,...rest})=>rest);
-    },{jobs:[...chosen].map(({id})=>({id,url:covers[id],host:covers[id]?new URL(covers[id]).hostname:'',recovered:false})),timeoutMs,concurrency});
+    },{jobs:[...chosen].map(({id})=>({id,url:covers[id],host:covers[id]?new URL(covers[id]).hostname:'',recovered:false})),
+      timeoutMs,concurrency,retryConcurrency,maxDurationMs});
   } finally {await browser.close()}
 }
 module.exports={probeCovers};
