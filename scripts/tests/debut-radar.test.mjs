@@ -486,6 +486,10 @@ test('planned debut slots survive delayed start and prioritize C with D reserved
   pool.healthV1[day].debutC = {status:'complete'};
   pool.healthV1[day].debutD = {status:'complete'};
   assert.deepEqual(selectDebutPhases(pool,day,schedule.slot), ['debutD','debutB']);
+  pool.healthV1[day].debutB = {status:'complete'};
+  assert.deepEqual(selectDebutPhases(pool,day,schedule.slot), []);
+  delete pool.healthV1[day].debutC;
+  assert.deepEqual(selectDebutPhases(pool,day,schedule.slot), ['debutC','debutD']);
 });
 
 test('late primary trigger keeps A and B even after fallback clock hour', () => {

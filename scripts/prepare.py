@@ -307,7 +307,7 @@ for day_str in kept_rank_dates:
 day_files = sorted(Path('data/days').glob('????-??-??.json.gz'))[-35:]
 daily_obs = {}  # date_str -> {id: (readers, words_or_None)}
 daily_unavail = {}  # date_str -> set(id)
-from reader_delta import daily_delta, debut_daily_delta, is_reader_count
+from reader_delta import daily_delta, debut_daily_delta, is_reader_count, reason_counts
 reader_meta = {}
 daily_targets = {}
 for f in day_files:
@@ -2292,11 +2292,17 @@ if out.resolve() != cwd:
         'observed': boot_payload['stats']['observed'],
         'comparable': boot_payload['stats']['readerDeltaVisible'],
     }
+    reasons = reason_counts((book['id'] for book in ge8k_books), trends_books,
+                            latest_date == build_day_cn)
+    if reasons:
+        assert sum(reasons.values()) == reader_status['books']
+        assert reasons['detail_pair'] == reader_status['comparable']
+        reader_status['reasons'] = reasons
     (out / 'data' / 'reader-status.json').write_text(json.dumps(reader_status), encoding='utf-8')
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
     data_dir = out / 'data'
-    assets = ('catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz')
+    assets = ('catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz', 'cover-backups.json.gz')
     publication = {
         'runId': os.environ['GITHUB_RUN_ID'],
         'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],

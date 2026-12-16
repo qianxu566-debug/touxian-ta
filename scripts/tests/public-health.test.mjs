@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import {verifiedCoverProbe} from '../health-audit.mjs';
 import {publicHealth} from '../public-health.mjs';
 
 test('public reports group scheduled events and omit raw source values', () => {
@@ -35,4 +36,22 @@ test('only the newest fourteen dates appear, with zero distinct from unknown', (
   assert.deepEqual(report.days[0].exits, {verified:0, restored:null});
   assert.deepEqual(report.days[0].study, {slots:null, matched:null});
   assert.throws(() => publicHealth({}));
+});
+
+test('cover audit preserves only internally consistent aggregate recovery evidence', () => {
+  const failure = {tls:2,network:0,http:0,timeout:0,decode:0,unknown:0,missing:0};
+  const batch = {tested:150,firstPass:148,decoded:149,alternateRecovered:1,retryRecovered:0,firstErrors:failure};
+  const raw = {day:'2026-12-16',measuredAt:'2026-12-16T02:00:00Z',backupVerified:true,
+    status:'passed',publication:{runId:1,runAttempt:1,publishedAt:'2026-12-16T01:00:00Z'},
+    cohorts:[batch,{...batch,decoded:150,retryRecovered:1}]};
+  const verified = verifiedCoverProbe(raw);
+  assert.equal(verified.status,'passed');
+  assert.equal(verified.decoded,299);
+  assert.equal(verified.alternateRecovered,2);
+  assert.equal(verified.retryRecovered,1);
+  assert.equal(verified.firstErrors.tls,4);
+  assert.equal(verifiedCoverProbe({...raw,cohorts:[batch,{...batch,retryRecovered:1}]}),null);
+  const failed = verifiedCoverProbe({...raw,cohorts:[{...batch,decoded:148,alternateRecovered:0},raw.cohorts[1]]});
+  assert.equal(failed.decoded,298);
+  assert.equal(failed.status,'failed');
 });

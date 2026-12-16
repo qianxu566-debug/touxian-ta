@@ -1,7 +1,7 @@
 /**
  * Cloudflare Worker Cron Dispatcher for touxian-ta.
  * Replaces drifting/dropped free GitHub Actions `on.schedule` triggers with exact-minute
- * `workflow_dispatch` API calls across 2 Cron Triggers (fits Free Plan 5-trigger limit).
+ * `workflow_dispatch` API calls across 3 Cron Triggers (fits Free Plan 5-trigger limit).
  */
 
 const SLOT_BY_UTC_HOUR = Object.freeze({
@@ -23,11 +23,17 @@ const DEEP_WEEKLY_SLOT = Object.freeze({
   inputs: { mode: 'deep', only_if_needed: 'true' },
 });
 
+const AUDIT_SLOT = Object.freeze({
+  workflow: 'health-audit.yml', label: '独立巡检', inputs: {},
+});
+const AUDIT_CRON = '30 0,3 * * *';
+
 export function slotIdentity(workflow, ts) {
   const beijing = new Date(ts + 8 * 3600000).toISOString();
   const day = beijing.slice(0, 10);
   const slot = beijing.slice(11, 16);
   const task = ({
+    'health-audit.yml': { '08:30': 'audit', '11:30': 'audit' },
     'pages.yml': { '03:53': 'deep', '05:23': 'daily', '10:23': 'daily' },
     'refresh-12h.yml': Object.fromEntries(
       ['01:23','05:23','09:23','13:23','17:23','21:23'].map(time => [time, 'refresh'])
@@ -44,6 +50,10 @@ export function resolveDispatchTarget(cronOrMs, scheduledTimeMs = Date.now()) {
   const utcDay = d.getUTCDay();
   const utcHour = d.getUTCHours();
   const utcMin = d.getUTCMinutes();
+  const audit = utcMin === 30 && (utcHour === 0 || utcHour === 3);
+  if (cronOrMs === AUDIT_CRON || (typeof cronOrMs === 'number' && audit)) {
+    return audit ? AUDIT_SLOT : null;
+  }
   const deep = utcDay === 6 && utcHour === 19 && utcMin === 53;
   if (typeof cronOrMs !== 'number' && cronOrMs === '53 19 * * 6') return deep ? DEEP_WEEKLY_SLOT : null;
   if (typeof cronOrMs === 'number' && deep) return DEEP_WEEKLY_SLOT;
@@ -107,7 +117,7 @@ export default {
       return Response.json({
         ok: true,
         service: 'touxianta-cron-dispatcher',
-        slots: Object.keys(SLOT_BY_UTC_HOUR).length + 1,
+        slots: Object.keys(SLOT_BY_UTC_HOUR).length + 3,
       });
     }
     return new Response('Not Found', { status: 404 });
@@ -126,7 +136,7 @@ export default {
         );
         return;
       }
-      const dispatchTarget = env?.SCHEDULE_METADATA === 'true'
+      const dispatchTarget = (env?.SCHEDULE_METADATA === 'true' || target === AUDIT_SLOT)
         ? withScheduleMetadata(target, controller.scheduledTime) : target;
       const result = await dispatchWorkflow(dispatchTarget, env);
       console.log(

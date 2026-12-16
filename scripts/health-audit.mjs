@@ -4,7 +4,8 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {cnDay, readGzJson} from './lib.mjs';
-import {summarizeExitAudit} from './audit-exits.mjs';
+import {dailyDelivery, readerSample} from './health-signals.mjs';
+import {reconcileExits, summarizeExitAudit} from './audit-exits.mjs';
 import {comparePanel, STUDY_SLOTS} from './reader-study.mjs';
 import {summarizeStudyWindows} from './study-report.mjs';
 import {plannedSlots, safePlanRejectionReason} from './run-health.mjs';
@@ -20,7 +21,7 @@ const phaseReasons = new Set([
   'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
   'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
 ]);
-const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays'];
+const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays', 'newDuePages', 'unknownPages'];
 const phaseStatuses = new Set(['pending', 'partial', 'complete', 'failed', 'skipped']);
 const nonnegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
@@ -123,7 +124,7 @@ function normalizedProbe(probe) {
   return {tested: probe.tested, firstPassDecoded, decoded: probe.decoded, failedDomains: Object.fromEntries(failedDomains)};
 }
 
-export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons}) {
+export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons, sample, daily = {}}) {
   const day = plan.day;
   if (plan.status === 'invalid') {
     return {day, key: plan.key || null, planStatus: 'invalid', planReason: safePlanRejectionReason(plan.reason)};
@@ -138,6 +139,12 @@ export function captureRun({plan, catalog, pool, searchable, probe, guarded = fa
     // Valueless IDs make the set diff possible without exposing response data.
     searchable: Array.isArray(searchable) ? [...new Set(searchable.map(String).filter(id => /^\d+$/.test(id)))] : null,
     coverProbe: normalizedProbe(probe),
+    ...(readerSample(day,sample) ? {readerSample:readerSample(day,sample)} : {}),
+    ...(daily.saved ? {dailySaved:true} : {}),
+    ...(daily.replay === 'rebuild' ? {dailyReplay:'rebuild'} : {}),
+    ...(['observe','restore-observe','stop'].includes(daily.action) ? {discoveryAction:daily.action} : {}),
+    ...(['ok','source-error','limited','unknown'].includes(daily.outcome) ? {discoveryOutcome:daily.outcome} : {}),
+    ...(catalog?.exitAudit?.byId ? {exitReconciled:reconcileExits(catalog.exitAudit,searchable,day)} : {}),
     exitAudit: catalog?.exitAudit?.byId ? summarizeExitAudit(catalog.exitAudit) : null,
     exitAuditEvidence: Boolean(catalog?.exitAudit?.byId),
     exitReasons: catalog ? Object.fromEntries(Object.entries(exitReasons || {}).filter(([id, reason]) =>
@@ -266,8 +273,28 @@ export function verifiedCoverProbe(probe) {
     failedDomains:Object.fromEntries(Object.entries(row.hosts || {}).map(([host, count]) => [host, count?.failed])),
   }));
   if (cohorts.some(row => !row || row.tested !== 150 || row.firstPassDecoded == null)) return null;
+  const categories = ['tls','network','http','timeout','decode','unknown','missing'];
+  const diagnostic = probe.backupVerified === true && probe.cohorts.every((row,index) =>
+    nonnegativeInteger(row.alternateRecovered) && nonnegativeInteger(row.retryRecovered) &&
+    row.alternateRecovered + row.retryRecovered === cohorts[index].decoded - cohorts[index].firstPassDecoded &&
+    categories.every(key => nonnegativeInteger(row.firstErrors?.[key])) &&
+    categories.reduce((sum,key) => sum + row.firstErrors[key],0) === 150 - cohorts[index].firstPassDecoded);
+  const sums = Object.fromEntries(categories.map(key => [key,
+    diagnostic ? probe.cohorts.reduce((sum,row) => sum + row.firstErrors[key],0) : null]));
+  if (probe.backupVerified === true && !diagnostic) return null;
+  if (diagnostic) for (let i = 0; i < cohorts.length; i++) {
+    const row = probe.cohorts[i];
+    Object.assign(cohorts[i], {
+      alternateRecovered:row.alternateRecovered, retryRecovered:row.retryRecovered,
+      firstErrors:Object.fromEntries(categories.map(key => [key,row.firstErrors[key]])),
+    });
+  }
   return {
     day:probe.day, measuredAt:probe.measuredAt, publication:probe.publication, cohorts,
+    backupVerified:diagnostic,
+    alternateRecovered:diagnostic ? cohorts.reduce((sum,row) => sum + row.alternateRecovered,0) : null,
+    retryRecovered:diagnostic ? cohorts.reduce((sum,row) => sum + row.retryRecovered,0) : null,
+    ...(diagnostic ? {firstErrors:sums} : {}),
     tested:300, decoded:cohorts[0].decoded + cohorts[1].decoded,
     firstPassDecoded:cohorts[0].firstPassDecoded + cohorts[1].firstPassDecoded,
     status:cohorts.every(row => row.decoded >= 149) ? 'passed' : 'failed',
@@ -286,6 +313,11 @@ function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
       coverProbe: probes[day] || usable.findLast(run => run.coverProbe)?.coverProbe,
       exitAudit: usable.findLast(run => run.exitAudit &&
         (run.exitAuditEvidence === true || Number(run.exitAudit.verified) > 0))?.exitAudit,
+      readerSample: published.findLast(run => run.readerSample)?.readerSample,
+      exitReconciled: published.findLast(run => run.exitReconciled)?.exitReconciled,
+      delivery: dailyDelivery(usable, day),
+      discoveryRecovered: usable.some(run => run.discoveryAction === 'restore-observe' &&
+        run.publish === 'success' && readerSample(day,run.readerSample)),
       exitReasons: Object.assign({}, ...published.map(run => run.exitReasons)),
       searchable: published.findLast(run => run.searchable)?.searchable,
       readerStudies: usable.flatMap(run => run.readerStudies || []),
@@ -297,12 +329,13 @@ function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
       results[day] = history[day];
       continue;
     }
-    const {runs, phases, searchable, coverProbe, exitAudit, exitReasons, readerStudies} = metricsForDay(day);
+    const {runs, phases, searchable, coverProbe, exitAudit, exitReasons, readerStudies, readerSample, exitReconciled, delivery, discoveryRecovered} = metricsForDay(day);
     const movement = catalogMovement(metricsForDay(yesterday(day)).searchable, searchable, exitReasons);
     results[day] = {
       ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe}}),
       phases, rejectedRuns: rejectedRunCounts(runs), coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
       readerStudy: summarizeStudy(day, readerStudies),
+      readerSample, exitReconciled, delivery, discoveryRecovered,
     };
   }
   return results;
@@ -355,6 +388,14 @@ function snapshot(file, args) {
   const optionalJson = name => args[name] && fs.existsSync(args[name]) ? JSON.parse(fs.readFileSync(args[name], 'utf8')) : null;
   fs.writeFileSync(file, JSON.stringify(captureRun({
     plan, catalog, pool, exitReasons: exits, searchable: optionalJson('searchable') ?? searchable, probe: optionalJson('probe'),
+    sample: optionalJson('reader-status') ?? (() => {
+      try { return JSON.parse(fs.readFileSync(path.join(args['site-dir'] || '_site','data','reader-status.json'),'utf8')); }
+      catch { return null; }
+    })(),
+    daily: {
+      saved: process.env.TX_DAILY_SAVED === 'true', replay: process.env.TX_DAILY_REPLAY,
+      action: process.env.TX_DISCOVERY_ACTION, outcome: process.env.TX_DISCOVERY_OUTCOME,
+    },
     guarded: process.env.TX_GUARDED === 'true',
   })) + '\n');
 }

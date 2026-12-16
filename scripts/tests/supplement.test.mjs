@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_LIMITS, recordSlicePageSuccess, supplementCatalog } from '../verify-candidates.mjs';
+import { DEFAULT_LIMITS, orderDue, recordSlicePageSuccess, supplementCatalog } from '../verify-candidates.mjs';
 
 const LEGACY_PILOT_LIMITS = {
   pageLimit: 50,
@@ -545,8 +545,8 @@ test('distributes midrange quota fairly across 4 slices by round-robin and prese
   assert.equal(pickedBySlice['1/261/0'][0], 12); // Oldest lastDay (2026-11-28) picked before 2026-12-01, ascending page
   assert.equal(pickedBySlice['1/261/0'][1], 15);
   assert.deepEqual(pickedBySlice['0/748/0'], [3, 4]);
-  assert.equal(pickedBySlice['1/261/0'].length, 7);
-  assert.equal(pickedBySlice['1/261/1'].length, 7);
+  assert.equal(pickedBySlice['1/261/0'].length, 8);
+  assert.equal(pickedBySlice['1/261/1'].length, 6);
   assert.equal(pickedBySlice['0/748/1'].length, 6);
 
   // Day 2 with equal large backlogs across all 4 slices: 22 pages split 6, 6, 5, 5 from saved offset, then 5, 5, 6, 6.
@@ -755,4 +755,79 @@ test('default cloud cruise limits enforce sdk=120, deep=180, midrange=160, page=
   assert.equal(res.summary.deepPages, 180);
   assert.equal(res.summary.midrangePages, 160);
   assert.equal(res.summary.pages, 460);
+});
+
+test('oldest known pages lead across slices while undated pages rotate', () => {
+  const rows = [
+    {key:'a', page:3, age:7},
+    {key:'b', page:4, age:12},
+    {key:'b', page:5, age:11},
+    {key:'c', page:3, age:null},
+    {key:'d', page:3, age:6},
+    {key:'c', page:4, age:null},
+    {key:'d', page:4, age:null},
+  ];
+  assert.deepEqual(orderDue(rows).map(({key, page}) => key + page), ['b4','c3','b5','d4','a3','c4']);
+  const ties = [{key:'a',page:3,age:12},{key:'b',page:3,age:12}];
+  assert.deepEqual(orderDue(ties, 1).map(({key}) => key), ['b','a']);
+});
+
+test('midrange keeps original newly due count and moves past a failed oldest page', async () => {
+  const today = '2026-12-16';
+  const now = Date.parse(today + 'T05:00:00Z');
+  const books = new Map([[reported, {}]]);
+  const catalog = {supplement:{midrange:{
+    '1/261/0':{deepest:3,pages:{3:'2026-12-09'}},
+    '1/261/1':{deepest:3,pages:{3:'2026-12-04'}},
+    '1/262/0':{deepest:3,pages:{3:'2026-99-01'}},
+    '1/263/0':{deepest:3,pages:{3:'2026-12-09'}}, // Inactive category excluded from the due count.
+  }}};
+  const reads = [];
+  const options = {
+    phases:['midrange'], clock:()=>now, limits:{midrangePageLimit:3},
+    async request(url) {
+      const q = new URL(url).searchParams;
+      const key = [q.get('gender'),q.get('category_id'),q.get('creation_status')].join('/');
+      reads.push(key);
+      if (key === '1/261/1') throw new Error('page unavailable');
+      const book_id = makeBookId(500 + reads.length);
+      books.set(book_id, {});
+      return {data:{code:0,data:{book_list:[{book_id}],has_more:true}}};
+    },
+  };
+  const taxonomy = [261,262].map(cid=>({gender:1,cid}));
+  await supplementCatalog(catalog, books, [], taxonomy, options);
+  assert.deepEqual(reads, ['1/261/1','1/262/0','1/261/0']);
+  assert.equal(catalog.supplement.midrange['1/261/1'].pages[3], '2026-12-04');
+  const result = catalog.healthV1[today].midrange;
+  assert.equal(result.newDuePages, 1);
+  assert.equal(result.unknownPages, 0);
+  assert.equal(result.duePages, 1);
+  assert.equal(result.oldestDays, 12);
+  assert.equal(result.okPages, 2);
+  await supplementCatalog(catalog, books, [], taxonomy, options);
+  assert.equal(reads.length, 3);
+  assert.equal(catalog.healthV1[today].midrange.newDuePages, 1);
+});
+
+test('midrange drops a result that arrives across the Beijing business day boundary', async () => {
+  const day = '2026-12-16';
+  const past = '2026-12-07';
+  const catalog = {supplement:{midrange:{'1/261/0':{deepest:4,pages:{3:past,4:past}}}}};
+  const books = new Map([[reported, {}]]);
+  const candidate = makeBookId(999);
+  let now = Date.parse(day + 'T23:59:59+08:00');
+  let requests = 0;
+  await supplementCatalog(catalog, books, [], [{gender:1,cid:261}], {
+    phases:['midrange'], clock:()=>now,
+    async request() {
+      requests++;
+      now += 1_000;
+      return {data:{code:0,data:{book_list:[{book_id:candidate}],has_more:true}}};
+    },
+  });
+  assert.equal(requests,1);
+  assert.equal(catalog.supplement.midrange['1/261/0'].pages[3],past);
+  assert.equal(catalog.supplement.pending[candidate],undefined);
+  assert.equal(catalog.healthV1[day].midrange.okPages,0);
 });

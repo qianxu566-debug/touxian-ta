@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classifyExits,queueHistoricalExits} from '../audit-exits.mjs';
+import {classifyExits,queueHistoricalExits,reconcileExits} from '../audit-exits.mjs';
 import {renderDailyReport} from '../collection-report.mjs';
 
 test('one last piece of evidence per exit',()=>{
@@ -38,4 +38,20 @@ test('reader report distinguishes raw pairs, verified pairs and searchable cover
  assert.match(report,/\u539f\u59cb\u6301\u5e73 2\/2/);
  assert.match(report,/\u8be6\u60c5\u6301\u5e73 1\/1/);
  assert.match(report,/1\/4.*25\.00%/);
+});
+
+test('threshold recovery requires same-day evidence and matching publication',()=>{
+  const day='2026-12-16';
+  const row={evidenceDay:day,status:'recovered',count:8000};
+  const audit={byId:{
+    '1':row,
+    '2':{...row,restored:true},
+    '3':{...row,restored:true},
+    '4':{...row,evidenceDay:'2026-12-15'},
+    '5':{...row,count:7999},
+  }};
+  assert.deepEqual(reconcileExits(audit,['1','2'],day),{already:1,restored:1,missing:1});
+  assert.deepEqual(reconcileExits(audit,[],day),{already:0,restored:0,missing:3});
+  assert.equal(reconcileExits(audit,null,day),null);
+  assert.equal(reconcileExits({},[],day),null);
 });

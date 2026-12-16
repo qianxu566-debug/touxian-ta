@@ -138,7 +138,43 @@ export function bestCoverExpiryMs(book) {
   );
 }
 
+function alternateExpiry(address, now) {
+  let value;
+  try { value = new URL(address).searchParams.get('x-expires'); } catch { return -1; }
+  if (value === null) return now + 86400000;
+  return /^[0-9]+$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) * 1000 : -1;
+}
+
+export function rememberAlternate(book, primary, candidate, now) {
+  const asset = coverAssetKey(primary);
+  if (!asset || asset === '/') return false;
+  if (typeof candidate !== 'string' || !candidate.startsWith('https://') || !sanitizeImageUrl(candidate)) return false;
+  const address = new URL(candidate);
+  const expiry = alternateExpiry(candidate, now);
+  if (address.username || address.password || address.hostname === new URL(primary).hostname ||
+      coverAssetKey(candidate) !== asset || expiry <= now) return false;
+  if (book.alternateCoverUrl && alternateExpiry(book.alternateCoverUrl, now) >= expiry) return false;
+  book.alternateCoverUrl = candidate;
+  return true;
+}
+
 export function updateCoverUrl(book, rawUrl, now = Date.now()) {
+  const fields = ['longCoverUrl', 'freshCoverUrl', 'coverUrl'];
+  const original = book.alternateCoverUrl;
+  // Preserve the caller's primary selection and consider previous addresses only as fallback candidates.
+  const candidates = [original, rawUrl, ...fields.map(field => book[field])];
+  const changed = updatePrimaryCoverUrl(book, rawUrl, now);
+  if (!candidates[0] && !sanitizeImageUrl(rawUrl)) return changed;
+  // Mirror the build's address ordering and default TTL for unsigned links.
+  const primary = fields.map(field => sanitizeImageUrl(book[field])).filter(Boolean)
+    .map(url => ({url, expiry: new URL(url).searchParams.has('x-expires') ? urlExpiresMs(url) : now + 86400000}))
+    .filter(row => row.expiry > now).sort((a, b) => b.expiry - a.expiry)[0]?.url;
+  delete book.alternateCoverUrl;
+  if (primary) for (const url of candidates) rememberAlternate(book, primary, url, now);
+  return changed || book.alternateCoverUrl !== original;
+}
+
+function updatePrimaryCoverUrl(book, rawUrl, now) {
   if (book.longCoverUrl && !sanitizeImageUrl(book.longCoverUrl)) delete book.longCoverUrl;
   if (book.freshCoverUrl && !sanitizeImageUrl(book.freshCoverUrl)) delete book.freshCoverUrl;
   if (book.coverUrl && !sanitizeImageUrl(book.coverUrl)) delete book.coverUrl;

@@ -69,6 +69,17 @@ if (isolated && !claimSlot(ledger,today,recoveryKey,startTime)) {
   process.exit(0);
 }
 let rateLimited = '';
+let explicitLimit = false;
+function reportDiscovery(outcome) {
+  if (process.env.TX_DISCOVERY_RESULT_FILE) {
+    fs.writeFileSync(process.env.TX_DISCOVERY_RESULT_FILE, outcome + '\n');
+  }
+}
+function stopDiscovery(outcome) {
+  reportDiscovery(outcome);
+  console.warn('[discovery] ' + outcome);
+  process.exit(1);
+}
 let consecutiveErrors = 0;
 let catalogMutated = false;
 const sdkBoardCandidates = new Map();
@@ -216,7 +227,7 @@ async function fetchHotOrder() {
       if (!data.data.has_more || ids.size === before) break;
       await sleep(180);
     } catch (e) {
-      if (e.rateLimited) rateLimited = e.message;
+      if (e.rateLimited) { rateLimited = e.message; explicitLimit = true; }
       break;
     }
   }
@@ -366,7 +377,7 @@ async function fetchRanksAndBoards() {
         entry.ok = rows.length > 0;
         if (entry.ok) rankOk++;
       } catch (e) {
-        if (e.rateLimited) rateLimited = e.message;
+        if (e.rateLimited) { rateLimited = e.message; explicitLimit = true; }
         entry.error = e.message;
       }
       snap.scopes = snap.scopes.filter((s) => s.key !== job.key);
@@ -430,7 +441,7 @@ async function fetchRanksAndBoards() {
         });
       snap.boards[3] = { observed, rows };
     } catch (e) {
-      if (e.rateLimited) rateLimited = e.message;
+      if (e.rateLimited) { rateLimited = e.message; explicitLimit = true; }
       console.warn(`[board 3] ${e.message}`);
     }
   }
@@ -489,7 +500,7 @@ async function fetchRanksAndBoards() {
       }
       if (byId.size) snap.boards[4] = { observed, rows: [...byId.values()] };
     } catch (e) {
-      if (e.rateLimited) rateLimited = e.message;
+      if (e.rateLimited) { rateLimited = e.message; explicitLimit = true; }
       console.warn(`[board 4] ${e.message}`);
     }
   }
@@ -638,6 +649,7 @@ async function watermarkCrawl(taxonomy,{phase,resume}) {
           if (!data.data.has_more) {cur.done=true; break;}
         } catch (e) {
           if (e.rateLimited) {
+            explicitLimit = true;
             rateLimited = e.message;
             break;
           }
@@ -778,7 +790,7 @@ async function sweepLongCovers() {
           offset += rows.length;
           if (rows.length < 100 || missStreak >= 3) break;
         } catch (e) {
-          if (e.rateLimited) rateLimited = e.message;
+          if (e.rateLimited) { rateLimited = e.message; explicitLimit = true; }
           break;
         }
       }
@@ -789,10 +801,21 @@ async function sweepLongCovers() {
 }
 
 // Main execution
-const taxonomy = await fetchTaxonomy();
+let taxonomy;
+try {
+  taxonomy = await fetchTaxonomy();
+} catch (error) {
+  if (!process.env.TX_DISCOVERY_RESULT_FILE) throw error;
+  if (error.rateLimited) stopDiscovery('limited');
+  if (error.status >= 500 && error.status <= 599) stopDiscovery('source-error');
+  throw error;
+}
 console.log(`[taxonomy] ${taxonomy.length} official main categories`);
 
-if (!taxonomy.length) throw Error('Empty taxonomy');
+if (!taxonomy.length) {
+  if (process.env.TX_DISCOVERY_RESULT_FILE) stopDiscovery('source-error');
+  throw Error('Empty taxonomy');
+}
 const hotIds = isolated || isDeep ? [] : await fetchHotOrder();
 if (!isolated && !isDeep) await fetchRanksAndBoards();
 if (!ranksOnly && !coverageOnly && !rateLimited && !isolated) {
@@ -831,6 +854,7 @@ if ((!ranksOnly || recovery) && !isDeep && (!rateLimited || sdkAfterWebFailure) 
   const phases = activeSlot==='primary'?['sdk']:activeSlot==='midrange'?['midrange']:activeSlot==='resume'?['rotation']:undefined;
   const limits = { sdkPageLimit:120,deepPageLimit:50,midrangePageLimit:50,pageLimit:220,delayMs:220 };
   const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits,phases,sdkBoardCandidates });
+  if (supplement.rateLimited) explicitLimit = true;
   if (supplement.rateLimited || ledger[today]?.rotation?.reason==='empty-streak') rateLimited = 'supplement-paused';
   maxMs += Date.now() - supplementStart;
   catalogMutated = true;
@@ -841,6 +865,7 @@ if (activeSlot==='resume' && !rateLimited) {
   if (prior?.deep && !prior.deep.done) await watermarkCrawl(taxonomy,{phase:'deep',resume:true});
   else if (prior?.watermark?.day===today && !prior.watermark.done) await watermarkCrawl(taxonomy,{phase:'watermark',resume:true});
 }
+if (explicitLimit && process.env.TX_DISCOVERY_RESULT_FILE) stopDiscovery('limited');
 if (cnDay(Date.now()) !== today) {
   console.warn('[discovery] crossed business day before catalog save');
   process.exit(1);
@@ -879,6 +904,7 @@ if (shouldWriteCatalog) {
   writeGzJson(catalogPath, catalog);
 }
 
+reportDiscovery('ok');
 const ge10k = kept.filter((b) => b.readers >= 10000).length;
 console.log(
   JSON.stringify({

@@ -25,3 +25,20 @@ def debut_daily_delta(rows, sources, pending_days, today):
     return daily_delta(
         current, previous, today, yesterday, sources.get(today), sources.get(yesterday),
         today in pending_days or yesterday in pending_days)
+
+
+DELTA_REASON_NAMES = ('detail_pair', 'no_today', 'no_yesterday', 'pending',
+                      'unverified_source', 'unknown')
+
+
+def reason_counts(ids, trends, current):
+    if not current:
+        return {}
+    counts = dict.fromkeys(DELTA_REASON_NAMES, 0)
+    for book_id in ids:
+        row = trends.get(book_id)
+        reason = row[9] if row and len(row) > 9 else 'unknown'
+        if reason == 'unverified_yesterday':
+            reason = 'pending'
+        counts[reason if reason in counts else 'unknown'] += 1
+    return counts

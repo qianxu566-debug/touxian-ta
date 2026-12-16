@@ -3,6 +3,13 @@ on:
   schedule:
     - cron: '30 0 * * *'
   workflow_dispatch:
+    inputs:
+      scheduled_time:
+        type: string
+        required: false
+      task_key:
+        type: string
+        required: false
 permissions:
   contents: read
   actions: read
@@ -10,7 +17,31 @@ concurrency:
   group: public-site-health-audit
   cancel-in-progress: false
 jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      decision: ${{ steps.gate.outputs.decision }}
+      business_day: ${{ steps.gate.outputs.business_day }}
+      audit_day: ${{ steps.gate.outputs.audit_day }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: 核对最新巡检结果
+        id: gate
+        env:
+          TX_AUDIT_KEY: ${{ inputs.task_key }}
+          TX_AUDIT_TIME: ${{ inputs.scheduled_time }}
+        run: |
+          git fetch --depth=1 origin main
+          git show FETCH_HEAD:data/status.json > latest-status.json || true
+          node scripts/audit-gate.mjs latest-status.json
   audit:
+    needs: gate
+    if: needs.gate.outputs.decision == 'run'
+
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -20,7 +51,8 @@ jobs:
           node-version: '24'
       - env:
           GH_TOKEN: ${{ github.token }}
-        run: node scripts/health-audit.mjs --out=audit.json
+          TX_AUDIT_DAY: ${{ needs.gate.outputs.audit_day }}
+        run: node scripts/health-audit.mjs --out=audit.json --day="$TX_AUDIT_DAY"
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('audit.json') != ''
         with:
@@ -30,7 +62,7 @@ jobs:
             study-summary.json
           retention-days: 16
   public-report:
-    needs: [audit, cover-probe]
+    needs: [gate, audit, cover-probe]
     if: always() && !cancelled() && github.ref == 'refs/heads/main' && needs.audit.result == 'success'
     permissions:
       contents: write
@@ -54,16 +86,33 @@ jobs:
           name: cover-probe-${{ github.run_id }}-${{ github.run_attempt }}
           path: audit-output
       - name: 更新中文运行日报
+        env:
+          TX_BUSINESS_DAY: ${{ needs.gate.outputs.business_day }}
         run: |
+          if [[ "$(TZ=Asia/Shanghai date +%F)" != "$TX_BUSINESS_DAY" ]]; then
+            echo '本次巡检已跨日，保留证据，等待下一轮日报'
+            exit 0
+          fi
           node scripts/public-health.mjs audit-output/audit.json data/status.json audit-output/cover-probe.json
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -- data/status.json
           if git diff --cached --quiet; then exit 0; fi
           git commit -m '更新运行日报 [skip ci]' -- data/status.json
-          git pull --rebase origin main
-          git push origin HEAD:main
+          if [[ "$(TZ=Asia/Shanghai date +%F)" != "$TX_BUSINESS_DAY" ]]; then exit 0; fi
+          if ! git push origin HEAD:main; then
+            git fetch origin main
+            if ! git diff --quiet HEAD^ origin/main -- data/status.json; then
+              echo '已有其他运行更新日报'
+              exit 0
+            fi
+            git rebase origin/main
+            if [[ "$(TZ=Asia/Shanghai date +%F)" != "$TX_BUSINESS_DAY" ]]; then exit 0; fi
+            git push origin HEAD:main
+          fi
   cover-probe:
+    needs: gate
+    if: needs.gate.outputs.decision == 'run'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:

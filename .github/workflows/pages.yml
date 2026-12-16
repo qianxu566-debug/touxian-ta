@@ -53,13 +53,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     outputs:
-      skipped: ${{ steps.guard.outputs.skip == 'true' || inputs.dry_run == true || steps.plan.outputs.status == 'invalid' || steps.slot.outputs.skip == 'true' }}
+      daily_day: ${{ steps.mode.outputs.value == 'daily' && steps.mode.outputs.day || '' }}
+      skipped: ${{ (steps.guard.outputs.skip == 'true' && steps.replay.outputs.decision != 'rebuild') || inputs.dry_run == true || steps.plan.outputs.status == 'invalid' || steps.slot.outputs.skip == 'true' }}
     steps:
       - name: 记录实验可用时间
         run: echo "TX_STUDY_DEADLINE_MS=$(( $(date +%s%3N) + 118*60*1000 ))" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 30
+          ref: ${{ (github.event_name == 'schedule' || inputs.task_key != '') && 'main' || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -145,6 +147,7 @@ jobs:
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: mode
         run: |
+          echo "day=$TX_PLAN_DAY" >> "$GITHUB_OUTPUT"
           if [[ "${{ github.event_name }}" == "push" ]]; then
             echo "value=deploy-only" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
@@ -163,16 +166,53 @@ jobs:
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
+      - name: 核对同日快照是否已采未发布
+        id: replay
+        if: steps.guard.outputs.skip == 'true' && steps.mode.outputs.value == 'daily' && steps.plan.outputs.status == 'scheduled'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        timeout-minutes: 2
+        run: |
+          [[ "$TX_PLAN_SLOT" == "10:23" ]] || exit 0
+          stage="$(mktemp -d)"
+          prior="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=daily-evidence-$TX_PLAN_DAY&per_page=100" --jq '[.artifacts[] | select(.expired == false)] | sort_by(.created_at) | last | .workflow_run.id // empty' 2>/dev/null)" || {
+            echo 'decision=review' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          claimed="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=daily-replay-$TX_PLAN_DAY&per_page=100" --jq 'any(.artifacts[]; .expired == false)' 2>/dev/null)" || {
+            echo 'decision=review' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          if [[ -n "$prior" ]]; then
+            gh run download "$prior" --name "daily-evidence-$TX_PLAN_DAY" --dir "$stage" 2>/dev/null || true
+          fi
+          git fetch origin main
+          if ! git diff --quiet HEAD FETCH_HEAD -- "data/days/$TX_PLAN_DAY.json.gz" "history/$TX_PLAN_DAY.json.gz"; then
+            echo 'decision=review' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          node scripts/daily-recovery.mjs replay "$stage/daily-evidence.json" "$claimed"
+      - name: 保留本日唯一补发布凭据
+        if: steps.replay.outputs.decision == 'rebuild'
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-replay-${{ env.TX_PLAN_DAY }}
+          path: slot-claim.txt
+          retention-days: 2
+          if-no-files-found: error
       - name: 书库水线发现与榜单采集
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'deep' || steps.mode.outputs.value == 'covers-only'))
         run: |
           case "${{ steps.mode.outputs.value }}" in
             deep)        node scripts/discover.mjs catalog.gz --deep --max-minutes=40 ;;
-            daily)       node scripts/discover.mjs catalog.gz --max-minutes=15 ;;
             covers-only) node scripts/discover.mjs catalog.gz --ranks-only ;;
           esac
-      - name: 全库并发采集在读、字数、标签与国内直链封面
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
+      - name: 日更采集并隔离已知发现故障
+        id: discovery
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'daily'
+        run: node scripts/daily-recovery.mjs collect
+      - name: 深扫在读、字数、标签与国内直链封面
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'deep')
         run: |
           node scripts/observe.mjs catalog.gz --concurrency=10 --delay=60 --max-minutes=55
       - name: 仅刷新即将过期的封面直链
@@ -184,32 +224,64 @@ jobs:
         continue-on-error: true
         run: |
           node scripts/backfill-dates.mjs catalog.gz 1500 --concurrency=6
+      - name: 记录待发布日更快照的校验值
+        if: steps.discovery.outcome == 'success'
+        run: node scripts/daily-recovery.mjs evidence daily-evidence.json
       - name: 更新滚动 Release 书目资产
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
         env:
           GH_TOKEN: ${{ github.token }}
+          SAVE_MODE: ${{ steps.mode.outputs.value }}
         run: |
           python3 scripts/check_intro_coverage.py --source-only catalog.gz
+          if [[ "$SAVE_MODE" == 'daily' ]]; then
+            test "$(TZ=Asia/Shanghai date +%F)" = "$TX_PLAN_DAY"
+          fi
           if ! gh release view catalog-latest >/dev/null 2>&1; then
             gh release create catalog-latest --title "最新书目快照" --notes "自动滚动更新的 catalog.gz（不占 Git 历史体积）"
           fi
           gh release upload catalog-latest catalog.gz --clobber
       - name: 提交轻量历史快照与元数据
+        id: saved
+        env:
+          SAVE_MODE: ${{ steps.mode.outputs.value }}
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
         run: |
+          if [[ "$SAVE_MODE" == 'daily' ]]; then
+            test "$(TZ=Asia/Shanghai date +%F)" = "$TX_PLAN_DAY"
+          fi
           git add data/days data/book-dates.json.gz data/hot.json history
           if ! git diff --cached --quiet; then
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git commit -qm "保存每日在读快照、榜单与开书日期"
-            git pull --rebase origin main
-            git push
+            if ! git push origin HEAD:main; then
+              git fetch origin main
+              touched=(data/days data/book-dates.json.gz data/hot.json history)
+              if git diff --quiet HEAD FETCH_HEAD -- "${touched[@]}"; then
+                echo '远端已保存同一批快照。'
+              elif git diff --quiet HEAD^ FETCH_HEAD -- "${touched[@]}"; then
+                node -e 'if(process.env.TX_PLAN_DAY !== new Date(Date.now()+28800000).toISOString().slice(0,10)) process.exit(1)'
+                git rebase FETCH_HEAD
+                git push origin HEAD:main
+              else
+                echo '::error::远端已有不同快照，停止重试。'
+                exit 1
+              fi
+            fi
+          fi
+          if [[ "$SAVE_MODE" == 'daily' ]]; then
+            echo 'saved=true' >> "$GITHUB_OUTPUT"
           fi
       - name: 编译静态站与紧凑趋势索引
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' || steps.replay.outputs.decision == 'rebuild')
         env:
           GH_TOKEN: ${{ github.token }}
+          TX_DAILY_REPLAY: ${{ steps.replay.outputs.decision }}
         run: |
+          if [[ "$TX_DAILY_REPLAY" == 'rebuild' ]]; then
+            node -e 'if(process.env.TX_PLAN_DAY !== new Date(Date.now()+28800000).toISOString().slice(0,10)) process.exit(1)'
+          fi
           gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
           python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
           bash scripts/check-reader.sh
@@ -230,7 +302,7 @@ jobs:
           print(f"核验通过: {len(cat['books'])} 本书, 备胎包={fb_size / 1024 / 1024:.2f}MB, 有效封面={valid}/{len(cat['books'])} (总库>8k={total}), 趋势基准日={tr.get('latestDate')}, 趋势覆盖={len(tr.get('books', {}))} 本")
           PY
       - uses: actions/upload-pages-artifact@v3
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true')
+        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' || steps.replay.outputs.decision == 'rebuild')
         with:
           path: _site
       - name: 预留实验时段
@@ -296,10 +368,22 @@ jobs:
         continue-on-error: true
         timeout-minutes: 1
         run: echo '七天实验步骤失败，检查预留、采样或上传日志。正式发布按业务结果判断。' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('daily-evidence.json') != ''
+        with:
+          name: daily-evidence-${{ env.TX_PLAN_DAY }}
+          path: daily-evidence.json
+          retention-days: 2
+          overwrite: true
       - name: 保留巡检证据
         if: always() && inputs.dry_run != true
         env:
-          TX_GUARDED: ${{ steps.guard.outputs.skip }}
+          TX_GUARDED: ${{ steps.guard.outputs.skip == 'true' && steps.replay.outputs.decision != 'rebuild' }}
+          TX_DISCOVERY_OUTCOME: ${{ steps.discovery.outputs.outcome }}
+          TX_DISCOVERY_ACTION: ${{ steps.discovery.outputs.action }}
+          TX_DAILY_REPLAY: ${{ steps.replay.outputs.decision }}
+          TX_DAILY_SAVED: ${{ steps.saved.outputs.saved }}
+          TX_DAILY_EVIDENCE: daily-evidence.json
         run: node scripts/health-audit.mjs --snapshot=health.json
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('health.json') != ''
@@ -315,5 +399,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
+      - name: 拒绝跨日日更发布
+        if: needs.build.outputs.daily_day != ''
+        env:
+          DAILY_DAY: ${{ needs.build.outputs.daily_day }}
+        run: test "$(TZ=Asia/Shanghai date +%F)" = "$DAILY_DAY"
       - id: deploy
         uses: actions/deploy-pages@v4

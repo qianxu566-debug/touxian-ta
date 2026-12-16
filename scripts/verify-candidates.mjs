@@ -27,7 +27,10 @@ const dayMs = 86_400_000;
 
 function dayDiff(fromDay, toDay) {
   if (typeof fromDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(fromDay)) return Infinity;
-  return Math.floor((Date.parse(`${toDay}T00:00:00Z`) - Date.parse(`${fromDay}T00:00:00Z`)) / dayMs);
+  const fromMs = Date.parse(`${fromDay}T00:00:00Z`);
+  const toMs = Date.parse(`${toDay}T00:00:00Z`);
+  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || new Date(fromMs).toISOString().slice(0, 10) !== fromDay) return Infinity;
+  return Math.floor((toMs - fromMs) / dayMs);
 }
 
 function signatureHash(signature) {
@@ -40,6 +43,19 @@ function ensureSupplementState(catalog, today) {
   state.cursors ??= {};
   state.sdkCursors ??= {};
   state.midrange ??= {};
+  if (state.date !== today || !state.midrangeNewDueBySlice) {
+    const newDueBySlice = {};
+    for (const [key, sliceState] of Object.entries(state.midrange)) {
+      let count = 0;
+      for (const [page, lastDay] of Object.entries(sliceState.pages ?? {})) {
+        const index = Number(page);
+        if (Number.isInteger(index) && index >= MIDRANGE_START_PAGE && index <= sliceState.deepest &&
+            dayDiff(lastDay, today) === MIDRANGE_DUE_DAYS) count++;
+      }
+      if (count) newDueBySlice[key] = count;
+    }
+    state.midrangeNewDueBySlice = newDueBySlice;
+  }
   if (state.date !== today) {
     Object.assign(state, {
       date: today,
@@ -150,21 +166,41 @@ function parseListResponse(res, state, key, pageIndex) {
   return { ok: true, hasMore, signature, rows: parsedRows };
 }
 
-function pickDueMidrangePage(sliceState, today, sliceKey, skippedInRun) {
-  let bestPage = -1;
-  let bestDay = '';
-  for (let pg = MIDRANGE_START_PAGE; pg <= sliceState.deepest; pg++) {
-    if (skippedInRun.has(`${sliceKey}#${pg}`)) continue;
-    const rawDay = sliceState.pages[pg];
-    const age = dayDiff(rawDay, today);
-    if (age < MIDRANGE_DUE_DAYS) continue;
-    const normDay = Number.isFinite(age) ? rawDay : '';
-    if (bestPage === -1 || normDay < bestDay || (normDay === bestDay && pg < bestPage)) {
-      bestPage = pg;
-      bestDay = normDay;
+// Known overdue pages use last-success age across all categories. Undated
+// pages use a separate rotation so legacy cursors cannot starve known work.
+export function orderDue(rows, offset = 0) {
+  const keys = [...new Set(rows.map(({key}) => key))];
+  const start = keys.length ? ((offset % keys.length) + keys.length) % keys.length : 0;
+  const ranks = new Map(keys.map((key, index) => [key, (index + keys.length - start) % keys.length]));
+  function rotateSlices(group) {
+    const byKey = new Map();
+    for (const row of group) {
+      if (!byKey.has(row.key)) byKey.set(row.key, []);
+      byKey.get(row.key).push(row);
     }
+    const groups = [...byKey.keys()].sort((a, b) => ranks.get(a) - ranks.get(b))
+      .map(key => byKey.get(key).sort((a, b) => a.page - b.page));
+    const ordered = [];
+    const longest = Math.max(0, ...groups.map(rows => rows.length));
+    for (let i = 0; i < longest; i++) {
+      for (const rows of groups) if (rows[i]) ordered.push(rows[i]);
+    }
+    return ordered;
   }
-  return bestPage;
+  const byAge = new Map();
+  for (const row of rows) {
+    if (!Number.isFinite(row.age) || row.age < MIDRANGE_DUE_DAYS) continue;
+    if (!byAge.has(row.age)) byAge.set(row.age, []);
+    byAge.get(row.age).push(row);
+  }
+  const known = [...byAge.keys()].sort((a, b) => b - a).flatMap(age => rotateSlices(byAge.get(age)));
+  const undated = rotateSlices(rows.filter(row => row.age === null));
+  const ordered = [];
+  for (let i = 0; i < Math.max(known.length, undated.length); i++) {
+    if (known[i]) ordered.push(known[i]);
+    if (undated[i]) ordered.push(undated[i]);
+  }
+  return ordered;
 }
 
 export async function supplementCatalog(catalog, books, hotIds, taxonomy, options = {}) {
@@ -519,28 +555,28 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
 
   // Stage C: Midrange rescan (Pages 4..deepest due >= 7d, round-robin across all slices).
   if (phases.includes('midrange') && slices.length && (isolatedMid || getDueIds().length === 0) && webEmptyStreak < 5) {
-    const skippedInRun = new Set();
-    while (available() && state.pages < lim.pageLimit && state.midrangePages < lim.midrangePageLimit && webEmptyStreak < 5) {
+    const offset = (state.midrangeOffset ?? 0) % slices.length;
+    const sliceByKey = new Map(slices.map((slice, idx) => [slice.key, {slice, idx}]));
+    const rows = [];
+    for (let i = 0; i < slices.length; i++) {
+      const {key} = slices[(offset + i) % slices.length];
+      const sliceState = ensureMidrangeSlice(state, key);
+      for (let page = MIDRANGE_START_PAGE; page <= sliceState.deepest; page++) {
+        const elapsed = dayDiff(sliceState.pages[page], today);
+        rows.push({key, page, age: Number.isFinite(elapsed) ? elapsed : null});
+      }
+    }
+    // Each candidate occurs once, including errors. A newly observed last
+    // page can shrink a slice, so check its current depth before using a row.
+    for (const {key, page} of orderDue(rows)) {
+      if (!(available() && state.pages < lim.pageLimit && state.midrangePages < lim.midrangePageLimit && webEmptyStreak < 5)) break;
       const dueNow = getDueIds().length;
       if (!isolatedMid && state.checks + dueNow >= lim.checkLimit) break;
       if (!isolatedMid && dueNow > 0 && clock() + Math.min(60_000, dueNow * 1000 + 2000) >= deadline) break;
 
-      const offset = (state.midrangeOffset ?? 0) % slices.length;
-      let chosen = null;
-      for (let step = 0; step < slices.length; step++) {
-        const idx = (offset + step) % slices.length;
-        const slice = slices[idx];
-        const sliceState = ensureMidrangeSlice(state, slice.key);
-        const page = pickDueMidrangePage(sliceState, today, slice.key, skippedInRun);
-        if (page !== -1) {
-          chosen = { idx, slice, page };
-          break;
-        }
-      }
-      if (!chosen) break;
-
-      const { idx, slice, page } = chosen;
-      const { gender, cid, status, key } = slice;
+      if (page > state.midrange[key].deepest) continue;
+      const {idx, slice} = sliceByKey.get(key);
+      const {gender, cid, status} = slice;
       const query = new URLSearchParams({
         page_count: 18, page_index: page, gender, category_id: cid, creation_status: status,
         word_count: -1, book_type: -1, sort: 0,
@@ -549,11 +585,11 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       state.midrangePages++; attempts.midrange++;
       try {
         const res = await get(`https://fanqienovel.com/api/author/library/book_list/v0/?${query}`, 'midrange', key);
+        if (cnDay(clock()) !== today) break;
         webEmptyStreak = 0;
         const parsed = parseListResponse(res, state, key, page);
         if (!parsed.ok) {
           console.log(`[supplement-midrange] slice=${key} page=${page} skipped=${parsed.reason}`);
-          skippedInRun.add(`${key}#${page}`);
           state.midrangeOffset = (idx + 1) % slices.length;
           continue;
         }
@@ -583,7 +619,6 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
         } else {
           webEmptyStreak = 0;
         }
-        skippedInRun.add(`${key}#${page}`);
         state.midrangeOffset = (idx + 1) % slices.length;
       }
     }
@@ -600,12 +635,13 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
     let oldestKnownDays = null;
     for (let pg = MIDRANGE_START_PAGE; pg <= sliceState.deepest; pg++) {
       const lastDay = sliceState.pages[pg];
-      if (typeof lastDay !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(lastDay)) {
+      const elapsed = dayDiff(lastDay, today);
+      if (!Number.isFinite(elapsed)) {
         duePages++;
         unknownPages++;
         continue;
       }
-      const age = Math.max(0, dayDiff(lastDay, today));
+      const age = Math.max(0, elapsed);
       if (age >= MIDRANGE_DUE_DAYS) duePages++;
       if (oldestKnownDays === null || age > oldestKnownDays) oldestKnownDays = age;
     }
@@ -647,6 +683,7 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   console.log(JSON.stringify(summary));
   const sum = field => Object.values(sliceSummary).reduce((n, x) => n + x[field], 0);
   const duePages = sum('duePages');
+  const knownAges = Object.values(sliceSummary).map(slice => slice.oldestKnownDays).filter(Number.isFinite);
   for (const [phase, field, offset, quota, used] of [
     ['sdk','sdkPages','sdkSliceOffset',lim.sdkPageLimit,state.sdkPages],
     ['rotation','deepOkPages','sliceOffset',lim.deepPageLimit,state.deepPages],
@@ -662,7 +699,12 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
       : backlog && used>=quota ? 'quota-backlog' : (backlog || (used<quota && !available())) ? 'budget-or-pause' : '';
     recordPhase(catalog.healthV1 ??= {}, {day:today,phase,status:reason?'partial':'complete',
       reason,okPages:(prior?.okPages||0)+okPages,attemptedPages:used,cursor:state[offset]??0,
-      ...(phase==='midrange'?{duePages,oldestDays:Math.max(0,...Object.values(sliceSummary).map(x=>x.oldestKnownDays||0))}:{})});
+      ...(phase === 'midrange' ? {
+        duePages,
+        newDuePages: slices.reduce((count, {key}) => count + (state.midrangeNewDueBySlice[key] ?? 0), 0),
+        unknownPages: sum('unknownPages'),
+        oldestDays: knownAges.length ? Math.max(...knownAges) : null,
+      } : {})});
   }
   return { rateLimited: pause, summary };
 }

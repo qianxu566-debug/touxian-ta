@@ -464,12 +464,17 @@ test('updateCoverUrl keeps 7-day fqnovelpic URL stable while >72h remains on sam
   assert.equal(coverAssetKey(uSameNewSig), '/novel-pic/assetA');
 
   const book = { id: '7000000000000000051', longCoverUrl: uSameOld };
-  assert.equal(updateCoverUrl(book, uSameNewSig, now), false);
+  assert.equal(updateCoverUrl(book, uSameNewSig, now), true);
   assert.equal(book.longCoverUrl, uSameOld);
+  assert.equal(book.alternateCoverUrl, uSameNewSig);
+  assert.equal(updateCoverUrl(book, uSameNewSig, now), false);
+  assert.equal(updateCoverUrl(book, uSameNewSig.replace('https://', 'https://user@'), now), false);
+  assert.equal(book.alternateCoverUrl, uSameNewSig);
 
   // Author changed cover asset -> updates immediately even when >72h remained
   assert.equal(updateCoverUrl(book, uDiffAsset, now), true);
   assert.equal(book.longCoverUrl, uDiffAsset);
+  assert.equal(book.alternateCoverUrl, undefined);
 
   // When remaining TTL is <=72h on same asset, fresher >3d URL updates
   const bookLowTtl = { id: '7000000000000000052', longCoverUrl: uExpiring };

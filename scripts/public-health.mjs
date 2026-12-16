@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {trend} from './health-signals.mjs';
 import {plannedSlots} from './run-health.mjs';
 import {verifiedCoverProbe} from './health-audit.mjs';
 
@@ -73,7 +74,17 @@ function summarize(day, row) {
   const study = row?.readerStudy;
   return {
     day, status, issues,
-    midrange: {duePages:count(mid?.duePages), okPages:count(mid?.okPages), oldestDays:count(mid?.oldestDays)},
+    ...(row?.discoveryRecovered === true ? {discoveryRecovered:true} : {}),
+    ...(['collected-only','published','recovered','unconfirmed'].includes(row?.delivery) ?
+      {delivery:row.delivery} : {}),
+    ...(row?.exitReconciled ? {exitReconciled: {
+      already:count(row.exitReconciled.already), restored:count(row.exitReconciled.restored),
+      missing:count(row.exitReconciled.missing),
+    }} : {}),
+    midrange: {duePages:count(mid?.duePages), okPages:count(mid?.okPages), oldestDays:count(mid?.oldestDays),
+      ...(count(mid?.newDuePages) !== null ? {newDuePages:mid.newDuePages} : {}),
+      ...(count(mid?.unknownPages) !== null ? {unknownPages:mid.unknownPages} : {}),
+    },
     exits: {verified:count(exits?.verified), restored:count(exits?.restored)},
     movement: {
       entered:count(movement?.entered), exited:count(movement?.exited),
@@ -94,6 +105,7 @@ export function publicHealth(audit, runId = process.env.GITHUB_RUN_ID) {
     generatedAt:new Date().toISOString(),
     runId:/^\d{1,20}$/.test(String(runId)) ? String(runId) : '',
     days:days.map(day => summarize(day, audit[day])),
+    readerTrend:trend(days.map(day => audit[day]?.readerSample).filter(Boolean),days[0]),
   };
 }
 
@@ -105,6 +117,13 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     if (probe) report.probe = {
       measuredAt:new Date(probe.measuredAt).toISOString(),
       tested:probe.tested, decoded:probe.decoded, status:probe.status,
+      ...(probe.backupVerified ? {
+        alternateRecovered:probe.alternateRecovered, retryRecovered:probe.retryRecovered,
+        firstErrors:probe.firstErrors,
+        cohorts:probe.cohorts.map(row => ({tested:row.tested,decoded:row.decoded,
+          firstPass:row.firstPassDecoded,alternateRecovered:row.alternateRecovered,
+          retryRecovered:row.retryRecovered})),
+      } : {}),
     };
   }
   fs.writeFileSync(output, JSON.stringify(report) + '\n');

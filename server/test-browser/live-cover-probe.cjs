@@ -4,6 +4,8 @@ const {gunzipSync} = require('node:zlib');
 const {probeCovers} = require('./cover-probe.cjs');
 
 const files = ['catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz'];
+const backupFile = 'cover-backups.json.gz';
+const failureKinds = ['tls','network','http','timeout','decode','unknown','missing'];
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const cnDay = time => new Date(time + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const site = 'https://touxianta.top';
@@ -17,7 +19,10 @@ function parsePublication(value) {
       !files.every(file => /^[0-9a-f]{64}$/.test(value.sha256?.[file] || ''))) {
     throw Error('invalid-publication');
   }
-  return {runId, runAttempt, sha256: Object.fromEntries(files.map(file => [file, value.sha256[file]]))};
+  const hasBackups = Object.hasOwn(value.sha256, backupFile);
+  if (hasBackups && !/^[0-9a-f]{64}$/.test(value.sha256[backupFile])) throw Error('invalid-publication');
+  const names = hasBackups ? [...files, backupFile] : files;
+  return {runId, runAttempt, sha256: Object.fromEntries(names.map(file => [file, value.sha256[file]]))};
 }
 
 async function request(fetcher, url, options = {}) {
@@ -41,7 +46,7 @@ async function confirmPublish(fetcher, release, started, {repository, token}) {
   return new Date(time).toISOString();
 }
 
-function summarize(rows) {
+function summarize(rows, backupVerified) {
   const decoded = row => row.status === 'ok' || row.recovered === true;
   const hosts = new Map();
   for (const row of rows) {
@@ -57,6 +62,11 @@ function summarize(rows) {
     firstPass: rows.filter(row => row.status === 'ok').length,
     decoded: rows.filter(decoded).length,
     hosts: Object.fromEntries(hosts),
+    alternateRecovered: backupVerified ? rows.filter(row => row.recovered && row.recovery === 'alternate').length : null,
+    retryRecovered: backupVerified ? rows.filter(row => row.recovered && row.recovery !== 'alternate').length : null,
+    firstErrors: Object.fromEntries(failureKinds.map(kind => [kind, rows.filter(row =>
+      row.status !== 'ok' && (failureKinds.includes(row.status) ? row.status : 'unknown') === kind
+    ).length])),
   };
 }
 
@@ -74,7 +84,8 @@ async function measure({
     reason = 'publish-unconfirmed';
     const publishedAt = await confirmPublish(fetcher, release, started, {repository, token});
     reason = 'snapshot-mismatch';
-    const [core, rawCovers, trends] = await Promise.all(files.map(async name => {
+    const backupVerified = Object.hasOwn(release.sha256, backupFile);
+    const [core, rawCovers, trends, rawBackups] = await Promise.all(Object.keys(release.sha256).map(async name => {
       const digest = release.sha256[name];
       const response = await request(fetcher, site + '/data/' + name + '?v=' + digest);
       const bytes = Buffer.from(await response.arrayBuffer());
@@ -89,20 +100,34 @@ async function measure({
       .sort((a, b) => b.readers - a.readers || a.id.localeCompare(b.id));
     reason = 'insufficient-sample';
     if (books.length < dayLimit * 2) throw Error('insufficient-sample');
+    if (backupVerified && (!rawBackups || typeof rawBackups !== 'object' || Array.isArray(rawBackups))) {
+      reason = 'snapshot-mismatch';
+      throw Error('invalid-backup-index');
+    }
     const covers = Object.create(null);
-    for (const {id} of books) {
+    const backups = backupVerified ? Object.create(null) : undefined;
+    function addAddress(index, id, raw) {
       try {
-        const address = new URL(rawCovers[id]);
-        if (address.protocol === 'https:' && !address.username && !address.password) covers[id] = address.href;
+        const address = new URL(raw);
+        if (address.protocol === 'https:' && !address.username && !address.password) index[id] = address.href;
       } catch {
         // Missing or malformed covers count as decode failures.
       }
     }
+    for (const {id} of books) {
+      addAddress(covers,id,rawCovers[id]);
+      if (backups) addAddress(backups,id,rawBackups[id]);
+    }
     reason = 'browser-unavailable';
-    const cohorts = await Promise.all([0, 1].map(async offset => summarize(await probe({
-      books: books.filter((_, i) => i % 2 === offset), covers, limit: dayLimit,
+    const samples = await Promise.all([0, 1].map(offset => probe({
+      books: books.filter((_, i) => i % 2 === offset), covers, backups, limit: dayLimit,
       concurrency: 6, retryConcurrency: 6, timeoutMs: 12000, maxDurationMs: 145000,
-    }))));
+    })));
+    if (samples.some(rows => rows.length !== dayLimit || rows.some(row => row.incomplete || row.status === 'time-budget'))) {
+      reason = 'sampling-incomplete';
+      throw Error('sampling-incomplete');
+    }
+    const cohorts = samples.map(rows => summarize(rows, backupVerified));
     reason = 'publication-changed';
     const after = await publication('after');
     if (JSON.stringify(release) !== JSON.stringify(after)) throw Error('publication-changed');
@@ -114,6 +139,9 @@ async function measure({
     return {
       day, measuredAt: new Date(finished).toISOString(), status: passed ? 'passed' : 'failed',
       publication: {runId: release.runId, runAttempt: release.runAttempt, publishedAt},
+      backupVerified,
+      alternateRecovered: backupVerified ? sum('alternateRecovered') : null,
+      retryRecovered: backupVerified ? sum('retryRecovered') : null,
       tested: sum('tested'), decoded: sum('decoded'), firstPass: sum('firstPass'), cohorts,
     };
   } catch {

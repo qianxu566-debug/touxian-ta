@@ -75,7 +75,7 @@ test('Worker fetch exposes read-only /health endpoint', async () => {
   assert.equal(okRes.status, 200);
   const body = await okRes.json();
   assert.equal(body.ok, true);
-  assert.equal(body.slots, 11);
+  assert.equal(body.slots, 13);
 
   const missRes = await worker.fetch(new Request('https://example.workers.dev/'));
   assert.equal(missRes.status, 404);

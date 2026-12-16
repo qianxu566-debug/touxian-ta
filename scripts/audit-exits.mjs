@@ -46,6 +46,20 @@ export function summarizeExitAudit(audit = {}) {
   return counts;
 }
 
+export function reconcileExits(audit, searchable, day) {
+  if (!audit?.byId || !Array.isArray(searchable) || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return null;
+  const published = new Set(searchable.map(String));
+  const counts = {already: 0, restored: 0, missing: 0};
+  for (const [id, row] of Object.entries(audit.byId)) {
+    if (row?.evidenceDay !== day || row.status !== 'recovered' ||
+        !Number.isSafeInteger(row.count) || row.count < MIN_READERS) continue;
+    if (!published.has(id)) counts.missing++;
+    else if (row.restored === true) counts.restored++;
+    else counts.already++;
+  }
+  return counts;
+}
+
 export function queueHistoricalExits(catalog,books,today,ids) {
   if (!ids) ids=JSON.parse(fs.readFileSync(new URL('./audit-20261214.json',import.meta.url),'utf8'));
   const audit=catalog.exitAudit??={offset:0};

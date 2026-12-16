@@ -1,4 +1,17 @@
 import unittest
+from scripts.reader_delta import reason_counts
+
+
+class ReasonCountsTests(unittest.TestCase):
+    def test_report_uses_one_evidence_category_per_book(self):
+        ids = list('abcdefg')
+        states = ['detail_pair', 'no_today', 'no_yesterday', 'pending',
+                  'unverified_yesterday', 'unverified_source']
+        rows = {key: [None] * 9 + [reason] for key, reason in zip(ids, states)}
+        self.assertEqual(reason_counts(ids, rows, True), dict(detail_pair=1, no_today=1,
+            no_yesterday=1, pending=2, unverified_source=1, unknown=1))
+        self.assertEqual(reason_counts(ids, rows, False), {})
+
 from scripts.reader_delta import daily_delta
 
 class ReaderDelta(unittest.TestCase):
