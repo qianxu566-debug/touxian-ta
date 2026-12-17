@@ -307,7 +307,7 @@ for day_str in kept_rank_dates:
 day_files = sorted(Path('data/days').glob('????-??-??.json.gz'))[-35:]
 daily_obs = {}  # date_str -> {id: (readers, words_or_None)}
 daily_unavail = {}  # date_str -> set(id)
-from reader_delta import daily_delta, debut_daily_delta, is_reader_count, reason_counts
+from reader_delta import daily_delta, debut_daily_delta, is_reader_count, reason_counts, qualified_sources
 reader_meta = {}
 daily_targets = {}
 for f in day_files:
@@ -331,14 +331,7 @@ for f in day_files:
         wn = arr[2] if len(arr) >= 3 and isinstance(arr[2], int) and arr[2] > 0 else None
         parsed[str(bid)] = (rc, wn)
     if parsed:
-        start = int(datetime.fromisoformat(f'{day_str}T05:23:00+08:00').timestamp())
-        end = start + (24 * 60 - 5 * 60 - 23) * 60
-        sources = {
-            bid: source for bid, source in (d.get('sourceById') or {}).items()
-            if source != 'detail' or (
-                bid in parsed and type(rows[bid][0]) is int and start <= rows[bid][0] < end
-            )
-        }
+        sources = qualified_sources(d, f.name[:10])
         reader_meta[day_str] = (sources, set(d.get('provisional') or []))
         daily_obs[day_str] = parsed
         daily_unavail[day_str] = unavail_ids

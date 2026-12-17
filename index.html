@@ -294,10 +294,10 @@ setTimeout(()=>{
 <script type="application/json" id="firstPage">null</script>
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=48';
+import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=49';
 import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
-import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=36';
+import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=37';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
 import {accountHost} from './assets/account-client.js?v=42';
 import {createAccountController} from './assets/account-controller.js?v=42';
@@ -1388,9 +1388,12 @@ function bookCard(b,index){
     const state=dailyCardStatus(b,t);
     const label=dailyLabel(state==='ready'&&(mode!=='rank'||rankDay?.date===effTrendRefDate)
       ?visibleDailyTrend(t,{date:effTrendRefDate,readers:readersVal}):null);
+    const dailyText=label.comparison
+      ?'<span>'+esc(label.comparison)+'<br>'+esc(label.text)+'</span>'
+      :esc(label.text);
     deltaHtml=state==='failed'
       ?'<button type="button" class="deltaPill flat" data-retry-sync="1">趋势加载失败 · 重试</button>'
-      :label.text?'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+esc(label.text)+'</span>':'';
+      :label.text?'<span class="deltaPill '+label.kind+'" title="'+esc(dayLabel(effTrendRefDate))+'">'+dailyText+'</span>':'';
   }
   const wordLabel=formatWordStatus(b,t,Math.floor(Date.now()/1000));
   const denseIdx='<span class="denseIdx'+(mode==='rank'&&pos&&pos<=3?' top3':'')+'">'+(mode==='rank'&&pos?pos:rowNum)+'</span>';
@@ -2100,7 +2103,7 @@ function renderPage(opts={}){
   listing.classList.toggle('sortByComments',mode!=='rank'&&curSort==='scoreCount');
   listing.classList.toggle('sortByScore',mode==='rank'&&(mold===9||mold===10));
   const isSurgePos=mode==='rank'&&mold===8;
-  const deltaCol=(curSort==='gain30'||(isSurgePos&&surgeWin===30))?'近30天':(curSort==='gain7'||curSort==='gain'||(isSurgePos&&surgeWin===7))?'近7天':'较昨日';
+  const deltaCol=(curSort==='gain30'||(isSurgePos&&surgeWin===30))?'近30天':(curSort==='gain7'||curSort==='gain'||(isSurgePos&&surgeWin===7))?'近7天':dayLabel(mode==='debut'?debutPool?.latestDate:trends.latestDate);
   const headHtml=slice.length?'<div class="denseHead" aria-hidden="true"><span>#</span><span>书名 / 分类 · 作者</span><span class="dhNum">字数</span><span class="dhNum">在读</span><span class="dhNum">'+deltaCol+'</span><span class="dhNum">日更</span><span class="dhNum">操作</span></div>':'';
   listing.innerHTML=slice.length?(headHtml+slice.map(bookCard).join('')):'<div class="empty">'+emptyMsg+'</div>';
   watchCardIntros();
@@ -4215,7 +4218,42 @@ async function initBackgroundSync(bootP){
 }
 
 let visibleReaderDay=dayString();
+let nextReaderCheck=0;
+let checkingReaderDay=false;
+async function checkMorningPublication(){
+  const now=Date.now();
+  const today=dayString(now);
+  if(checkingReaderDay || now<nextReaderCheck || document.hidden || !navigator.onLine ||
+     !trendsReady || !coreReady || !trends.latestDate || trends.latestDate>=today ||
+     activeTaskPromises.size || now<Date.parse(today+'T05:23:00+08:00'))return;
+  checkingReaderDay=true;
+  nextReaderCheck=now+5*60_000;
+  try{
+    const status=await fetchWithRetry('./data/reader-status.json',{gz:false,timeoutMs:6000,retries:0,noCache:true});
+    if(status.data?.day!==today)return;
+    const {data,buf}=await fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,retries:0,noCache:true});
+    if(data?.latestDate!==today || !data.subVers?.trends || !data.subVers.core || !data.dataVer)return;
+    // Keep the dated, usable comparison until the replacement actually arrives.
+    const fresh=await loadTrends({ver:data.subVers.trends,strict:true,retries:0});
+    if(dayString()!==today || fresh?.latestDate!==today || !fresh.books ||
+       !Object.keys(fresh.books).length || activeTaskPromises.size)return;
+    trends=fresh;
+    cachedVers.trends=data.subVers.trends;
+    activeDataVer=data.dataVer;
+    applyStartupData(data);
+    void writeCachedData('./data/boot.json.gz',buf,data.subVers.core);
+    hydrateBooks(source?.books||books);
+    hydrateExtraBooks();
+    refreshViewAfter('all');
+    await syncDatasets(activeDataVer);
+  }catch{
+    // A suspended or offline phone retries on the next visible check.
+  }finally{
+    checkingReaderDay=false;
+  }
+}
 function refreshReaderDay(){
+  void checkMorningPublication();
   const today=dayString();
   if(today===visibleReaderDay)return;
   visibleReaderDay=today;

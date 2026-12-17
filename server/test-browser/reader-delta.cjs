@@ -36,6 +36,7 @@ const root=path.resolve(__dirname,'../..');
     assert.deepEqual(result.map(x=>x[2]),[null,null,null,null,null,null,0,10,-20]);
    }
   }
+  await page.clock.setFixedTime(new Date('2026-12-16T23:30:00+08:00'));
   const contextChecks=await page.evaluate(async()=>{
    const {decodeDebutPool,dailyLabel,renderTrendPanel,visibleDailyTrend}=await import('/assets/daily.js');
    const {dayString}=await import('/assets/reader.js?v=33');
@@ -53,7 +54,7 @@ const root=path.resolve(__dirname,'../..');
    const legacy=makeBook(row(undefined));
    const zeroBase=makeBook(row('detail_pair',100,100));
    const pending=makeBook(row('pending',100,0));
-   const stale=makeBook(row('detail_pair'),yesterday);
+   const stale=makeBook(row('detail_pair'),dayString(Date.now()-2*86400000));
    const dates=[yesterday,today];
    const payload={latestDate:today,dates,books:{123:[100,10,11.11,25,33.33,null,null,200,verified._t.series,'detail_pair']}};
    const panelNode=document.createElement('template');
@@ -82,7 +83,16 @@ const root=path.resolve(__dirname,'../..');
    const now=Date.now;
    try {
     Date.now=()=>now()+86400000;
-    check.afterMidnight=label(verified);
+    const carry=visibleDailyTrend(verified._t,{date:today,readers:100});
+    check.afterMidnight=dailyLabel(carry);
+    check.overnightFlat=dailyLabel(visibleDailyTrend({...verified._t,d1:0,p1:0},{date:today,readers:100})).text;
+    check.overnightUnverified=label(pending);
+    check.overnightMismatch=label(verified,101);
+    check.overnightPanel=renderTrendPanel(payload,'123',1,{readers:100}).includes('12-16 较 12-15');
+    dailyTable.innerHTML=renderDailyDetailTable(verified._t.series,[],dates,7,carry);
+    check.overnightTable=dailyTable.content.querySelector('.ddDelta.up')?.textContent;
+    Date.now=()=>now()+2*86400000;
+    check.expired=label(verified);
    } finally {
     Date.now=now;
    }
@@ -90,7 +100,8 @@ const root=path.resolve(__dirname,'../..');
   });
   assert.deepEqual(contextChecks,{
    verified:'▲ 10 · +11.1%',legacy:'',legacyWeek:25,legacyWords:200,zeroBase:'▲ 100',
-   pending:'',stale:'',mismatch:'',trendPanelMismatch:false,chartVerified:true,chartMismatch:'',tableVerified:'+10',tableUnverified:null,afterMidnight:'',
+   pending:'',stale:'',mismatch:'',trendPanelMismatch:false,chartVerified:true,chartMismatch:'',tableVerified:'+10',tableUnverified:null,afterMidnight:{kind:'up',comparison:'12-16 较 12-15',text:'▲ 10 · +11.1%'},
+   overnightFlat:'持平',overnightUnverified:'',overnightMismatch:'',overnightPanel:true,overnightTable:'+10',expired:'',
   });
   console.log('mobileDelta lateData oldFormat debutProof date readerMismatch passed');
  }finally{await browser.close()}

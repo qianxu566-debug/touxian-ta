@@ -127,8 +127,8 @@ function renderReader(data){
     Object.entries(names).map(([key,label])=>label+' '+count(reasons[key])+' 本').join(' · ') :
     '暂无完整原因统计。' : '';
   el('action').textContent = current ?
-    (data.comparable === 0 ? '当前没有可比的日涨跌，需要检查连续两天的详情采集。' : '可以正常查看已更新的书。日涨跌只显示连续两天都核实过的记录。') :
-    expected ? '现在无需操作。05:23 开始采集，完成发布后才会显示今天的数据。' :
+    (data.comparable === 0 ? '当前没有可比的日涨跌，需要检查连续两天的采集时间和读数来源。' : '可以正常查看已更新的书。日涨跌采用连续两天通过校验的详情或精确榜单读数。') :
+    expected ? '05:23 开始采集。更新前，书卡按日期标明最近一期可比涨跌。' :
     minute < 623 && data.day === yesterday ? '日更通常需要一些时间。系统计划在 10:23 检查是否需要补采。' :
     '更新可能延迟。请查看日更任务，若任务失败或长时间没有进展，可把这页发给维护者排查。';
   if (!current && !expected) {
@@ -183,7 +183,7 @@ function render(report, local){
   el('stamp').textContent = '生成于 ' + time(report.generatedAt) + (local ? ' · 随网站发布的副本' : '');
   updateNotice();
   const trendLabels = {
-    falling:'可显示涨跌的比例连续下降，请核查详情来源。',
+    falling:'可显示涨跌的比例连续下降，请核查详情和榜单来源。',
     steady:'近七天未触发涨跌覆盖下降预警。',
     unknown:'连续样本不足，暂无法判断涨跌覆盖趋势。',
   };

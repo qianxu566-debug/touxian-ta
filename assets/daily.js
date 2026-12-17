@@ -69,17 +69,22 @@ function hasDailyDetailPair(trend) {
 }
 
 export function visibleDailyTrend(trend, { date, readers }) {
-  return hasDailyDetailPair(trend) && date === dayString()
-    && Number.isSafeInteger(readers) && trend.readers === readers ? trend : null;
+  if (!hasDailyDetailPair(trend) || !Number.isSafeInteger(readers) || trend.readers !== readers) return null;
+  const today = dayString();
+  if (date === today) return trend;
+  // Only the immediately preceding dated snapshot may bridge the morning update.
+  return date === shiftDate(today, -1) ? { ...trend, comparisonDay: date } : null;
 }
 
 export function dailyLabel(trend) {
   if (!hasDailyDetailPair(trend)) return { kind: 'flat', text: '' };
   const kind = deltaClass(trend.d1);
-  if (trend.d1 === 0) return { kind, text: '与昨日持平' };
+  const label = { kind };
+  if (trend.comparisonDay) label.comparison = dayLabel(trend.comparisonDay);
+  if (trend.d1 === 0) return { ...label, text: label.comparison ? '持平' : '与昨日持平' };
   const arrow = kind === 'up' ? '▲ ' : '▼ ';
   const pct = Number.isFinite(trend.p1) ? ' · ' + formatPct(trend.p1) : '';
-  return { kind, text: arrow + shortDelta(Math.abs(trend.d1)).slice(1) + pct };
+  return { ...label, text: arrow + shortDelta(Math.abs(trend.d1)).slice(1) + pct };
 }
 
 export function shortDelta(delta) {
@@ -102,8 +107,10 @@ export function formatPct(pct) {
 }
 
 export function dayLabel(latestDate) {
-  if (!latestDate) return '较昨日';
-  return latestDate === dayString() ? '较昨日' : `${latestDate.slice(5)} 较前日`;
+  const today = dayString();
+  if (latestDate === today) return '较昨日';
+  if (latestDate !== shiftDate(today, -1)) return '日变化';
+  return `${latestDate.slice(5)} 较 ${shiftDate(latestDate, -1).slice(5)}`;
 }
 
 export function formatWordStatus(book, trend, nowSec = Math.floor(Date.now() / 1000)) {
@@ -520,7 +527,7 @@ export function calendarDayGap(d1, d2, idx1 = 0, idx2 = 1) {
 }
 
 export function matchesDailyPoints(daily, date, current, previousDate, previous) {
-  return Boolean(daily && date === dayString()
+  return Boolean(daily && date === (daily.comparisonDay || dayString())
     && previousDate === shiftDate(date, -1)
     && Number.isSafeInteger(previous) && current === daily.readers
     && current - previous === daily.d1);
@@ -532,7 +539,8 @@ function formatChartDailyDelta(daily) {
   const sign = daily.d1 > 0 ? '+' : daily.d1 < 0 ? '-' : '';
   const number = sign + nf.format(Math.abs(daily.d1));
   const pct = Number.isFinite(daily.p1) ? ` (${formatPct(daily.p1)})` : '';
-  return { text: `较前日 ${number}${pct}`, cls };
+  const label = daily.comparisonDay ? dayLabel(daily.comparisonDay) : '较前日';
+  return { text: `${label} ${number}${pct}`, cls };
 }
 
 function buildInteractiveChart(series, dates, rangeDays = 7, bookId = '', daily = null) {
