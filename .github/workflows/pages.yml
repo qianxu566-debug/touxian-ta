@@ -11,7 +11,7 @@ on:
     - cron: '53 19 * * 6'
     # 北京时间每天 05:23（每日全量快照主槽）
     - cron: '23 21 * * *'
-    # 北京时间每天 10:23（同日漏跑幂等兜底：已跑完则秒级跳过）
+    # 北京时间每天 10:23（同日漏跑兜底与持平复查）
     - cron: '23 2 * * *'
   workflow_dispatch:
     inputs:
@@ -209,7 +209,7 @@ jobs:
           esac
       - name: 日更采集并隔离已知发现故障
         id: discovery
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'daily'
+        if: steps.guard.outputs.flat_only != 'true' && inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'daily'
         run: node scripts/daily-recovery.mjs collect
       - name: 深扫在读、字数、标签与国内直链封面
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'deep')
@@ -220,15 +220,21 @@ jobs:
         run: |
           node scripts/observe.mjs catalog.gz --covers-only --concurrency=10 --delay=60 --max-minutes=25
       - name: 分批补齐全库开书日期
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
+        if: steps.guard.outputs.flat_only != 'true' && inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && (steps.mode.outputs.value == 'daily' || steps.mode.outputs.value == 'deep'))
         continue-on-error: true
         run: |
           node scripts/backfill-dates.mjs catalog.gz 1500 --concurrency=6
+      - name: 延迟复查在读持平记录
+        if: steps.guard.outputs.flat_due == 'true'
+        timeout-minutes: 10
+        run: |
+          test "$(TZ=Asia/Shanghai date +%F)" = "$TX_PLAN_DAY"
+          node scripts/flat-review.mjs
       - name: 记录待发布日更快照的校验值
-        if: steps.discovery.outcome == 'success'
+        if: steps.discovery.outcome == 'success' || steps.guard.outputs.flat_only == 'true'
         run: node scripts/daily-recovery.mjs evidence daily-evidence.json
       - name: 更新滚动 Release 书目资产
-        if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
+        if: steps.guard.outputs.flat_only != 'true' && inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value != 'deploy-only')
         env:
           GH_TOKEN: ${{ github.token }}
           SAVE_MODE: ${{ steps.mode.outputs.value }}

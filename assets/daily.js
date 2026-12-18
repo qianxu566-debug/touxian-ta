@@ -87,6 +87,22 @@ export function dailyLabel(trend) {
   return { ...label, text: arrow + shortDelta(Math.abs(trend.d1)).slice(1) + pct };
 }
 
+// A total may be a historical fallback, even when the current catalog contains the book.
+export function readerNote(trend, dates, latestDate) {
+  if (!latestDate) return '';
+  if (trend?.state === 'no_today') {
+    const points = trend.series;
+    const last = points?.[points.length - 1];
+    const date = dates?.[last?.[0]];
+    return date && last[1] === trend.readers ? date.slice(5) + ' 实测' : '历史在读';
+  }
+  if (trend?.state === 'no_yesterday') {
+    return latestDate === dayString() ? '缺昨日数据' : latestDate.slice(5) + ' 单日数据';
+  }
+  if (!trend || trend.state === 'unknown') return '暂无日记录';
+  return '';
+}
+
 export function shortDelta(delta) {
   if (!Number.isFinite(delta)) return '';
   const sign = delta > 0 ? '+' : delta < 0 ? '-' : '';
@@ -789,8 +805,8 @@ export function renderTrendPanel(trends, id, rangeDays = 7, { readers } = {}) {
   const daily = visibleDailyTrend(t, { date: trends.latestDate, readers: readers === undefined ? t.readers : readers });
   const cols = [
     { range: 1, label: dayLabel(trends.latestDate), ...windowMetric(daily, 1, trends.dates) },
-    { range: 7, label: '近 7 天', ...windowMetric(t, 7, trends.dates) },
-    { range: 30, label: '近 30 天', ...windowMetric(t, 30, trends.dates) },
+    { range: 7, label: '近 7 天', ...windowMetric(t, 7, trends.dates, { requireLatest: true }) },
+    { range: 30, label: '近 30 天', ...windowMetric(t, 30, trends.dates, { requireLatest: true }) },
   ];
   const cells = cols
     .map((c) => {

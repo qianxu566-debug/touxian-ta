@@ -62,7 +62,7 @@ export function evaluateRunNeeded({
   );
 
   const activeIds = new Set(activeBooks.map(book => String(book.id)));
-  let observed = 0, earlyRows = 0, quality;
+  let observed = 0, earlyRows = 0, quality, flatDue = false;
   if (readerWindow({nowMs:now,scheduled:true}) === 'defer') {
     return {date:today,event,mode,skip:true,reason:'too-early'};
   }
@@ -76,6 +76,9 @@ export function evaluateRunNeeded({
         else if (Number.isFinite(row[0]) && row[0] * 1000 < Date.parse(today+'T05:23:00+08:00')) earlyRows++;
       }
       quality=daySnap?.quality;
+      flatDue = daySnap?.date === today && !daySnap.flatReview &&
+        quality?.phase === 'complete' && quality.suspect === false &&
+        !daySnap.provisional?.length && now >= Date.parse(today+'T10:23:00+08:00');
     } catch {}
   }
   const needsReview = quality?.phase === 'suspect' && !quality.attempts &&
@@ -101,8 +104,10 @@ export function evaluateRunNeeded({
   const phases = catalog.healthV1 ? pendingPhases(catalog.healthV1,today,['ranks','watermark','sdk']) : [];
   const needsRepair = !coverageOk || !ranksOk || !coversOk || phases.length > 0;
   const reviewOnly = !!needsReview && !needsRepair;
-  const skip = !needsRepair && !needsReview;
+  const flatOnly = flatDue && !needsRepair;
+  const skip = !needsRepair && !needsReview && !flatDue;
   const reasons = phases.map(p=>p+'-incomplete');
+  if (flatDue) reasons.push('flat-review');
   if (needsReview) reasons.push('reader-review');
   if (!coverageOk) reasons.push(earlyRows && !observed ? 'early-snapshot' : 'daily-incomplete');
   if (!ranksOk) reasons.push('ranks-incomplete');
@@ -119,7 +124,7 @@ export function evaluateRunNeeded({
     coverage,
     missingCount,
     needsReview: !!needsReview,
-    reviewOnly,
+    reviewOnly, flatOnly, flatDue,
     observed,
     okScopes,
     expiringCovers,
@@ -157,6 +162,7 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     fs.appendFileSync(process.env.GITHUB_ENV, 'TX_REVIEW_ONLY=true\n');
   }
   if (process.env.GITHUB_OUTPUT) {
+    fs.appendFileSync(process.env.GITHUB_OUTPUT, `flat_only=${!!result.flatOnly}\nflat_due=${!!result.flatDue}\n`);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `review_only=${!!result.reviewOnly}\n`);
     fs.appendFileSync(process.env.GITHUB_OUTPUT, `skip=${result.skip ? 'true' : 'false'}\n`);
   }

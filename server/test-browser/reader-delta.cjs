@@ -38,7 +38,7 @@ const root=path.resolve(__dirname,'../..');
   }
   await page.clock.setFixedTime(new Date('2026-12-16T23:30:00+08:00'));
   const contextChecks=await page.evaluate(async()=>{
-   const {decodeDebutPool,dailyLabel,renderTrendPanel,visibleDailyTrend}=await import('/assets/daily.js');
+   const {decodeDebutPool,dailyLabel,readerNote,renderTrendPanel,visibleDailyTrend}=await import('/assets/daily.js');
    const {dayString}=await import('/assets/reader.js?v=33');
    const {renderDailyDetailTable}=await import('/assets/detail.js');
    const today=dayString();
@@ -66,6 +66,13 @@ const root=path.resolve(__dirname,'../..');
    const hiddenTable=document.createElement('template');
    hiddenTable.innerHTML=renderDailyDetailTable(verified._t.series,[],dates,7,null);
    const check={
+    notes:[
+     readerNote({state:'no_today',series:[[0,120]],readers:120},['2026-11-28'],today),
+     readerNote({state:'no_today',series:[],readers:120},[],today),
+     readerNote({state:'no_yesterday'},[],today),
+     readerNote(null,[],today),
+     readerNote(verified._t,dates,today),
+    ],
     verified:label(verified),
     legacy:label(legacy),
     legacyWeek:legacy._t.d7,
@@ -99,10 +106,34 @@ const root=path.resolve(__dirname,'../..');
    return check;
   });
   assert.deepEqual(contextChecks,{
+   notes:['11-28 实测','历史在读','缺昨日数据','暂无日记录',''],
    verified:'▲ 10 · +11.1%',legacy:'',legacyWeek:25,legacyWords:200,zeroBase:'▲ 100',
    pending:'',stale:'',mismatch:'',trendPanelMismatch:false,chartVerified:true,chartMismatch:'',tableVerified:'+10',tableUnverified:null,afterMidnight:{kind:'up',comparison:'12-16 较 12-15',text:'▲ 10 · +11.1%'},
    overnightFlat:'持平',overnightUnverified:'',overnightMismatch:'',overnightPanel:true,overnightTable:'+10',expired:'',
   });
+  // Simulate a corrected publication while the App remains open on today's data.
+  const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
+  const checkSource=html.slice(html.indexOf('let nextReaderCheck='),html.indexOf('function refreshReaderDay()'));
+  const sync=await page.evaluate(async checkCode=>{
+    const {dayString}=await import('/assets/reader.js?v=33');
+    const today=dayString(), calls=[];
+    let trends={latestDate:today}, activeDataVer='old', cachedVers={trends:'old'};
+    let status={day:today,revision:'new',trendVersion:'old'};
+    const trendsReady=true,coreReady=true,activeTaskPromises=new Map(),books=[],source={books};
+    const fetchWithRetry=async url=>{
+      calls.push(url);
+      return {data:url.endsWith('json')?status:{dataVer:'new',latestDate:today,subVers:{core:'new',trends:'new'}}};
+    };
+    const loadTrends=async()=>({latestDate:today,books:{abc:[]}});
+    const noop=()=>{}, applyStartupData=noop, writeCachedData=noop, hydrateBooks=noop,
+      hydrateExtraBooks=noop,refreshViewAfter=noop,syncDatasets=noop;
+    const check=eval(checkCode+'; (async()=>{nextReaderCheck=0;await checkMorningPublication();})');
+    await check();
+    status.trendVersion='new';
+    await check();
+    return [activeDataVer,cachedVers.trends,calls];
+  },checkSource);
+  assert.deepEqual(sync,['new','new',['./data/reader-status.json','./data/reader-status.json','./data/boot.json.gz']]);
   console.log('mobileDelta lateData oldFormat debutProof date readerMismatch passed');
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

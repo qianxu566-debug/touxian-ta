@@ -1,5 +1,5 @@
 import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=33';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap, visibleDailyTrend, matchesDailyPoints } from './daily.js?v=49';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, readerNote, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap, visibleDailyTrend, matchesDailyPoints } from './daily.js?v=50';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });
@@ -569,8 +569,9 @@ export function renderDetailMarkup(ctx) {
   const scoreVal = Number.isFinite(book.score) && book.score > 0 ? book.score : null;
   const scoreCntStr = fmtScoreCnt(book.scoreCount);
   const daily = visibleDailyTrend(trendObj, { date: trendsPayload?.latestDate, readers: readersVal });
+  const note = readerNote(trendObj, trendsPayload?.dates, trendsPayload?.latestDate);
   const m1 = windowMetric(daily, 1, trendsPayload?.dates);
-  const m7 = trendObj ? windowMetric(trendObj, 7, trendsPayload?.dates) : { d: null };
+  const m7 = trendObj ? windowMetric(trendObj, 7, trendsPayload?.dates, { requireLatest: true }) : { d: null };
 
   const renderIntroParas = (paras) => paras.map((p, i) => `<p${i === 0 && (p.startsWith('【') || p.includes('｜') || p.includes('|')) ? ' class="blurbHook"' : ''}>${esc(p)}</p>`).join('');
   const introText = (book.intro || '').trim();
@@ -719,7 +720,8 @@ export function renderDetailMarkup(ctx) {
             <small>当前在读 · 番茄实测</small>
             <b>${esc(fmtReaders(readersVal))}</b>
             <div class="dStatDeltas">
-              ${Number.isFinite(m1.d) ? `<span class="deltaPill ${deltaClass(m1.d)}"><span>${esc(dayLabel(trendsPayload?.latestDate))}${daily.comparisonDay ? '<br>' : ' '}${esc(shortDelta(m1.d))}${Number.isFinite(m1.p) ? ' (' + esc(formatPct(m1.p)) + ')' : ''}</span></span>` : ''}
+              ${Number.isFinite(m1.d) ? `<span class="deltaPill ${deltaClass(m1.d)}" title="${esc(dayLabel(trendsPayload?.latestDate))}"><span>${daily.comparisonDay ? '昨日' : '较昨日'} ${esc(shortDelta(m1.d))}${Number.isFinite(m1.p) ? ' (' + esc(formatPct(m1.p)) + ')' : ''}</span></span>` : ''}
+              ${note ? `<span class="deltaPill flat">${esc(note)}</span>` : ''}
               ${Number.isFinite(m7.d) ? `<span class="deltaPill ${deltaClass(m7.d)}">近7天 ${esc(shortDelta(m7.d))}${Number.isFinite(m7.p) ? ' (' + esc(formatPct(m7.p)) + ')' : ''}</span>` : ''}
             </div>
           </div>

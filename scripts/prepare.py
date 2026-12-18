@@ -308,6 +308,26 @@ day_files = sorted(Path('data/days').glob('????-??-??.json.gz'))[-35:]
 daily_obs = {}  # date_str -> {id: (readers, words_or_None)}
 daily_unavail = {}  # date_str -> set(id)
 from reader_delta import daily_delta, debut_daily_delta, is_reader_count, reason_counts, qualified_sources
+
+
+def public_flat_review(review, day):
+    """Only release aggregate, internally consistent counts for this snapshot."""
+    if not isinstance(review, dict) or review.get('day') != day:
+        return None
+    fields = ('eligible', 'checked', 'changed', 'failed')
+    counts = {key: review.get(key) for key in fields}
+    if not all(is_reader_count(n) for n in counts.values()):
+        return None
+    remaining = counts['eligible'] - counts['checked']
+    if counts['changed'] > counts['checked'] or counts['failed'] > remaining:
+        return None
+    reason = review.get('reason')
+    if reason not in ('complete', 'limit', 'time-budget', 'paused', 'unverified'):
+        reason = 'unknown'
+    return dict(counts, day=day, remaining=remaining, reason=reason)
+
+
+flat_reviews = {}
 reader_meta = {}
 daily_targets = {}
 for f in day_files:
@@ -331,6 +351,8 @@ for f in day_files:
         wn = arr[2] if len(arr) >= 3 and isinstance(arr[2], int) and arr[2] > 0 else None
         parsed[str(bid)] = (rc, wn)
     if parsed:
+        if day_str == f.name[:10]:
+            flat_reviews[day_str] = public_flat_review(d.get('flatReview'), day_str)
         sources = qualified_sources(d, f.name[:10])
         reader_meta[day_str] = (sources, set(d.get('provisional') or []))
         daily_obs[day_str] = parsed
@@ -494,13 +516,9 @@ trends_payload = {
     'books': trends_books,
 }
 
-(out / 'data' / 'trends.json.gz').write_bytes(
-    gzip.compress(
-        json.dumps(trends_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
-        compresslevel=6,
-        mtime=0,
-    )
-)
+trend_signature = sha10(json.dumps(
+    trends_books, ensure_ascii=False, separators=(',', ':')
+).encode('utf-8'))
 
 # 3. Compile data/radar.json.gz for 「扫榜」, 「首秀」, and lifetime rank badges
 
@@ -1209,6 +1227,8 @@ def eff_readers(book_item):
 INTRO_CHUNKS = 4
 BOOK_BUCKETS = 100
 ver_sig = f"reader-delta-2|{boot_updated}|{latest_date or ''}|{latest_rank_date or ''}|{latest_rank_observed}|{hot_observed}|{len(slim_books)}|{valid_covers}|{len(trends_books)}|{len(sweep_books)}|{len(debut_books)}"
+# A same-day correction can leave every catalog count and timestamp unchanged.
+ver_sig += '|' + trend_signature
 data_ver = f"{(latest_date or latest_rank_date or '0')}_{hashlib.sha1(ver_sig.encode('utf-8')).hexdigest()[:8]}"
 
 ordered_slim = sorted(
@@ -2281,10 +2301,14 @@ if out.resolve() != cwd:
     reader_status = {
         'day': latest_date,
         'publishedBuild': datetime.now(timezone.utc).isoformat(),
+        'revision': boot_payload['dataVer'],
+        'trendVersion': boot_payload['subVers']['trends'],
         'books': len(ge8k_books),
         'observed': boot_payload['stats']['observed'],
         'comparable': boot_payload['stats']['readerDeltaVisible'],
     }
+    if latest_date == build_day_cn and flat_reviews.get(latest_date):
+        reader_status['flatReview'] = flat_reviews[latest_date]
     reasons = reason_counts((book['id'] for book in ge8k_books), trends_books,
                             latest_date == build_day_cn)
     if reasons:

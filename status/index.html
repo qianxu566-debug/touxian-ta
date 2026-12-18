@@ -47,6 +47,7 @@ footer{margin-top:20px}
     <h2 id="headline">正在核对数据日期…</h2>
     <p id="reader"></p>
     <p id="reader-reasons"></p>
+    <p id="flat-review"></p>
     <p id="action"></p>
   </section>
   <section>
@@ -82,11 +83,33 @@ function noticeAt(nowMs,auditedDay,readerDay,generatedAt){
   if (minute >= 690 && readerDay !== today) warnings.push('日更未确认');
   return warnings;
 }
+function flatReviewAt(nowMs,data){
+  const now = beijing(nowMs);
+  const minute = now.getUTCHours()*60 + now.getUTCMinutes();
+  const today = dateAt(nowMs);
+  const review = data?.flatReview;
+  if (data?.day !== today || review?.day !== today) {
+    if (minute >= 690) return {warning:'今日持平复查未确认',text:'11:30 后仍未收到复查结果，部分持平读数可能尚未更新。'};
+    return {text:minute < 623 ? '每天 10:23 计划复查清晨与昨日人数相同的书。' : '正在等待今天的持平复查结果。'};
+  }
+  const {eligible,checked,changed,failed,remaining,reason} = review;
+  if (![eligible,checked,changed,failed,remaining].every(n=>Number.isSafeInteger(n) && n>=0) ||
+      checked+remaining!==eligible || failed>remaining || changed>checked)
+    return {warning:'持平复查统计异常',text:'无法核对复查数量。'};
+  const reasons = {limit:'达到本轮上限','time-budget':'达到时限',paused:'复查暂停',unverified:'读数待核实'};
+  const warning = reasons[reason] || (remaining || reason!=='complete' ? '复查未完成' : '');
+  const detail = '清晨持平 '+count(eligible)+' 本，已复查 '+count(checked)+' 本，其中 '+count(changed)+' 本已更新人数。';
+  return {warning:warning && '持平复查需关注',text:detail+(warning ?
+    warning+'，还有 '+count(remaining)+' 本未核实（含失败 '+count(failed)+' 本）。' : '')};
+}
 let readerData;
 let reportData;
 let usingSaved = false;
 function updateNotice(){
   const warnings = noticeAt(Date.now(),reportData?.days?.[0]?.day,readerData?.day,reportData?.generatedAt);
+  const review = flatReviewAt(Date.now(),readerData);
+  el('flat-review').textContent = '持平复查 · '+review.text;
+  if (review.warning) warnings.push(review.warning);
   if (usingSaved) warnings.push('最新日报暂时无法核对，当前显示已保存的副本。');
   el('notice').hidden = !warnings.length;
   el('notice').textContent = warnings.join(' · ');
@@ -127,8 +150,8 @@ function renderReader(data){
     Object.entries(names).map(([key,label])=>label+' '+count(reasons[key])+' 本').join(' · ') :
     '暂无完整原因统计。' : '';
   el('action').textContent = current ?
-    (data.comparable === 0 ? '当前没有可比的日涨跌，需要检查连续两天的采集时间和读数来源。' : '可以正常查看已更新的书。日涨跌采用连续两天通过校验的详情或精确榜单读数。') :
-    expected ? '05:23 开始采集。更新前，书卡按日期标明最近一期可比涨跌。' :
+    (data.comparable === 0 ? '当前没有可比的日涨跌，需要检查连续两天的采集时间和读数来源。' : '日涨跌采用连续两天通过校验的详情或精确榜单读数。') :
+    expected ? '05:23 开始采集。更新前，书卡标明昨日涨跌。' :
     minute < 623 && data.day === yesterday ? '日更通常需要一些时间。系统计划在 10:23 检查是否需要补采。' :
     '更新可能延迟。请查看日更任务，若任务失败或长时间没有进展，可把这页发给维护者排查。';
   if (!current && !expected) {
@@ -236,7 +259,13 @@ function refreshClock(){
   }
   updateNotice();
 }
-setInterval(refreshClock,60000);
+setInterval(()=>{
+  refreshClock();
+  if (document.hidden) return;
+  const now = beijing(Date.now());
+  const minute = now.getUTCHours()*60 + now.getUTCMinutes();
+  if (minute >= 623 && minute % 5 === 0 && readerData?.flatReview?.day !== dateAt(Date.now())) loadReader();
+},60000);
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden) {
     refreshClock();

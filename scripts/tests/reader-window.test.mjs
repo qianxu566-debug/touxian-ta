@@ -54,3 +54,24 @@ test('detail and raw anomalies keep separate pair counts including pending candi
   assert.equal(detail.flat,1);
   assert.equal(dailyQuality(current,undefined,['a']).raw.paired,0);
 });
+
+test('normal daily data gets one delayed check even below the incident threshold', t => {
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'flat-guard-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const date='2026-12-18';
+  const now=Date.parse(date+'T10:23:00+08:00');
+  const catalogPath=path.join(dir,'catalog.gz');
+  writeGzJson(catalogPath,{books:[{id:'1',readers:9999}]});
+  const file=path.join(dir,date+'.json.gz');
+  const snapshot={date,rows:{1:[now/1000-3600,9999]},quality:{phase:'complete',suspect:false}};
+  writeGzJson(file,snapshot);
+  const opts={catalogPath,daysDir:dir,historyDir:dir,now,minRankScopes:0};
+  assert.equal(evaluateRunNeeded({...opts,now:now-1}).skip,true);
+  assert.equal(evaluateRunNeeded(opts).flatOnly,true);
+  assert.equal(evaluateRunNeeded(opts).skip,false);
+  const repair=evaluateRunNeeded({...opts,minRankScopes:1});
+  assert.equal(repair.flatDue,true);
+  assert.equal(repair.flatOnly,false);
+  writeGzJson(file,{...snapshot,flatReview:{day:date}});
+  assert.equal(evaluateRunNeeded(opts).skip,true);
+});
