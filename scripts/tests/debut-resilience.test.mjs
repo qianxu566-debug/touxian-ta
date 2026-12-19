@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {execFileSync} from 'node:child_process';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {readGzJson,writeGzJson} from '../lib.mjs';
+import {bookUnavailable,createListRateController,recentCutoff} from '../debut-radar.mjs';
+import {evaluateDebutRunNeeded} from '../check-debut-needed.mjs';
+
+const day = '2026-12-19';
+const prior = '2026-12-18';
+const complete = {status:'complete'};
+const script = fileURLToPath(new URL('../debut-radar.mjs',import.meta.url));
+
+function fixture(t, pool) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'debut-recover-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file = path.join(dir,'pool.json.gz');
+  const mock = path.join(dir,'mock.mjs');
+  writeGzJson(file,{lastRunDay:prior,baseDate:prior,...pool});
+  const run = (slot,source) => {
+    const time = Date.parse(day+'T'+slot+':00+08:00');
+    fs.writeFileSync(mock,'Date.now=()=>'+time+';\n'+ source);
+    execFileSync(process.execPath,['--import',pathToFileURL(mock).href,script,file,
+      '--max-slices=1','--delay=80','--observe-delay=40','--observe-concurrency=1','--date-limit=0'],{
+      cwd:dir,encoding:'utf8',timeout:12000,env:{...process.env,
+        TX_PLAN_STATUS:'scheduled',TX_PLAN_DAY:day,TX_PLAN_SLOT:slot,TX_PLAN_KEY:day+'/debut/'+slot},
+    });
+    return readGzJson(file);
+  };
+  return {run,file};
+}
+
+test('recent scopes get overlap only with proven early completion', () => {
+  const early={startedSec:10000,cursor:{a:{done:true},b:{nextPage:2}}};
+  assert.equal(recentCutoff(early,'a',1000),6400);
+  assert.equal(recentCutoff(early,'b',1000),1000);
+  assert.equal(recentCutoff(undefined,'a',1000),1000);
+  assert.equal(recentCutoff(early,'c',1000),1000);
+});
+
+test('single recent worker preserves spacing, increased delays and rate-limit stops',async()=>{
+  let ms=0;
+  const c=createListRateController({nowFn:()=>ms,sleepFn:async n=>{ms+=n}});
+  await c.waitSlot(6000,true);
+  c.onSuccess();
+  ms+=400;
+  await c.waitSlot(6000,true);
+  assert.equal(ms,1100);
+  await c.onError(Object.assign(new Error('429'),{rateLimited:true}),6000);
+  assert.equal(await c.waitSlot(6000,true),false);
+});
+
+test('primary pre-scan cannot skip late updates or mutate prior evidence',t=>{
+  const old={debutC:{cursor:{'1/1141/1':{nextPage:140,lastOkDay:prior}}}};
+  const {run,file}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},healthV1:{
+    [prior]:old,[day]:{debutA:complete,debutB:complete}}});
+  const reply=`
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(u.searchParams.get('sort')!=='1'||u.searchParams.get('page_index')!=='0')
+        throw Error('Expected a fresh head page');
+      return Response.json({code:0,data:{book_list:[],has_more:false}});
+    };`;
+  const early=run('19:23',reply);
+  assert.equal(early.healthV1[day].earlyC.status,'complete');
+  assert.equal(early.healthV1[day].debutC,undefined);
+  assert.equal(evaluateDebutRunNeeded({poolPath:file,now:Date.parse(day+'T23:23:00+08:00')}).skip,false);
+  const late=run('23:23',reply);
+  assert.equal(late.healthV1[day].debutC.status,'complete');
+  assert.deepEqual(late.healthV1[prior],old);
+});
+
+test('confirmed unavailable books do not trip transport breaker or create readings', t=>{
+  assert.equal(bookUnavailable({code:-1,message:'unknown'}),false);
+  assert.equal(bookUnavailable({code:429,message:'查无此书'}),false);
+  const ids=Array.from({length:20},(_,i)=>String(1000+i));
+  const books=Object.fromEntries(ids.map((id,index)=>[id,{state:'debut',debutDate:prior,
+    title:'Fixture',readers:2000-index,words:100001,hist:{[prior]:[2000-index,100001]}}]));
+  const {run}=fixture(t,{books,healthV1:{[day]:{debutA:complete,debutB:complete,debutC:complete}}});
+  const result=run('23:23',`
+    globalThis.fetch=async raw=>{
+      const id=new URL(raw).searchParams.get('bookId');
+      if(id!=='1019')return Response.json({code:-1,message:'查无此书'});
+      return Response.json({code:0,data:{bookId:id,readCount:1500,bookName:'Fixture',wordNumber:100001}});
+    };`);
+  assert.equal(result.healthV1[day].debutD.unavailable,19);
+  assert.equal(result.healthV1[day].debutD.remaining,19);
+  assert.equal(result.healthV1[day].debutD.status,'partial');
+  assert.equal(result.books['1000'].hist[day],undefined);
+  assert.equal(result.books['1019'].hist[day][0],1500);
+});
+
+
+test('a capped library scope can reach page 101 in the next pass',t=>{
+  const key='1/1141/0';
+  const cursor={[key]:{lastOkDay:day,nextPage:101}};
+  const {run}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},healthV1:{
+    [day]:{debutA:complete,debutB:{status:'partial',remaining:1,cursor},debutC:complete}}});
+  const late=run('23:23',`
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(u.searchParams.get('page_index')!=='101')throw Error('lost cursor');
+      return Response.json({code:0,data:{book_list:[],has_more:false}});
+    };`);
+  assert.equal(late.healthV1[day].debutB.cursor[key].done,true);
+});

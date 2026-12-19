@@ -58,7 +58,11 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
     reasons.push('unattributed-runs');
     statuses.push('partial');
   }
-  const rejected = rejectedRunCounts(runs);
+  // A late duplicate cannot invalidate a verified publication of that very slot.
+  // Keep every rejection in rejectedRuns for diagnosis.
+  const publishedKeys = new Set(attributedRuns.filter(run => run.key && run.publish === 'success').map(run => run.key));
+  const rejected = rejectedRunCounts(runs.filter(run =>
+    run.planReason !== 'past-business-day' || !publishedKeys.has(run.key)));
   if (Object.keys(rejected).length) {
     statuses.push('partial');
     reasons.push(...Object.keys(rejected).sort().map(reason => 'plan-rejected:' + reason));
@@ -71,6 +75,10 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
       statuses.push('partial');
       reasons.push((phases[key] ? 'phase-incomplete:' : 'phase-unreported:') + key);
     }
+  }
+  if (metrics.requireEvening && metrics.review?.status !== 'complete') {
+    statuses.push('partial');
+    reasons.push(metrics.review?.status === 'partial' ? 'reader-review-partial' : 'reader-review-missing');
   }
   if (metrics.coverProbe?.status !== 'passed') {
     statuses.push('partial');
@@ -124,11 +132,29 @@ function normalizedProbe(probe) {
   return {tested: probe.tested, firstPassDecoded, decoded: probe.decoded, failedDomains: Object.fromEntries(failedDomains)};
 }
 
+export function publishedReview(day, sample) {
+  if (!readerSample(day, sample)) return null;
+  const {flatVisible, flatVerifiedVisible, eveningReview, fallbackReview} = sample;
+  const last = fallbackReview ?? eveningReview;
+  if (!last || last.day !== day || ![flatVisible, flatVerifiedVisible, last.checked, last.eligible,
+      last.changed, last.remaining, last.failed].every(nonnegativeInteger) ||
+      flatVerifiedVisible > flatVisible || flatVisible > sample.comparable ||
+      last.checked + last.remaining !== last.eligible || last.changed > last.checked ||
+      last.failed > last.remaining) return null;
+  const complete = last.reason === 'complete' && last.remaining === 0 && flatVerifiedVisible === flatVisible;
+  return {status:complete ? 'complete' : 'partial', visible:flatVisible, verified:flatVerifiedVisible,
+    remaining:last.remaining, fallback:Boolean(fallbackReview)};
+}
+
 export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons, sample, daily = {}}) {
   const day = plan.day;
   if (plan.status === 'invalid') {
     return {day, key: plan.key || null, planStatus: 'invalid', planReason: safePlanRejectionReason(plan.reason)};
   }
+  const sampleInfo = readerSample(day,sample);
+  const review = publishedReview(day,sample);
+  const built = Date.parse(sample?.publishedBuild);
+  const afterMidnight = Number.isFinite(built) && cnDay(built) !== day;
   return {
     day,
     key: plan.key || null,
@@ -139,7 +165,9 @@ export function captureRun({plan, catalog, pool, searchable, probe, guarded = fa
     // Valueless IDs make the set diff possible without exposing response data.
     searchable: Array.isArray(searchable) ? [...new Set(searchable.map(String).filter(id => /^\d+$/.test(id)))] : null,
     coverProbe: normalizedProbe(probe),
-    ...(readerSample(day,sample) ? {readerSample:readerSample(day,sample)} : {}),
+    ...(sampleInfo ? {readerSample:sampleInfo} : {}),
+    ...(review ? {review} : {}),
+    ...(afterMidnight ? {outsideDay:true} : {}),
     ...(daily.saved ? {dailySaved:true} : {}),
     ...(daily.replay === 'rebuild' ? {dailyReplay:'rebuild'} : {}),
     ...(['observe','restore-observe','stop'].includes(daily.action) ? {discoveryAction:daily.action} : {}),
@@ -208,7 +236,8 @@ export function collectActions({repo, branch, from, dir, gh = execFileSync}) {
   for (const workflow of workflows) {
     const filters = new URLSearchParams({branch, created: '>=' + from + 'T00:00:00+08:00', per_page: '100'});
     for (const run of api('repos/' + repo + '/actions/workflows/' + workflow + '/runs?' + filters, 'workflow_runs')) {
-      if (!['schedule','workflow_dispatch'].includes(run.event)) continue;
+      const codeRelease = workflow === 'pages.yml' && run.event === 'push';
+      if (!codeRelease && !['schedule','workflow_dispatch'].includes(run.event)) continue;
       const expectedName = 'health-run-' + run.id + '-' + run.run_attempt;
       const endpoint = 'repos/' + repo + '/actions/runs/' + run.id;
       const artifacts = api(endpoint + '/artifacts?per_page=100', 'artifacts');
@@ -218,6 +247,8 @@ export function collectActions({repo, branch, from, dir, gh = execFileSync}) {
         call(['run', 'download', String(run.id), '--repo', repo, '--name', expectedName, '--dir', dest]);
         captured = JSON.parse(fs.readFileSync(path.join(dest, 'health.json'), 'utf8'));
       }
+      // A push may publish a verified correction, but cannot replace a scheduled run.
+      if (codeRelease && (captured?.planStatus !== 'manual' || !captured.review)) continue;
       const readerStudies = [];
       for (const asset of artifacts.filter(asset => !asset.expired && /^reader-study-\d{4}-\d\d-\d\d-\d{4}-\d+$/.test(asset.name))) {
         const dest = path.join(dir, asset.name);
@@ -301,19 +332,21 @@ export function verifiedCoverProbe(probe) {
   };
 }
 
-function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
+export function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
   const results = {};
   const metricsForDay = day => {
     const runs = (reports[day] || []).sort((a,b) => a.completedAt.localeCompare(b.completedAt));
     const usable = runs.filter(run => run.planStatus !== 'invalid');
     const phases = Object.assign({}, ...usable.map(run => run.phases));
     const published = usable.filter(run => run.publish === 'success');
+    const lastReader = published.findLast(run => run.readerSample?.day === day && !run.outsideDay);
     return {
       runs, phases,
       coverProbe: probes[day] || usable.findLast(run => run.coverProbe)?.coverProbe,
       exitAudit: usable.findLast(run => run.exitAudit &&
         (run.exitAuditEvidence === true || Number(run.exitAudit.verified) > 0))?.exitAudit,
-      readerSample: published.findLast(run => run.readerSample)?.readerSample,
+      review: lastReader?.review ?? null,
+      readerSample: lastReader?.readerSample,
       exitReconciled: published.findLast(run => run.exitReconciled)?.exitReconciled,
       delivery: dailyDelivery(usable, day),
       discoveryRecovered: usable.some(run => run.discoveryAction === 'restore-observe' &&
@@ -329,10 +362,11 @@ function auditDays({reports, probes = {}, history = {}, lastDay, limit}) {
       results[day] = history[day];
       continue;
     }
-    const {runs, phases, searchable, coverProbe, exitAudit, exitReasons, readerStudies, readerSample, exitReconciled, delivery, discoveryRecovered} = metricsForDay(day);
+    const {runs, phases, searchable, coverProbe, review, exitAudit, exitReasons, readerStudies, readerSample, exitReconciled, delivery, discoveryRecovered} = metricsForDay(day);
     const movement = catalogMovement(metricsForDay(yesterday(day)).searchable, searchable, exitReasons);
     results[day] = {
-      ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe}}),
+      ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe, review, requireEvening:day >= '2026-12-19'}}),
+      review,
       phases, rejectedRuns: rejectedRunCounts(runs), coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
       readerStudy: summarizeStudy(day, readerStudies),
       readerSample, exitReconciled, delivery, discoveryRecovered,

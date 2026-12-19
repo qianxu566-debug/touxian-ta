@@ -19,23 +19,43 @@ function usable(snapshot, id, now) {
       snapshot.quality?.phase === 'complete' && snapshot.quality.suspect === false));
 }
 
-export async function reviewFlats({root = '.', now = Date.now, request = fetchJson, wait = sleep} = {}) {
+const rounds = [
+  {name:'morning', slot:'10:23', field:'flatReview'},
+  {name:'evening', slot:'17:23', field:'eveningReview'},
+  {name:'fallback', slot:'21:23', field:'fallbackReview'},
+];
+
+export async function reviewFlats({
+  root = '.', now = Date.now, request = fetchJson, wait = sleep,
+  round = 'morning', expectedDay,
+} = {}) {
+  const index = rounds.findIndex(item => item.name === round);
+  if (index < 0) throw new Error('Unknown review round');
+  const {slot, field} = rounds[index];
   const start = now();
   const day = cnDay(start);
   const yesterday = cnDay(start - DAY);
   const file = date => path.join(root, 'data', 'days', date + '.json.gz');
-  if (start < Date.parse(day + 'T10:23:00+08:00') ||
+  if ((expectedDay !== undefined && day !== expectedDay) ||
+      start < Date.parse(day + 'T' + slot + ':00+08:00') ||
       !fs.existsSync(file(day)) || !fs.existsSync(file(yesterday))) return;
   const current = readGzJson(file(day));
   const previous = readGzJson(file(yesterday));
   if (current.date !== day || previous.date !== yesterday || !current.rows || !previous.rows ||
-      current.flatReview || current.quality?.phase !== 'complete' ||
+      rounds.slice(index).some(item => current[item.field]) || current.quality?.phase !== 'complete' ||
       current.quality.suspect !== false || current.provisional?.length) return;
+  const evening = current.eveningReview;
+  if (round === 'fallback' && evening?.remaining === 0) return;
   const pending = new Set(previous.provisional || []);
+  // Originals are recorded only on successful verification. Morning ties get
+  // another observation in the evening, but the fallback only repairs gaps.
+  const verifiedMorning = id => Number(Boolean(current.flatReview?.originals?.[id]));
   const ids = Object.keys(current.rows).filter(id =>
     /^\d+$/.test(id) && !pending.has(id) && usable(current, id, start) &&
+    !(round === 'fallback' && evening?.originals?.[id]) &&
     usable(previous, id, start) && previous.rows[id][1] === current.rows[id][1]
-  ).sort((a,b) => current.rows[b][1] - current.rows[a][1] || a.localeCompare(b));
+  ).sort((a,b) => verifiedMorning(a) - verifiedMorning(b) ||
+    current.rows[b][1] - current.rows[a][1] || a.localeCompare(b));
 
   const deadline = Math.min(start + 480000, Date.parse(day + 'T00:00:00+08:00') + DAY);
   const originals = {};
@@ -86,12 +106,20 @@ export async function reviewFlats({root = '.', now = Date.now, request = fetchJs
     reason:stop || (ids.length > 3000 ? 'limit' : failed ? 'unverified' : 'complete'),
     finishedAt:new Date(now()).toISOString(),
   };
-  current.flatReview = {...result, originals};
+  current[field] = {...result, originals};
   if (cnDay(now()) !== day) return;
   writeGzJson(file(day), current);
   return result;
 }
 
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
-  console.log('[flat-review]', JSON.stringify(await reviewFlats() ?? {skipped:true}));
+  const args = process.argv.slice(2);
+  const flags = args.filter(arg => ['--evening','--fallback'].includes(arg));
+  const days = args.filter(arg => arg.startsWith('--day='));
+  if (flags.length > 1 || days.length > 1 || flags.length + days.length !== args.length) {
+    throw new Error('Expected [--evening | --fallback] [--day=YYYY-MM-DD]');
+  }
+  const round = flags[0]?.slice(2) ?? 'morning';
+  const result = await reviewFlats({round, expectedDay: days[0]?.slice(6)});
+  console.log('[flat-review]', JSON.stringify({round, ...(result ?? {skipped:true})}));
 }

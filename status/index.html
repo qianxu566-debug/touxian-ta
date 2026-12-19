@@ -21,6 +21,7 @@ section,details{border:1px solid #dbe5dd;background:white;border-radius:17px;pad
 section:first-of-type{background:#153f38;color:#fff;border:0}
 section:first-of-type small{color:#c1ded5}
 #headline{font-size:23px;margin:5px 0 8px}
+#flat-review{white-space:pre-line}
 #action{margin-top:13px;padding-top:12px;border-top:1px solid #ffffff40}
 .pill{border-radius:20px;background:#edf0ed;color:#425950;padding:4px 10px;font-size:14px;font-weight:650;white-space:nowrap}
 .complete{background:#ddf4e7;color:#155d43}
@@ -87,20 +88,56 @@ function flatReviewAt(nowMs,data){
   const now = beijing(nowMs);
   const minute = now.getUTCHours()*60 + now.getUTCMinutes();
   const today = dateAt(nowMs);
-  const review = data?.flatReview;
-  if (data?.day !== today || review?.day !== today) {
-    if (minute >= 690) return {warning:'今日持平复查未确认',text:'11:30 后仍未收到复查结果，部分持平读数可能尚未更新。'};
-    return {text:minute < 623 ? '每天 10:23 计划复查清晨与昨日人数相同的书。' : '正在等待今天的持平复查结果。'};
+  const lines = [];
+  const validCount = n => Number.isSafeInteger(n) && n>=0;
+  const current = data?.day === today ? data : {};
+  const {flatVisible,flatVerifiedVisible} = current;
+  const stages = [
+    ['flatReview','10:23 上午复查',623,690],
+    ['eveningReview','17:23 晚间复查',1043,1110],
+    ['fallbackReview','21:23 自动补查',1283,1350],
+  ];
+  const hasLate = current.eveningReview?.day === today || current.fallbackReview?.day === today;
+  if (validCount(flatVisible)) {
+    let detail = '可搜书库显示持平 '+count(flatVisible)+' 本。';
+    if (validCount(flatVerifiedVisible) && flatVerifiedVisible<=flatVisible && flatVisible) {
+      detail += (hasLate ? '晚间' : '上午')+'已核实仍持平 '+count(flatVerifiedVisible)+' 本，待核实 '+count(flatVisible-flatVerifiedVisible)+' 本。';
+    }
+    lines.push(detail);
   }
-  const {eligible,checked,changed,failed,remaining,reason} = review;
-  if (![eligible,checked,changed,failed,remaining].every(n=>Number.isSafeInteger(n) && n>=0) ||
-      checked+remaining!==eligible || failed>remaining || changed>checked)
-    return {warning:'持平复查统计异常',text:'无法核对复查数量。'};
-  const reasons = {limit:'达到本轮上限','time-budget':'达到时限',paused:'复查暂停',unverified:'读数待核实'};
-  const warning = reasons[reason] || (remaining || reason!=='complete' ? '复查未完成' : '');
-  const detail = '清晨持平 '+count(eligible)+' 本，已复查 '+count(checked)+' 本，其中 '+count(changed)+' 本已更新人数。';
-  return {warning:warning && '持平复查需关注',text:detail+(warning ?
-    warning+'，还有 '+count(remaining)+' 本未核实（含失败 '+count(failed)+' 本）。' : '')};
+  let warning = '', done = false;
+  for (const [key,label,start,due] of stages) {
+    const review = current[key];
+    const fallback = key === 'fallbackReview';
+    if (fallback && done && !review) break;
+    if (review?.day !== today) {
+      if (key==='flatReview' && hasLate) lines.push('上午复查未收到记录。');
+      else if (key==='eveningReview' && current.fallbackReview?.day===today) lines.push('晚间首轮未收到记录。');
+      else if (minute>=due) {
+        warning = label+'未确认';
+        lines.push(label+'尚未收到结果。');
+      } else if (minute>=start) lines.push(label+'等待结果。');
+      else if (!fallback) lines.push(label+'计划核对持平书。');
+      else if (minute>=1110 || current.eveningReview) lines.push(label+'将重试未核实的书。');
+      continue;
+    }
+    const {eligible,checked,changed,failed,remaining,reason} = review;
+    if (![eligible,checked,changed,failed,remaining].every(validCount) ||
+        checked+remaining!==eligible || failed>remaining || changed>checked) {
+      lines.push(label+'统计异常。');
+      warning = '持平复查统计异常';
+      done = false;
+      continue;
+    }
+    const complete = remaining===0 && reason==='complete';
+    done = key!=='flatReview' && complete;
+    warning = complete ? '' : label+'未完成';
+    const reasons = {limit:'达到上限','time-budget':'达到时限',paused:'暂停',unverified:'读数待核实'};
+    lines.push(label+'已查 '+count(checked)+' / '+count(eligible)+' 本，更新 '+count(changed)+' 本。'+
+      (complete ? '' : (reasons[reason] || '未完成')+'，本轮未核实 '+count(remaining)+' 本（含失败 '+count(failed)+' 本）。'));
+  }
+  if (done && validCount(flatVerifiedVisible) && flatVisible>flatVerifiedVisible) warning='可搜书库仍有持平读数待核实';
+  return {warning,text:lines.join('\n')};
 }
 let readerData;
 let reportData;
@@ -236,6 +273,12 @@ function render(report, local){
     const delivery = {'collected-only':'数据已保存，发布待确认',published:'当天在读已发布',
       recovered:'当天在读已恢复发布',unconfirmed:'当天是否发布待核实'};
     if (delivery[day.delivery]) line('在读发布',delivery[day.delivery]);
+    if (day.review) {
+      line('书库持平 / 晚间已核实',count(day.review.visible)+' / '+count(day.review.verified)+' 本');
+      if (day.review.remaining) line('全量复查待核实',count(day.review.remaining)+' 本');
+      if (day.review.fallback) line('晚间补查','已执行');
+    }
+    if (day.lateSkipped) line('跨日拦截',count(day.lateSkipped)+' 次');
     if (day.discoveryRecovered) line('采集恢复','发现任务降级后，在读仍完成发布');
     if (day.exitReconciled) line('复核过线 · 已在库 / 新增恢复 / 仍不可搜',
       count(day.exitReconciled.already)+' / '+count(day.exitReconciled.restored)+' / '+count(day.exitReconciled.missing));
@@ -264,7 +307,7 @@ setInterval(()=>{
   if (document.hidden) return;
   const now = beijing(Date.now());
   const minute = now.getUTCHours()*60 + now.getUTCMinutes();
-  if (minute >= 623 && minute % 5 === 0 && readerData?.flatReview?.day !== dateAt(Date.now())) loadReader();
+  if (minute >= 323 && minute % 5 === 0) loadReader();
 },60000);
 document.addEventListener('visibilitychange',()=>{
   if (!document.hidden) {

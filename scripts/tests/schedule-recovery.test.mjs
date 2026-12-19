@@ -166,3 +166,12 @@ test('audit reads projected rows from paginated GitHub responses', () => {
     throw Object.assign(Error('response-body'),{code:'ENOBUFS',stdout:'response-body'});
   }}),{message:'GitHub api failed (ENOBUFS)'});
 });
+
+test('a cross-day duplicate needs evidence for its own scheduled slot',()=>{
+  const rejected={key:slot,planStatus:'invalid',planReason:'past-business-day'};
+  const reasons=run=>summarizeDay({day,expected:[slot],runs:[rejected,run]}).reasons;
+  const warning='plan-rejected:past-business-day';
+  assert.ok(reasons({key:slot,publish:'failure'}).includes(warning));
+  assert.ok(reasons({key:'other',publish:'success'}).includes(warning));
+  assert.ok(!reasons({key:slot,publish:'success'}).includes(warning));
+});

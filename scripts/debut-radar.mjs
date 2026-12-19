@@ -337,6 +337,7 @@ export function createListRateController({
   let cooldownUntil = 0;
   let brokenReason = '';
   let cooldownLock = Promise.resolve();
+  let lastStarted;
 
   const waitForCooldown = async (deadlineMs) => {
     while (!brokenReason) {
@@ -362,11 +363,17 @@ export function createListRateController({
         brokenReason,
       };
     },
-    async waitSlot(deadlineMs) {
+    async waitSlot(deadlineMs, paced = false) {
       if (brokenReason || nowFn() >= deadlineMs) return false;
       if (!(await waitForCooldown(deadlineMs))) return false;
-      if (currentDelayMs > 0) await sleepFn(currentDelayMs);
-      return !brokenReason && nowFn() < deadlineMs;
+      // On the single-worker recent list, count network time towards the minimum
+      // interval between starts. Never shorten error backoff or cooldown waits.
+      const elapsed = paced && successStreak > 0 && lastStarted !== undefined ? nowFn() - lastStarted : 0;
+      const delay = Math.max(0, currentDelayMs - elapsed);
+      if (delay > 0) await sleepFn(delay);
+      if (brokenReason || nowFn() >= deadlineMs) return false;
+      lastStarted = nowFn();
+      return true;
     },
     onSuccess() {
       emptyStreak = 0;
@@ -509,6 +516,17 @@ export function debutSchedule({day, startTime, planStatus, planDay, planSlot, au
   return {slot, observationLimit: lateRound ? 8 : 65, cutoff: Date.parse(day + 'T23:58:00+08:00')};
 }
 
+// The early pass uses spare primary discovery time only. A completed early
+// scope still needs an independent page-zero pass in the late slot.
+export function recentCutoff(early, key, fullCutoff) {
+  if (!early?.cursor?.[key]?.done || !Number.isSafeInteger(early.startedSec)) return fullCutoff;
+  return Math.max(fullCutoff, early.startedSec - 3600);
+}
+
+export function bookUnavailable(data) {
+  return data?.code === -1 && String(data.message ?? '').trim() === '查无此书';
+}
+
 export function resumePage(cursor,day) {
   return Math.max(0,(cursor.nextPage || 0) - (cursor.lastOkDay === day ? 0 : 1));
 }
@@ -578,9 +596,11 @@ async function main() {
     health[key]={status:ok?'complete':'partial',reason:ok?'complete':reason,
       attempts:(health[key]?.attempts||0)+1,updatedAt:new Date().toISOString(),...extra};
   };
-  const phaseCursor = key => health[key]?.cursor || Object.fromEntries(
-    Object.entries(priorHealth?.[key]?.cursor || {}).filter(([, point]) => !point.done)
-  );
+  // Never mutate yesterday's audit evidence. The recent list is sorted by
+  // update time, so a page number from another day cannot certify today's head.
+  const phaseCursor = key => health[key]?.cursor || (key === 'debutC' || key === 'earlyC' ? {} :
+    Object.fromEntries(Object.entries(priorHealth?.[key]?.cursor || {})
+      .filter(([, point]) => !point.done).map(([id,point]) => [id,{...point}])));
   let rankErrors = 0;
   if (!coversOnly && !phases.length) return;
   const slotKey = process.env.TX_PLAN_KEY || slot;
@@ -676,7 +696,8 @@ async function main() {
     // Reserve time for D and start-date lookups, including during taxonomy discovery.
     const reserve = skipObserve ? 0 : (observeMinutes + 4) * 60000;
     const discoveryDeadline = startTime + Math.max(0, maxMs - reserve);
-    const needScopes = phases.some(phase => phase !== 'debutD');
+    const preScan = slot === 'primary' && automatic && !skipObserve && !health.debutC && !health.earlyC;
+    const needScopes = preScan || phases.some(phase => phase !== 'debutD');
     const scopes = needScopes ? await loadScopes(maxSlices,discoveryDeadline) : [];
     console.log('[debut-radar] today=' + today + ' bootstrap=' + isBootstrapDay +
       ' existingPool=' + Object.keys(pool.books).length + ' scopes=' + scopes.length);
@@ -773,14 +794,25 @@ async function main() {
       console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
     };
 
-    const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows }) => {
-      const key = sort ? 'debutC' : 'debutB';
-      if (!phases.includes(key)) return;
+    const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows, early = false }) => {
+      const key = early ? 'earlyC' : sort ? 'debutC' : 'debutB';
+      if (!early && !phases.includes(key)) return;
+      const startedSec = health[key]?.startedSec || Math.floor(Date.now()/1000);
+      let errors = 0, capped = 0;
       const cursor = phaseCursor(key);
       const carryoverScopes = Object.values(cursor).filter(point => !point.done && point.lastOkDay && point.lastOkDay !== today).length;
       const slice = s=>[s.gender,s.cid,sort].join('/');
+      // Rotate overdue scopes forward so that repeated deadlines cannot always
+      // strand the tail of the taxonomy. Both genders retain the same rules.
+      const age = scope => {
+        const id = slice(scope);
+        if (sort && !early && health.earlyC?.cursor?.[id]?.done) return today;
+        return Object.keys(ledger).sort().reverse().find(d => d < today &&
+          ledger[d]?.[sort ? 'debutC' : 'debutB']?.cursor?.[id]?.done) || '';
+      };
+      const ordered = [...scopes].sort((a,b) => age(a).localeCompare(age(b)));
       await runPool(
-        scopes,
+        ordered,
         listConcurrency,
         async (scope) => {
           if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) return;
@@ -789,10 +821,13 @@ async function main() {
           if (point.done) return;
           let lastSig = '';
           let pg = resumePage(point,today);
+          // Limit work per pass, not the absolute page index. A capped scope
+          // must be able to reach the next page when its repair slot starts.
+          const lastPage = pg + maxPage;
           let pageRetries = 0;
-          while (pg <= maxPage) {
+          while (pg <= lastPage) {
             if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) break;
-            if (!(await listCtrl.waitSlot(deadlineMs))) {
+            if (!(await listCtrl.waitSlot(deadlineMs, sort === 1 && listConcurrency === 1))) {
               if (listCtrl.state.brokenReason) listCircuitBroken = listCtrl.state.brokenReason;
               break;
             }
@@ -841,26 +876,33 @@ async function main() {
               }
               if (!hasMore) { point.done=true; break; }
             } catch (e) {
+              errors++;
               const res = await listCtrl.onError(e, deadlineMs);
               if (res.broken) {
                 if (e.rateLimited) rateLimited = e.message;
                 listCircuitBroken = listCtrl.state.brokenReason || e.message || '列表熔断';
                 break;
               }
-              if (res.retry && pageRetries < 2) {
+              // Empty responses already have their own cooldown policy. Give
+              // other transient failures one bounded retry, never retry a 429.
+              if (pageRetries < (res.retry ? 2 : 1) && Date.now() + 2000 < deadlineMs) {
                 pageRetries++;
+                if (!res.retry) await sleep(1000);
                 continue;
               }
               break; // Keep failed page for the next slot.
             }
           }
-          if (pg > maxPage) point.done=true;
+          if (pg > lastPage && !point.done) capped++;
         },
         { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs }
       );
+      const why = rateLimited ? 'rate-limited' : listCircuitBroken ? 'pause' : !scopes.length ? 'empty-taxonomy' :
+        Date.now() >= deadlineMs ? 'time-budget' : capped ? 'page-budget' : errors ? 'page-error' : 'unfinished-slices';
       mark(key,scopes.length>0 && scopes.every(s=>cursor[slice(s)]?.done),
-        listCircuitBroken || rateLimited || 'unfinished-scopes',{cursor,okPages:sort?sort1Pages:sort0Pages,carryoverScopes,
+        why,{cursor,startedSec,errors,okPages:sort?sort1Pages:sort0Pages,carryoverScopes,
           remaining:scopes.filter(scope => !cursor[slice(scope)]?.done).length});
+      console.log('[debut-list]',key,health[key].reason,'remaining='+health[key].remaining,'errors='+errors);
     };
 
     const parseLibraryRows = (rows, font, scope) => {
@@ -891,11 +933,11 @@ async function main() {
     };
 
     // Channel B: Web library sort=0 & word_count=0 (<=300k words) down to 1,000 readers waterline
-    const runChannelB = async () => {
+    const runChannelB = async (deadlineMs = discoveryDeadline) => {
       await runLibraryChannel({
         sort: 0,
         maxPage: 100,
-        deadlineMs: discoveryDeadline,
+        deadlineMs,
         onRows: (rows, font, scope) => {
           sort0Pages++;
           let hasGe1k = false;
@@ -912,14 +954,17 @@ async function main() {
     };
 
     // Channel C: Web library sort=1 (latest updates) & word_count=0 over last 26h
-    const cutoffSec = phases.includes('debutC') ? (health.cutoffSec ??= Math.floor(startTime / 1000) - 26 * 3600) : 0;
-    const runChannelC = async () => {
+    const runChannelC = async (early = false) => {
+      const fullCutoff = early ? Math.floor(startTime / 1000) - 26 * 3600 :
+        (health.cutoffSec ??= Math.floor(startTime / 1000) - 26 * 3600);
       await runLibraryChannel({
-        sort: 1,
+        sort: 1, early,
         maxPage: 300,
         deadlineMs: discoveryDeadline,
         onRows: (rows, font, scope) => {
           sort1Pages++;
+          const cutoffSec = early ? fullCutoff : recentCutoff(health.earlyC,
+            [scope.gender,scope.cid,1].join('/'),fullCutoff);
           let validLpt = 0;
           let recentHits = 0;
           for (const it of parseLibraryRows(rows, font, scope)) {
@@ -936,9 +981,16 @@ async function main() {
         `[channel-C sort=1] pages=${sort1Pages} newDebuts=${channelCNew} cooldowns=${listCtrl.state.cooldownTotal} delay=${listCtrl.state.currentDelayMs}ms circuit=${listCircuitBroken || 'ok'}`
       );
     };
+    const repairSmallTail = slot === 'fallback' && phases.includes('debutB') &&
+      phases.includes('debutC') && health.debutB?.remaining > 0 && health.debutB.remaining <= 4 &&
+      discoveryDeadline - Date.now() > 300000;
+    if (repairSmallTail) await runChannelB(Math.min(discoveryDeadline, Date.now() + 90000));
     if (slot === 'fallback' || slot === 'recent') await runChannelC();
     await runChannelA();
-    await runChannelB();
+    if (!repairSmallTail || (health.debutB.status !== 'complete' && Date.now() < discoveryDeadline)) await runChannelB();
+    if (preScan && !rateLimited && !listCircuitBroken && discoveryDeadline - Date.now() > 60000) {
+      await runChannelC(true);
+    }
   }
 
   // Channel D: Exact /api/book/info observation & durable 24h cover renewal
@@ -1011,6 +1063,7 @@ async function main() {
 
   let obsOk = 0;
   let obsErrs = 0;
+  let unavailable = 0;
   let coversUpdated = 0;
   let coversOk = 0;
   let coversErrs = 0;
@@ -1031,6 +1084,7 @@ async function main() {
           await sleep(400);
         }
         if (observeDelayMs > 0) await sleep(observeDelayMs);
+        if (obsRateLimited) return;
         const timeLeft = obsStart + obsMaxMs - Date.now();
         if (timeLeft <= 0) return;
         try {
@@ -1040,6 +1094,14 @@ async function main() {
           });
           if (!coversOnly && cnDay() !== today) { obsRateLimited='day-rollover'; return; }
           const d = data?.data;
+          // A confirmed per-book miss says nothing about transport health.
+          // Keep it missing (and eligible on the next run), never write zero.
+          if (!coversOnly && bookUnavailable(data)) {
+            unavailable++;
+            if (coverOnlyIds.has(id)) coversErrs++;
+            else obsErrs++;
+            return;
+          }
           if (data?.code !== 0 || String(d?.bookId) !== id) {
             throw new Error(`code=${data?.code}`);
           }
@@ -1105,6 +1167,7 @@ async function main() {
     console.log(`[channel-D done] ok=${obsOk} errs=${obsErrs} stopped=${obsRateLimited || 'ok'}`);
   }
 
+  const observationExpired = Date.now() - obsStart >= obsMaxMs && obsOk + obsErrs + coversOk + coversErrs < observeQueue.length;
   if (cnDay(Date.now()) !== today) throw Error("Debut observation crossed the business day");
   if (coversOnly) {
     const summary = {
@@ -1204,7 +1267,7 @@ async function main() {
     finalDelayMs: listCtrl?.state.currentDelayMs || listDelayMs,
     observed: obsOk,
     plannedSlot: process.env.TX_PLAN_SLOT || slot,
-    obsErrs,
+    obsErrs, unavailable,
     dateOk,
     pruned,
     newDebuts: newDebutsToday,
@@ -1218,7 +1281,11 @@ async function main() {
     stopped: obsRateLimited || rateLimited || listCircuitBroken || 'complete',
   };
 
-  mark('debutD',!skipObserve && !obsRateLimited && summary.observedRatio>=0.75,'observations-incomplete',{obsOk,obsErrs});
+  const missingDetails = active14dNow - active14dObservedNow;
+  const expired = missingDetails > 0 && observationExpired;
+  mark('debutD',!skipObserve && !obsRateLimited && !expired && summary.observedRatio>=0.75,
+    obsRateLimited ? 'pause' : expired ? 'time-budget' : 'observations-incomplete',
+    {obsOk,obsErrs,unavailable,remaining:missingDetails});
   pool.stats.lastRun=summary;
   const pending=selectDebutPhases(pool,today,'fallback');
   if (automatic) {

@@ -327,6 +327,41 @@ def public_flat_review(review, day):
     return dict(counts, day=day, remaining=remaining, reason=reason)
 
 
+def review_summary(snapshot, day):
+    """Keep verified IDs for local comparisons only, never publish per-book evidence."""
+    totals = {}
+    checked = set()
+    for key in ('flatReview', 'eveningReview', 'fallbackReview'):
+        raw = snapshot.get(key)
+        summary = public_flat_review(raw, day)
+        if not summary:
+            continue
+        if key == 'eveningReview' or (key == 'fallbackReview' and 'eveningReview' not in totals):
+            checked.clear()
+        totals[key] = summary
+        originals = raw.get('originals')
+        if isinstance(originals, dict) and len(originals) == summary['checked']:
+            checked.update(originals)
+    return totals, checked
+
+
+def verify_reviewed_counts(checked, trends, today, yesterday):
+    for bid in checked:
+        row = trends.get(bid)
+        current = today.get(bid)
+        previous = yesterday.get(bid)
+        if not row or not current or not previous or row[0] != current[0]:
+            raise ValueError('复查记录与发布的在读人数不一致')
+        if row[9] == 'detail_pair' and row[1] != current[0] - previous[0]:
+            raise ValueError('复查后的在读变化与两日快照不一致')
+
+
+def visible_flats(books, trends, checked):
+    flat = {book['id'] for book in books if book['id'] in trends
+            and trends[book['id']][9] == 'detail_pair' and trends[book['id']][1] == 0}
+    return {'flatVisible': len(flat), 'flatVerifiedVisible': len(flat & checked)}
+
+
 flat_reviews = {}
 reader_meta = {}
 daily_targets = {}
@@ -352,7 +387,7 @@ for f in day_files:
         parsed[str(bid)] = (rc, wn)
     if parsed:
         if day_str == f.name[:10]:
-            flat_reviews[day_str] = public_flat_review(d.get('flatReview'), day_str)
+            flat_reviews[day_str] = review_summary(d, day_str)
         sources = qualified_sources(d, f.name[:10])
         reader_meta[day_str] = (sources, set(d.get('provisional') or []))
         daily_obs[day_str] = parsed
@@ -2307,8 +2342,12 @@ if out.resolve() != cwd:
         'observed': boot_payload['stats']['observed'],
         'comparable': boot_payload['stats']['readerDeltaVisible'],
     }
-    if latest_date == build_day_cn and flat_reviews.get(latest_date):
-        reader_status['flatReview'] = flat_reviews[latest_date]
+    if latest_date == build_day_cn:
+        summaries, checked_ids = flat_reviews.get(latest_date, ({}, set()))
+        if checked_ids:
+            verify_reviewed_counts(checked_ids, trends_books, obs_now, obs_1)
+        reader_status.update(summaries)
+        reader_status.update(visible_flats(ge8k_books, trends_books, checked_ids))
     reasons = reason_counts((book['id'] for book in ge8k_books), trends_books,
                             latest_date == build_day_cn)
     if reasons:

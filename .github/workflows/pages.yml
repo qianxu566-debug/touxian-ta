@@ -65,6 +65,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
+      - name: 校验在读复查、首秀续扫和独立巡检
+        if: github.event_name == 'push'
+        run: |
+          node --test scripts/tests/flat-review.test.mjs scripts/tests/debut-resilience.test.mjs scripts/tests/review-status.test.mjs scripts/tests/schedule-recovery.test.mjs
+          python3 -m unittest discover -s scripts/tests -p test_review_status.py
       - name: 识别计划时段
         id: plan
         env:

@@ -98,3 +98,88 @@ test('caps large queues without silently claiming completion', async t => {
   assert.equal(result.checked,3000);
   assert.equal(result.remaining,2);
 });
+
+const HOUR = 3600000;
+
+test('evening prioritizes unverified ids, keeps morning evidence, fallback only retries evening failures', async t => {
+  const {file,opts,advance} = fixture(t);
+  const yesterday = fs.readFileSync(file(17));
+  const calls = [];
+  function answer(counts) {
+    opts.request = async url => {
+      const id = new URL(url).searchParams.get('bookId');
+      calls.push(id);
+      return reply(id,counts[id]);
+    };
+  }
+  answer({1:19999,2:15000,3:19997});
+  await reviewFlats(opts);
+  const morning = readGzJson(file(18));
+  assert.equal(morning.flatReview.remaining,1);
+  calls.length = 0;
+  advance(7*HOUR);
+  answer({1:19999,4:11000});
+  const result = await reviewFlats({...opts,round:'evening',expectedDay:'2026-12-18'});
+  assert.deepEqual(calls,['4','1','3']);
+  assert.deepEqual([result.checked,result.changed,result.failed,result.remaining],[2,1,1,1]);
+  const evening = readGzJson(file(18));
+  assert.deepEqual(evening.flatReview,morning.flatReview);
+  assert.deepEqual(evening.rows[2],morning.rows[2]);
+  assert.deepEqual(evening.rows[3],morning.rows[3]);
+  assert.deepEqual(evening.eveningReview.originals[1].row,morning.rows[1]);
+  assert.equal(await reviewFlats({...opts,round:'evening'}),undefined);
+  assert.equal(await reviewFlats({...opts,round:'fallback'}),undefined);
+  advance(4*HOUR);
+  calls.length = 0;
+  answer({3:21000});
+  const fallback = await reviewFlats({...opts,round:'fallback'});
+  assert.deepEqual(calls,['3']);
+  assert.deepEqual([fallback.eligible,fallback.checked,fallback.changed,fallback.remaining],[1,1,1,0]);
+  const final = readGzJson(file(18));
+  assert.deepEqual(final.eveningReview,evening.eveningReview);
+  assert.deepEqual(final.fallbackReview.originals[3].row,evening.rows[3]);
+  assert.equal(final.rows[3][1],21000);
+  assert.equal(final.quality.flat,1);
+  assert.equal(await reviewFlats({...opts,round:'fallback'}),undefined);
+  assert.deepEqual(fs.readFileSync(file(17)),yesterday);
+});
+
+for (const [round,hours] of [['evening',7],['fallback',11]]) {
+  test(round+' can recover missed slots without allowing early, wrong-day or out-of-order writes', async t => {
+    const {file,opts,advance} = fixture(t);
+    const before = fs.readFileSync(file(18));
+    advance(hours*HOUR-1);
+    let calls = 0;
+    opts.request = async url => {
+      calls++;
+      const id = new URL(url).searchParams.get('bookId');
+      return reply(id,20000-Number(id));
+    };
+    assert.equal(await reviewFlats({...opts,round}),undefined);
+    advance(1);
+    assert.equal(await reviewFlats({...opts,round,expectedDay:'2026-12-17'}),undefined);
+    assert.deepEqual(fs.readFileSync(file(18)),before);
+    const result = await reviewFlats({...opts,round});
+    assert.equal(result.checked,4);
+    advance((11-hours)*HOUR);
+    for (const next of ['morning','evening','fallback']) {
+      assert.equal(await reviewFlats({...opts,round:next}),undefined);
+    }
+    assert.equal(calls,4);
+    const final = readGzJson(file(18));
+    assert.equal(final.flatReview,undefined);
+    assert.equal(final[round+'Review'].changed,0);
+  });
+}
+
+test('evening stops on a rate limit and a late retry cannot write after midnight', async t => {
+  const {file,opts,advance} = fixture(t);
+  advance(7*HOUR);
+  opts.request = async () => {throw Object.assign(new Error('429'),{rateLimited:true});};
+  assert.equal((await reviewFlats({...opts,round:'evening'})).reason,'paused');
+  const before = fs.readFileSync(file(18));
+  advance(4*HOUR);
+  opts.request = async () => {advance(3*HOUR);return reply('1',5000);};
+  assert.equal(await reviewFlats({...opts,round:'fallback'}),undefined);
+  assert.deepEqual(fs.readFileSync(file(18)),before);
+});

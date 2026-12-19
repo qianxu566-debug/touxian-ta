@@ -15,6 +15,8 @@ const phaseNames = {
   debutA: '首秀榜单采集', debutB: '首秀书库扫描', debutC: '首秀近期更新扫描', debutD: '首秀在读核验',
 };
 const descriptions = {
+  'reader-review-partial': '晚间复查仍有未核实的在读数据。',
+  'reader-review-missing': '未能确认晚间持平复查结果已发布。',
   'no-runs': '当天缺少任务记录，运行情况未知。',
   'unattributed-runs': '有任务记录无法对应到计划时段。',
   'cover-probe-missing': '当天缺少可核实的封面抽测结果。',
@@ -50,7 +52,7 @@ function explainIssues(day, reasons) {
     } else if (['phase-incomplete', 'phase-unreported'].includes(code) && Object.hasOwn(phaseNames, key)) {
       issues.add(phaseNames[key] + (code === 'phase-incomplete' ? '尚未完成。' : '缺少进度记录。'));
     } else if (code === 'plan-rejected') {
-      issues.add('有任务因计划时段校验失败而跳过。');
+      issues.add(key === 'past-business-day' ? '任务跨日到达，已阻止写入旧日期的数据。' : '有任务因计划时段校验失败而跳过。');
     } else {
       issues.add('有一项异常需要进一步核实。');
     }
@@ -74,6 +76,11 @@ function summarize(day, row) {
   const study = row?.readerStudy;
   return {
     day, status, issues,
+    ...(row?.review ? {review:{
+      visible:count(row.review.visible), verified:count(row.review.verified),
+      remaining:count(row.review.remaining), fallback:row.review.fallback === true,
+    }} : {}),
+    lateSkipped:count(row?.rejectedRuns?.['past-business-day']),
     ...(row?.discoveryRecovered === true ? {discoveryRecovered:true} : {}),
     ...(['collected-only','published','recovered','unconfirmed'].includes(row?.delivery) ?
       {delivery:row.delivery} : {}),

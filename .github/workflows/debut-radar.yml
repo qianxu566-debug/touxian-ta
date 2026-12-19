@@ -50,6 +50,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          # A prior queued publication may have just saved a newer day snapshot.
+          ref: ${{ (github.event_name == 'schedule' || inputs.task_key != '') && 'main' || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

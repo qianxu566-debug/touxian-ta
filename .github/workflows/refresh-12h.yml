@@ -28,7 +28,7 @@ concurrency:
 jobs:
   refresh:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     outputs:
       skipped: ${{ inputs.dry_run == true || steps.plan.outputs.status == 'invalid' || steps.slot.outputs.skip == 'true' }}
     steps:
@@ -37,6 +37,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 1
+          # A prior queued publication may have just saved a newer day snapshot.
+          ref: ${{ (github.event_name == 'schedule' || inputs.task_key != '') && 'main' || github.sha }}
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -120,6 +122,30 @@ jobs:
         run: |
           bash scripts/download-catalog.sh
           echo "sha=$(sha256sum catalog.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+      - name: 晚间复查仍持平的书并保存结果
+        id: evening
+        if: inputs.dry_run != true && steps.plan.outputs.status == 'scheduled' && steps.slot.outputs.skip != 'true' && (env.TX_PLAN_SLOT == '17:23' || env.TX_PLAN_SLOT == '21:23')
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          case "$TX_PLAN_SLOT" in
+            17:23) mode=--evening ;;
+            21:23) mode=--fallback ;;
+            *) exit 0 ;;
+          esac
+          file="data/days/$TX_PLAN_DAY.json.gz"
+          if [[ ! -f "$file" ]]; then
+            echo "::warning::缺少当日快照，保留现有数据"
+            exit 0
+          fi
+          node scripts/flat-review.mjs "$mode" "--day=$TX_PLAN_DAY"
+          git diff --quiet -- "$file" && exit 0
+          test "$(TZ=Asia/Shanghai date +%F)" = "$TX_PLAN_DAY"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- "$file"
+          git commit -qm "保存 $TX_PLAN_DAY $TX_PLAN_SLOT 在读复查"
+          git push origin HEAD:main
       - name: 刷新今日榜单与热门顺序
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         continue-on-error: true
