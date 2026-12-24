@@ -14,7 +14,7 @@ const prior = '2026-12-18';
 const complete = {status:'complete'};
 const script = fileURLToPath(new URL('../debut-radar.mjs',import.meta.url));
 
-function fixture(t, pool) {
+function fixture(t, pool, {maxSlices=1}={}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(),'debut-recover-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
   const file = path.join(dir,'pool.json.gz');
@@ -24,7 +24,7 @@ function fixture(t, pool) {
     const time = Date.parse(day+'T'+slot+':00+08:00');
     fs.writeFileSync(mock,'Date.now=()=>'+time+';\n'+ source);
     execFileSync(process.execPath,['--import',pathToFileURL(mock).href,script,file,
-      '--max-slices=1','--delay=80','--observe-delay=40','--observe-concurrency=1','--date-limit=0'],{
+      '--max-slices='+maxSlices,'--delay=80','--observe-delay=40','--observe-concurrency=1','--date-limit=0'],{
       cwd:dir,encoding:'utf8',timeout:12000,env:{...process.env,
         TX_PLAN_STATUS:'scheduled',TX_PLAN_DAY:day,TX_PLAN_SLOT:slot,TX_PLAN_KEY:day+'/debut/'+slot},
     });
@@ -108,4 +108,60 @@ test('a capped library scope can reach page 101 in the next pass',t=>{
       return Response.json({code:0,data:{book_list:[],has_more:false}});
     };`);
   assert.equal(late.healthV1[day].debutB.cursor[key].done,true);
+});
+
+test('recent scan visits each category before deep pagination and honors HTTP 429',t=>{
+  const {run}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},healthV1:{
+    [day]:{debutA:complete,debutB:complete}}},{maxSlices:4});
+  const result=run('23:23',`
+    let requests=0; const counts=new Map();
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(!u.pathname.includes('book_list'))throw Error('unexpected request');
+      const key=u.searchParams.get('gender')+'/'+u.searchParams.get('category_id');
+      const pg=Number(u.searchParams.get('page_index'));
+      if(requests>=8){
+        if(counts.size!==4 || [...counts.values()].some(v=>v!==2))throw Error('one deep category starved another');
+        requests++;
+        return new Response('',{status:429});
+      }
+      requests++;
+      counts.set(key,(counts.get(key)||0)+1);
+      return Response.json({code:0,data:{book_list:[{book_id:String(100000+requests),book_name:'Fixture',
+        creation_status:1,word_count:'1000',read_count:'1',last_chapter_time:Math.floor(Date.now()/1000)}],has_more:true}});
+    };
+  `);
+  const phase=result.healthV1[day].debutC;
+  assert.equal(phase.status,'partial');
+  assert.equal(phase.reason,'rate-limited');
+  assert.equal(phase.visitedScopes,4);
+  assert.equal(phase.totalScopes,4);
+  assert.equal(phase.okPages,8);
+  assert.equal(phase.remaining,4);
+  assert.deepEqual(Object.values(phase.cursor).map(p=>p.nextPage),[2,2,2,2]);
+  assert.equal(result.stats.lastRun.stopped,'HTTP 429');
+});
+
+test('two old pages separated by a round end a scope without a false extra scan',t=>{
+  const {run}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},healthV1:{
+    [day]:{debutA:complete,debutB:complete}}},{maxSlices:2});
+  const result=run('23:23',`
+    let requests=0;
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(!u.pathname.includes('book_list'))throw Error('unexpected request');
+      const pg=Number(u.searchParams.get('page_index'));
+      if(pg>2)throw Error('cutoff streak lost across batches');
+      return Response.json({code:0,data:{book_list:[{book_id:String(100000+(++requests)),book_name:'Fixture',
+        creation_status:1,word_count:'1000',read_count:'1',
+        last_chapter_time:Math.floor(Date.now()/1000)-(pg?48*3600:0)}],has_more:true}});
+    };
+  `);
+  const phase=result.healthV1[day].debutC;
+  assert.equal(phase.status,'complete');
+  assert.equal(phase.visitedScopes,2);
+  assert.equal(phase.okPages,6);
+  assert.deepEqual(Object.values(phase.cursor).map(p=>[p.nextPage,p.done]),[[3,true],[3,true]]);
 });

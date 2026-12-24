@@ -810,99 +810,128 @@ async function main() {
         return Object.keys(ledger).sort().reverse().find(d => d < today &&
           ledger[d]?.[sort ? 'debutC' : 'debutB']?.cursor?.[id]?.done) || '';
       };
-      const ordered = [...scopes].sort((a,b) => age(a).localeCompare(age(b)));
-      await runPool(
-        ordered,
-        listConcurrency,
-        async (scope) => {
-          if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) return;
-          let stopStreak = 0;
-          const point = cursor[slice(scope)] ??= {};
-          if (point.done) return;
-          let lastSig = '';
-          let pg = resumePage(point,today);
-          // Limit work per pass, not the absolute page index. A capped scope
-          // must be able to reach the next page when its repair slot starts.
-          const lastPage = pg + maxPage;
-          let pageRetries = 0;
-          while (pg <= lastPage) {
-            if (rateLimited || listCircuitBroken || Date.now() >= deadlineMs) break;
-            if (!(await listCtrl.waitSlot(deadlineMs, sort === 1 && listConcurrency === 1))) {
-              if (listCtrl.state.brokenReason) listCircuitBroken = listCtrl.state.brokenReason;
+      // C is ordered by most recent updates. A single large category used to
+      // monopolize the first 120-170 requests until the upstream empty-response
+      // circuit opened. Visit every unfinished category in small page batches
+      // before going deeper. Preserve the same request pacing, retry limit,
+      // circuit breaker and per-scope cap as before.
+      const recentOrder = [...scopes];
+      if (sort && recentOrder.length) {
+        const offset = dayDiff('2020-01-01', today) % recentOrder.length;
+        recentOrder.push(...recentOrder.splice(0, offset));
+      }
+      const ordered = recentOrder.sort((a,b) => age(a).localeCompare(age(b)));
+      const states = new Map(ordered.map(scope => {
+        const point = cursor[slice(scope)] ??= {};
+        const pg = resumePage(point,today);
+        return [scope,{point,pg,lastPage:pg+maxPage,lastSig:'',stopStreak:0,pageRetries:0,blocked:false}];
+      }));
+      const shouldStop = () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs;
+      const canRun = scope => {
+        const p=states.get(scope);
+        return !p.point.done && !p.blocked && p.pg <= p.lastPage;
+      };
+      const runBatch = async scope => {
+        if (shouldStop() || !canRun(scope)) return;
+        const state = states.get(scope);
+        const {point} = state;
+        let pagesThisBatch = 0;
+        const batchLimit = sort ? 2 : Infinity;
+        while (state.pg <= state.lastPage && pagesThisBatch < batchLimit) {
+          if (shouldStop()) break;
+          if (!(await listCtrl.waitSlot(deadlineMs, sort === 1 && listConcurrency === 1))) {
+            if (listCtrl.state.brokenReason) listCircuitBroken = listCtrl.state.brokenReason;
+            // A wait that reaches the deadline must not spin through empty rounds.
+            state.blocked = true;
+            break;
+          }
+          try {
+            const q = new URLSearchParams({
+              page_count: 18,
+              page_index: state.pg,
+              gender: scope.gender,
+              category_id: scope.cid,
+              creation_status: 1,
+              word_count: 0,
+              book_type: -1,
+              sort,
+            });
+            const timeLeft = deadlineMs - Date.now();
+            if (timeLeft <= 0) break;
+            const { data, headers } = await fetchJson('https://fanqienovel.com/api/author/library/book_list/v0/?' + q, {
+              timeoutMs: Math.min(15000, timeLeft), retries: 0,
+            });
+            if (cnDay() !== today) { listCircuitBroken='day-rollover'; break; }
+            if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error('code='+data.code);
+            const { book_list: rows, has_more: hasMore } = data.data;
+            if (![true, false, 0, 1].includes(hasMore) || rows.some(row => !row?.book_id)) {
+              throw new Error('Invalid library page');
+            }
+            if (!rows.length) {
+              if (hasMore) throw new Error('Empty library page with more results');
+              listCtrl.onSuccess();
+              point.done = true;
               break;
             }
-            try {
-              const q = new URLSearchParams({
-                page_count: 18,
-                page_index: pg,
-                gender: scope.gender,
-                category_id: scope.cid,
-                creation_status: 1,
-                word_count: 0,
-                book_type: -1,
-                sort,
-              });
-              const timeLeft = deadlineMs - Date.now();
-              if (timeLeft <= 0) break;
-              const { data, headers } = await fetchJson(`https://fanqienovel.com/api/author/library/book_list/v0/?${q}`, {
-                timeoutMs: Math.min(15000, timeLeft), retries: 0,
-              });
-              if (cnDay() !== today) { listCircuitBroken='day-rollover'; break; }
-              if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw new Error(`code=${data.code}`);
-              const { book_list: rows, has_more: hasMore } = data.data;
-              if (![true, false, 0, 1].includes(hasMore) || rows.some(row => !row?.book_id)) {
-                throw new Error('Invalid library page');
-              }
-              if (!rows.length) {
-                if (hasMore) throw new Error('Empty library page with more results');
-                listCtrl.onSuccess();
-                point.done = true;
-                break;
-              }
-              const sig = rows.map((r) => r.book_id).join(',');
-              if (sig === lastSig) throw new Error('Repeated library page');
-              listCtrl.onSuccess();
-              lastSig = sig;
-              pageRetries = 0;
-              const font = headers.get('x-tt-zhal') || '';
-              const { shouldBreakStreak } = onRows(rows, font, scope);
-              point.nextPage=++pg;
-              point.lastOkDay=today;
-              if (shouldBreakStreak) {
-                stopStreak++;
-                if (stopStreak >= 2) { point.done=true; break; }
-              } else {
-                stopStreak = 0;
-              }
-              if (!hasMore) { point.done=true; break; }
-            } catch (e) {
-              errors++;
-              const res = await listCtrl.onError(e, deadlineMs);
-              if (res.broken) {
-                if (e.rateLimited) rateLimited = e.message;
-                listCircuitBroken = listCtrl.state.brokenReason || e.message || '列表熔断';
-                break;
-              }
-              // Empty responses already have their own cooldown policy. Give
-              // other transient failures one bounded retry, never retry a 429.
-              if (pageRetries < (res.retry ? 2 : 1) && Date.now() + 2000 < deadlineMs) {
-                pageRetries++;
-                if (!res.retry) await sleep(1000);
-                continue;
-              }
-              break; // Keep failed page for the next slot.
+            const sig = rows.map((r) => r.book_id).join(',');
+            if (sig === state.lastSig) throw new Error('Repeated library page');
+            listCtrl.onSuccess();
+            state.lastSig = sig;
+            state.pageRetries = 0;
+            const font = headers.get('x-tt-zhal') || '';
+            const { shouldBreakStreak } = onRows(rows, font, scope);
+            point.nextPage=++state.pg;
+            point.lastOkDay=today;
+            pagesThisBatch++;
+            if (shouldBreakStreak) {
+              state.stopStreak++;
+              if (state.stopStreak >= 2) { point.done=true; break; }
+            } else {
+              state.stopStreak = 0;
             }
+            if (!hasMore) { point.done=true; break; }
+          } catch (e) {
+            errors++;
+            const res = await listCtrl.onError(e, deadlineMs);
+            if (res.broken) {
+              if (e.rateLimited) rateLimited = e.message;
+              listCircuitBroken = listCtrl.state.brokenReason || e.message || '列表熔断';
+              break;
+            }
+            // Empty responses already have their own cooldown policy. Give
+            // other transient failures one bounded retry, never retry a 429.
+            if (state.pageRetries < (res.retry ? 2 : 1) && Date.now() + 2000 < deadlineMs) {
+              state.pageRetries++;
+              if (!res.retry) await sleep(1000);
+              continue;
+            }
+            state.blocked = true;
+            break; // Keep failed page for the next slot, not another round.
           }
-          if (pg > lastPage && !point.done) capped++;
-        },
-        { shouldStop: () => Boolean(rateLimited || listCircuitBroken) || Date.now() >= deadlineMs }
-      );
+        }
+        if (state.pg > state.lastPage && !point.done) capped++;
+      };
+      if (sort) {
+        let pending = ordered.filter(canRun);
+        while (pending.length && !shouldStop()) {
+          await runPool(pending,listConcurrency,runBatch,{shouldStop});
+          pending = pending.filter(canRun);
+        }
+      } else {
+        await runPool(ordered,listConcurrency,runBatch,{shouldStop});
+      }
       const why = rateLimited ? 'rate-limited' : listCircuitBroken ? 'pause' : !scopes.length ? 'empty-taxonomy' :
         Date.now() >= deadlineMs ? 'time-budget' : capped ? 'page-budget' : errors ? 'page-error' : 'unfinished-slices';
-      mark(key,scopes.length>0 && scopes.every(s=>cursor[slice(s)]?.done),
+      const completedScopes = scopes.filter(scope => cursor[slice(scope)]?.done).length;
+      const visitedScopes = scopes.filter(scope => {
+        const point=cursor[slice(scope)];
+        return point?.done || point?.lastOkDay===today;
+      }).length;
+      mark(key,scopes.length>0 && completedScopes===scopes.length,
         why,{cursor,startedSec,errors,okPages:sort?sort1Pages:sort0Pages,carryoverScopes,
-          remaining:scopes.filter(scope => !cursor[slice(scope)]?.done).length});
-      console.log('[debut-list]',key,health[key].reason,'remaining='+health[key].remaining,'errors='+errors);
+          visitedScopes,totalScopes:scopes.length,remaining:scopes.length-completedScopes});
+      console.log('[debut-list]',key,health[key].reason,'visited='+visitedScopes+'/'+scopes.length,
+        'remaining='+health[key].remaining,'errors='+errors);
     };
 
     const parseLibraryRows = (rows, font, scope) => {
