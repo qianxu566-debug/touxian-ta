@@ -11,6 +11,7 @@ const SLOT_BY_UTC_HOUR = Object.freeze({
   9: { workflow: 'refresh-12h.yml', label: '17:23 CST 刷榜+主库续命', inputs: {} },
   11: { workflow: 'debut-radar.yml', label: '19:23 CST 首秀全平台深扫', inputs: { mode: 'full', only_if_needed: 'true' } },
   13: { workflow: 'refresh-12h.yml', label: '21:23 CST 刷榜+主库续命', inputs: {} },
+  14: { workflow: 'debut-radar.yml', label: '22:23 CST conditional debut recovery', inputs: { mode: 'full', only_if_needed: 'true' } },
   15: { workflow: 'debut-radar.yml', label: '23:23 CST 首秀全扫兜底', inputs: { mode: 'full', only_if_needed: 'true' } },
   17: { workflow: 'refresh-12h.yml', label: '01:23 CST 刷榜+主库续命', inputs: {} },
   21: { workflow: 'pages.yml', label: '05:23 CST 每日全库主槽', inputs: { mode: 'daily', only_if_needed: 'true' } },
@@ -38,7 +39,7 @@ export function slotIdentity(workflow, ts) {
     'refresh-12h.yml': Object.fromEntries(
       ['01:23','05:23','09:23','13:23','17:23','21:23'].map(time => [time, 'refresh'])
     ),
-    'debut-radar.yml': { '07:23': 'debut-covers', '19:23': 'debut', '23:23': 'debut' },
+    'debut-radar.yml': { '07:23': 'debut-covers', '19:23': 'debut', '22:23': 'debut-recovery', '23:23': 'debut' },
   })[workflow]?.[slot];
   if (!task) return null;
   return {day, slot, task, key: day + '/' + task + '/' + slot, scheduledTime: new Date(ts).toISOString()};

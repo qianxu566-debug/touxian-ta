@@ -13,6 +13,7 @@
  */
 import fs from 'node:fs';
 import {claimSlot, finishSlot} from './run-health.mjs';
+import {RECOVERY_SLOT,RECOVERY_CLOSE,RECOVERY_MAX_MINUTES,RECOVERY_PHASES,recordDebutPause,debutRecoveryDecision} from './debut-recovery.mjs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -444,7 +445,7 @@ export function createListRateController({
   };
 }
 
-async function loadScopes(maxSlices = 0, deadline = Infinity) {
+async function loadScopes(maxSlices = 0, deadline = Infinity, onRateLimited = () => {}) {
   const scopes = [];
   for (const g of ['1', '0']) {
     const timeLeft = deadline - Date.now();
@@ -468,7 +469,7 @@ async function loadScopes(maxSlices = 0, deadline = Infinity) {
       }
     } catch (e) {
       console.warn('[debut-radar] category_list fallback to scopes.json');
-      if (e.rateLimited) break;
+      if (e.rateLimited) { onRateLimited(e); break; }
     }
   }
   const observedGenders = new Set(scopes.map(scope => scope.gender));
@@ -498,6 +499,7 @@ export function selectDebutPhases(pool,day,slot) {
   if (slot === 'covers') return [];
   let order;
   if (slot === 'primary') order = ['debutA', 'debutB', 'debutD'];
+  else if (slot === 'recovery') order = RECOVERY_PHASES;
   else if (slot === 'recent') order = ['debutC', 'debutD'];
   else order = ['debutC', 'debutD', 'debutA', 'debutB'];
   const unfinished = order.filter(key => pool.healthV1?.[day]?.[key]?.status !== 'complete');
@@ -509,11 +511,12 @@ export function debutSchedule({day, startTime, planStatus, planDay, planSlot, au
   if (planStatus === 'invalid' || (planStatus === 'scheduled' && planDay !== day)) return null;
   const hour = new Date(startTime + 28800000).getUTCHours();
   const scheduled = planStatus === 'scheduled';
-  const planned = {'07:23':'covers', '19:23':'primary', '23:23':'fallback'}[planSlot];
+  const planned = {'07:23':'covers', '19:23':'primary', [RECOVERY_SLOT]:'recovery', '23:23':'fallback'}[planSlot];
   if (scheduled && (!planned || (planned === 'covers') !== coversOnly)) return null;
   const slot = scheduled ? planned : coversOnly ? 'covers' : (explicitSlot || (automatic && hour < 22 ? 'primary' : 'fallback'));
   const lateRound = scheduled ? planSlot === '23:23' : hour === 23;
-  return {slot, observationLimit: lateRound ? 8 : 65, cutoff: Date.parse(day + 'T23:58:00+08:00')};
+  return {slot, observationLimit: slot==='recovery' ? 4 : lateRound ? 8 : 65,
+    cutoff: Date.parse(day + 'T' + (slot==='recovery' ? RECOVERY_CLOSE : '23:58') + ':00+08:00')};
 }
 
 // The early pass uses spare primary discovery time only. A completed early
@@ -572,9 +575,12 @@ async function main() {
     return;
   }
   const {slot, observationLimit, cutoff} = schedule;
-  const maxMs = Math.min(maxMinutes * 60000, cutoff - startTime);
+  const maxMs = Math.min(maxMinutes * 60000, slot==='recovery' ? RECOVERY_MAX_MINUTES*60000 : Infinity, cutoff - startTime);
   const observeMinutes = Math.min(requestedObserveMinutes, observationLimit);
-  if (maxMs < 60000) throw Error('Insufficient time before daily rollover');
+  if (maxMs < 60000) {
+    if (slot==='recovery') { console.log('[debut-recovery] recovery-window-closed'); return; }
+    throw Error('Insufficient time before daily rollover');
+  }
   const pool = fs.existsSync(poolPath)
     ? readGzJson(poolPath)
     : { version: 1, baseDate: today, lastRunDay: '', updated: '', stats: {}, books: {} };
@@ -582,6 +588,11 @@ async function main() {
   pool.stats ??= {};
   if ((automatic || process.env.GITHUB_ACTIONS === 'true') && (!fs.existsSync(poolPath) || !Object.keys(pool.books).length)) {
     throw Error('Missing existing debut pool');
+  }
+  const recoveryDecision=debutRecoveryDecision(pool,today,slot,startTime);
+  if (recoveryDecision.skip) {
+    console.log('[debut-recovery] '+JSON.stringify(recoveryDecision));
+    return;
   }
   const phases = selectDebutPhases(pool,today,slot);
   let health, ledger, priorHealth;
@@ -672,6 +683,10 @@ async function main() {
   let channelCNew = 0;
   let listCtrl = null;
   let listCircuitBroken = '';
+  const recordPause=(source,reason,error)=>{
+    const pause=recordDebutPause(pool,{day:today,slot,source,reason,error});
+    if (pause) console.log('[debut-recovery] '+JSON.stringify(pause));
+  };
 
   const upsertBook = (incoming) => {
     const id = String(incoming.id || '');
@@ -698,7 +713,9 @@ async function main() {
     const discoveryDeadline = startTime + Math.max(0, maxMs - reserve);
     const preScan = slot === 'primary' && automatic && !skipObserve && !health.debutC && !health.earlyC;
     const needScopes = preScan || phases.some(phase => phase !== 'debutD');
-    const scopes = needScopes ? await loadScopes(maxSlices,discoveryDeadline) : [];
+    const scopes = needScopes ? await loadScopes(maxSlices,discoveryDeadline,e=>{
+      rateLimited=e.message; recordPause('taxonomy',null,e);
+    }) : [];
     console.log('[debut-radar] today=' + today + ' bootstrap=' + isBootstrapDay +
       ' existingPool=' + Object.keys(pool.books).length + ' scopes=' + scopes.length);
     listCtrl = createListRateController({ baseDelayMs: listDelayMs });
@@ -781,7 +798,7 @@ async function main() {
               if (list.length < 100 || page === 3) { point.done = true; break; }
             } catch (e) {
               rankErrors++;
-              if (e.rateLimited) rateLimited = e.message;
+              if (e.rateLimited) { rateLimited = e.message; recordPause('rank',null,e); }
               break;
             }
           }
@@ -894,8 +911,9 @@ async function main() {
             errors++;
             const res = await listCtrl.onError(e, deadlineMs);
             if (res.broken) {
-              if (e.rateLimited) rateLimited = e.message;
+              if (e.rateLimited) { rateLimited = e.message; recordPause(key,null,e); }
               listCircuitBroken = listCtrl.state.brokenReason || e.message || '列表熔断';
+              if (!e.rateLimited && listCircuitBroken==='空响应熔断') recordPause(key,'empty-response');
               break;
             }
             // Empty responses already have their own cooldown policy. Give
@@ -984,7 +1002,7 @@ async function main() {
 
     // Channel C: Web library sort=1 (latest updates) & word_count=0 over last 26h
     const runChannelC = async (early = false) => {
-      const fullCutoff = early ? Math.floor(startTime / 1000) - 26 * 3600 :
+      const fullCutoff = early ? (health.earlyC?.startedSec ?? Math.floor(startTime/1000)) - 26 * 3600 :
         (health.cutoffSec ??= Math.floor(startTime / 1000) - 26 * 3600);
       await runLibraryChannel({
         sort: 1, early,
@@ -1014,6 +1032,7 @@ async function main() {
       phases.includes('debutC') && health.debutB?.remaining > 0 && health.debutB.remaining <= 4 &&
       discoveryDeadline - Date.now() > 300000;
     if (repairSmallTail) await runChannelB(Math.min(discoveryDeadline, Date.now() + 90000));
+    if (slot === 'recovery' && phases.includes('earlyC') && !rateLimited) await runChannelC(true);
     if (slot === 'fallback' || slot === 'recent') await runChannelC();
     await runChannelA();
     if (!repairSmallTail || (health.debutB.status !== 'complete' && Date.now() < discoveryDeadline)) await runChannelB();
@@ -1102,7 +1121,8 @@ async function main() {
   const obsStart = Date.now();
   const obsMaxMs = Math.min(observeMinutes * 60000, Math.max(0, maxMs - (obsStart - startTime) - (coversOnly ? 0 : 4 * 60000)));
 
-  if (!skipObserve && obsMaxMs > 0 && observeQueue.length > 0) {
+  // A list empty-body circuit concerns the list endpoint; a provider embargo stops all.
+  if (!skipObserve && !rateLimited && obsMaxMs > 0 && observeQueue.length > 0) {
     await runPool(
       observeQueue,
       observeConcurrency,
@@ -1184,6 +1204,7 @@ async function main() {
           consecutiveErrs++;
           if (e.rateLimited || consecutiveErrs >= 18) {
             obsRateLimited = e.message || 'consecutive-errors';
+            recordPause('detail',e.rateLimited?null:'transport-streak',e);
           } else if (consecutiveErrs === 4) {
             cooldownUntil = Date.now() + 5000;
           } else if (consecutiveErrs >= 8) {
@@ -1212,7 +1233,7 @@ async function main() {
 
   // Lightweight first-chapter start-date lookup ONLY inside debut-pool.json.gz (never touches data/book-dates.json.gz)
   let dateOk = 0;
-  if (!skipObserve && dateLimit > 0 && !obsRateLimited) {
+  if (!skipObserve && slot!=='recovery' && dateLimit > 0 && !obsRateLimited && !rateLimited) {
     const dateDeadline = Math.min(startTime + maxMs - 15_000, Date.now() + 4 * 60 * 1000);
     const dateQueue = Object.entries(pool.books)
       .filter(([, b]) => b.state === 'debut' && !b.start && ((b.readers || 0) >= 1000 || b.bestNewPos))
@@ -1229,8 +1250,9 @@ async function main() {
       dateQueue,
       4,
       async (id) => {
-        if (Date.now() > dateDeadline) return;
+        if (rateLimited || Date.now() > dateDeadline) return;
         await sleep(220);
+        if (rateLimited) return;
         const timeLeft = dateDeadline - Date.now();
         if (timeLeft <= 0) return;
         try {
@@ -1250,9 +1272,11 @@ async function main() {
             pool.books[id].start = cnDay(Number(first.firstPassTime) * 1000);
             dateOk++;
           }
-        } catch {}
+        } catch(e) {
+          if (e.rateLimited) { rateLimited=e.message; recordPause('dates',null,e); }
+        }
       },
-      { shouldStop: () => Date.now() > dateDeadline }
+      { shouldStop: () => Boolean(rateLimited) || Date.now() > dateDeadline }
     );
     console.log(`[debut-dates] fetched=${dateOk}/${dateQueue.length}`);
   }
@@ -1312,8 +1336,8 @@ async function main() {
 
   const missingDetails = active14dNow - active14dObservedNow;
   const expired = missingDetails > 0 && observationExpired;
-  mark('debutD',!skipObserve && !obsRateLimited && !expired && summary.observedRatio>=0.75,
-    obsRateLimited ? 'pause' : expired ? 'time-budget' : 'observations-incomplete',
+  mark('debutD',!skipObserve && !rateLimited && !obsRateLimited && !expired && summary.observedRatio>=0.75,
+    obsRateLimited || rateLimited ? 'pause' : expired ? 'time-budget' : 'observations-incomplete',
     {obsOk,obsErrs,unavailable,remaining:missingDetails});
   pool.stats.lastRun=summary;
   const pending=selectDebutPhases(pool,today,'fallback');

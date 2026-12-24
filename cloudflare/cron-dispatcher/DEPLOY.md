@@ -3,7 +3,7 @@
 本 Worker 仅占用 Cloudflare Free Plan **3 个 Cron Triggers**（免费额度上限为 5 个），即可准点替代 GitHub Actions 内置经常漂移 5–26 小时的 `on.schedule`，按北京时间精准调用 `workflow_dispatch`：
 
 - `53 19 * * 6`：周日 `03:53` CST → `pages.yml` (`mode: deep, only_if_needed: true`)
-- `23 1,2,5,9,11,13,15,17,21,23 * * *`：每天对应 10 个准点槽位（覆盖主库 05:23 / 10:23、首秀 07:23 / 19:23 / 23:23、主库 4 小时加密续命 09:23 / 13:23 / 17:23 / 21:23 / 01:23）。
+- `23 1,2,5,9,11,13,14,15,17,21,23 * * *`：每天对应 11 个准点槽位（覆盖主库 05:23 / 10:23、首秀 07:23 / 19:23 / 22:23（条件补扫）/ 23:23、主库 4 小时加密续命 09:23 / 13:23 / 17:23 / 21:23 / 01:23）。
 
 - `30 0,3 * * *` 对应北京时间 08:30 独立巡检与 11:30 有条件补巡检。
 
@@ -24,7 +24,7 @@
      - Workers & Pages → Create → Create Worker（命名 `touxianta-cron-dispatcher`）→ 粘贴 `src/index.mjs`；
      - Settings → Variables and Secrets → 添加 Secret：`GITHUB_TOKEN` = 第 2 步的 PAT；添加普通变量 `GITHUB_OWNER=qianxu566-debug`、`GITHUB_REPO=touxian-ta`、`GITHUB_REF=main`；
      - Settings → Triggers → Cron Triggers → 添加以下三条：
-       1. `23 1,2,5,9,11,13,15,17,21,23 * * *`
+       1. `23 1,2,5,9,11,13,14,15,17,21,23 * * *`
        2. `53 19 * * 6`
        3. `30 0,3 * * *`
 

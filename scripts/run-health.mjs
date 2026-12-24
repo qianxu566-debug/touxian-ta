@@ -24,7 +24,7 @@ export function plannedSlots(workflow, day) {
   } else if (workflow === 'refresh-12h.yml') {
     times = ['01:23', '05:23', '09:23', '13:23', '17:23', '21:23'];
   } else if (workflow === 'debut-radar.yml') {
-    times = ['07:23', '19:23', '23:23'];
+    times = ['07:23', '19:23', '22:23', '23:23'];
   } else {
     return [];
   }

@@ -4,6 +4,7 @@ on:
     # 北京时间每天 19:23（全平台 40 分类首秀深扫 + 14 天精测）
     - cron: '23 11 * * *'
     # 北京时间每天 23:23（同日幂等兜底：19:23 已完成则秒级跳过）
+    - cron: '23 14 * * *' # 22:23 optional global-break recovery
     - cron: '23 15 * * *'
     # 北京时间每天 07:23（12 小时封面续命，仅刷临期 24h 封面）
     - cron: '23 23 * * *'
@@ -157,7 +158,7 @@ jobs:
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: guard
         run: |
-          if [[ ( "${{ github.event_name }}" == "schedule" || "${{ inputs.only_if_needed }}" == "true" ) && "${{ steps.mode.outputs.value }}" == "full" ]]; then
+          if [[ "${{ github.event_name }}" == "schedule" || "${{ inputs.only_if_needed }}" == "true" || "$TX_PLAN_SLOT" == "22:23" ]]; then
             node scripts/check-debut-needed.mjs debut-pool.json.gz --event="schedule" --mode="${{ steps.mode.outputs.value }}"
           else
             echo "skip=false" >> "$GITHUB_OUTPUT"
@@ -165,7 +166,11 @@ jobs:
       - name: 采集全平台首秀新书与 14 天精确走势
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'full')
         run: |
-          node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --window-hours=16 --max-minutes=65 --observe-minutes=22 --concurrency=1 --delay=550 --observe-concurrency=8 --observe-delay=80 --date-limit=400
+          if [[ "$TX_PLAN_SLOT" == "22:23" ]]; then
+            node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --window-hours=16 --max-minutes=20 --observe-minutes=4 --concurrency=1 --delay=550 --observe-concurrency=8 --observe-delay=80 --date-limit=0
+          else
+            node scripts/debut-radar.mjs debut-pool.json.gz --catalog=catalog.gz --window-hours=16 --max-minutes=65 --observe-minutes=22 --concurrency=1 --delay=550 --observe-concurrency=8 --observe-delay=80 --date-limit=400
+          fi
       - name: 仅续期首秀池临期封面
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true' && (steps.guard.outputs.skip != 'true' && steps.mode.outputs.value == 'covers-only' && steps.prep.outputs.exists == 'true')
         run: |

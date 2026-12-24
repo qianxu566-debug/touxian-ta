@@ -8,6 +8,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {readGzJson,writeGzJson} from '../lib.mjs';
 import {bookUnavailable,createListRateController,recentCutoff} from '../debut-radar.mjs';
 import {evaluateDebutRunNeeded} from '../check-debut-needed.mjs';
+import {makeDebutPause} from '../debut-recovery.mjs';
 
 const day = '2026-12-19';
 const prior = '2026-12-18';
@@ -26,7 +27,7 @@ function fixture(t, pool, {maxSlices=1}={}) {
     execFileSync(process.execPath,['--import',pathToFileURL(mock).href,script,file,
       '--max-slices='+maxSlices,'--delay=80','--observe-delay=40','--observe-concurrency=1','--date-limit=0'],{
       cwd:dir,encoding:'utf8',timeout:12000,env:{...process.env,
-        TX_PLAN_STATUS:'scheduled',TX_PLAN_DAY:day,TX_PLAN_SLOT:slot,TX_PLAN_KEY:day+'/debut/'+slot},
+        TX_PLAN_STATUS:'scheduled',TX_PLAN_DAY:day,TX_PLAN_SLOT:slot,TX_PLAN_KEY:day+(slot==='22:23'?'/debut-recovery/':'/debut/')+slot},
     });
     return readGzJson(file);
   };
@@ -141,6 +142,8 @@ test('recent scan visits each category before deep pagination and honors HTTP 42
   assert.equal(phase.remaining,4);
   assert.deepEqual(Object.values(phase.cursor).map(p=>p.nextPage),[2,2,2,2]);
   assert.equal(result.stats.lastRun.stopped,'HTTP 429');
+  assert.equal(result.debutPause.kind,'rate-limited');
+  assert.equal(result.debutPause.notBefore-result.debutPause.failedAt,2*3600000);
 });
 
 test('two old pages separated by a round end a scope without a false extra scan',t=>{
@@ -164,4 +167,37 @@ test('two old pages separated by a round end a scope without a false extra scan'
   assert.equal(phase.visitedScopes,2);
   assert.equal(phase.okPages,6);
   assert.deepEqual(Object.values(phase.cursor).map(p=>[p.nextPage,p.done]),[[3,true],[3,true]]);
+});
+
+test('conditional recovery resumes the primary C cursor once and keeps the late head scan independent',t=>{
+  const pause=makeDebutPause({day,slot:'primary',source:'earlyC',reason:'empty-response',
+    now:Date.parse(day+'T19:50:00+08:00')});
+  const key='1/1141/1';
+  const {run,file}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},debutPause:pause,
+    lastRunDay:day,healthV1:{[day]:{debutA:complete,debutB:complete,debutD:complete,
+      earlyC:{status:'partial',startedSec:Math.floor(Date.parse(day+'T19:40:00+08:00')/1000),
+        cursor:{[key]:{nextPage:2,lastOkDay:day}}}}}});
+  const guard=(slot)=>evaluateDebutRunNeeded({poolPath:file,event:'schedule',plan:{status:'scheduled',day,slot},
+    now:Date.parse(day+'T'+slot+':00+08:00')});
+  assert.equal(guard('22:23').skip,false);
+  const resumed=run('22:23',`
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(u.searchParams.get('sort')!=='1'||u.searchParams.get('page_index')!=='2')throw Error('expected saved C cursor');
+      return Response.json({code:0,data:{book_list:[],has_more:false}});
+    };`);
+  assert.equal(resumed.healthV1[day].earlyC.status,'complete');
+  assert.equal(resumed.healthV1[day].debutC,undefined);
+  assert.equal(resumed.healthV1[day].slots[day+'/debut-recovery/22:23'].attempts,1);
+  assert.equal(guard('22:23').skip,true);
+  assert.equal(guard('23:23').skip,false);
+  const late=run('23:23',`
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(u.searchParams.get('sort')!=='1'||u.searchParams.get('page_index')!=='0')throw Error('expected new late head');
+      return Response.json({code:0,data:{book_list:[],has_more:false}});
+    };`);
+  assert.equal(late.healthV1[day].debutC.status,'complete');
 });

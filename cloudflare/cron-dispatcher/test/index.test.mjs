@@ -21,6 +21,10 @@ test('resolveDispatchTarget maps all 11 Beijing Time schedule slots accurately',
   assert.equal(debutFull.workflow, 'debut-radar.yml');
   assert.deepEqual(debutFull.inputs, { mode: 'full', only_if_needed: 'true' });
 
+  const recovery=withScheduleMetadata(resolveDispatchTarget(utcMs('2026-12-05T14:23:00Z')),utcMs('2026-12-05T14:23:00Z'));
+  assert.equal(recovery.workflow,'debut-radar.yml');
+  assert.equal(recovery.inputs.task_key,'2026-12-05/debut-recovery/22:23');
+  assert.equal(recovery.inputs.only_if_needed,'true');
   for (const h of ['01', '05', '09', '13', '17']) {
     const ref = resolveDispatchTarget('23 1,2,5,9,11,13,15,17,21,23 * * *', utcMs(`2026-12-05T${h}:23:00Z`));
     assert.equal(ref.workflow, 'refresh-12h.yml');
@@ -75,7 +79,7 @@ test('Worker fetch exposes read-only /health endpoint', async () => {
   assert.equal(okRes.status, 200);
   const body = await okRes.json();
   assert.equal(body.ok, true);
-  assert.equal(body.slots, 13);
+  assert.equal(body.slots, 14);
 
   const missRes = await worker.fetch(new Request('https://example.workers.dev/'));
   assert.equal(missRes.status, 404);

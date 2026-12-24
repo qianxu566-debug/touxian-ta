@@ -361,6 +361,7 @@ export async function fetchJson(url, { timeoutMs = 15000, retries = 2 } = {}) {
         const err = new Error(`HTTP ${res.status}${res.headers.get('retry-after') ? ' Retry-After=' + res.headers.get('retry-after') : ''}`);
         err.rateLimited = true;
         err.status = res.status;
+        err.retryAfter = res.headers.get('retry-after');
         throw err;
       }
       if (!res.ok) {

@@ -21,7 +21,7 @@ const phaseReasons = new Set([
   'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
   'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
 ]);
-const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays', 'newDuePages', 'unknownPages'];
+const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays', 'newDuePages', 'unknownPages', 'visitedScopes', 'totalScopes'];
 const phaseStatuses = new Set(['pending', 'partial', 'complete', 'failed', 'skipped']);
 const nonnegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
@@ -62,7 +62,7 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
   // Keep every rejection in rejectedRuns for diagnosis.
   const publishedKeys = new Set(attributedRuns.filter(run => run.key && run.publish === 'success').map(run => run.key));
   const rejected = rejectedRunCounts(runs.filter(run =>
-    run.planReason !== 'past-business-day' || !publishedKeys.has(run.key)));
+    run.planReason !== 'past-business-day' || (!publishedKeys.has(run.key) && !run.key?.includes('/debut-recovery/'))));
   if (Object.keys(rejected).length) {
     statuses.push('partial');
     reasons.push(...Object.keys(rejected).sort().map(reason => 'plan-rejected:' + reason));
@@ -192,7 +192,8 @@ export function catalogMovement(previous, current, exitReasons = {}) {
 }
 
 function expectedForDay(day) {
-  return workflows.flatMap(workflow => plannedSlots(workflow, day)).map(slot => {
+  // Optional recovery should not be required on either old or healthy days.
+  return workflows.flatMap(workflow => plannedSlots(workflow, day)).filter(slot=>slot.task!=='debut-recovery').map(slot => {
     if (slot.slot === '10:23') return {...slot, fallbackFor: day + '/daily/05:23'};
     if (slot.slot === '23:23') return {...slot, fallbackFor: day + '/debut/19:23'};
     return slot;

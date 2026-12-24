@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cnDay, readGzJson } from './lib.mjs';
+import {debutRecoveryDecision,RECOVERY_SLOT} from './debut-recovery.mjs';
 
 export function evaluateDebutRunNeeded({
   poolPath = 'debut-pool.json.gz',
@@ -26,20 +27,20 @@ export function evaluateDebutRunNeeded({
   if (event !== 'schedule') {
     return { date: today, event, mode, skip: false, reason: 'non-schedule' };
   }
-  if (mode !== 'full') {
-    return { date: today, event, mode, skip: false, reason: `mode-${mode}` };
-  }
   if (!fs.existsSync(poolPath)) {
-    return { date: today, event, mode, skip: false, reason: 'no-pool-file' };
+    return { date: today, event, mode, skip: plan?.slot===RECOVERY_SLOT, reason: 'no-pool-file' };
   }
 
   let pool;
   try {
     pool = readGzJson(poolPath);
   } catch {
-    return { date: today, event, mode, skip: false, reason: 'corrupt-pool-file' };
+    return { date: today, event, mode, skip: plan?.slot===RECOVERY_SLOT, reason: 'corrupt-pool-file' };
   }
 
+  const recovery=debutRecoveryDecision(pool,today,plan?.slot,now);
+  if (recovery.skip || plan?.slot===RECOVERY_SLOT) return {date:today,event,mode,...recovery};
+  if (mode !== 'full') return {date:today,event,mode,skip:false,reason:'mode-'+mode};
   if (pool?.lastRunDay !== today) {
     return { date: today, event, mode, skip: false, reason: 'not-run-today', lastRunDay: pool?.lastRunDay || '' };
   }
@@ -87,7 +88,7 @@ if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
     mode: argStr('--mode=', 'full'),
     minNewDebuts: argNum('--min-new-debuts=', 200),
     minObservedRatio: argNum('--min-observed-ratio=', 0.75),
-    plan: {status: process.env.TX_PLAN_STATUS, day: process.env.TX_PLAN_DAY},
+    plan: {status: process.env.TX_PLAN_STATUS, day: process.env.TX_PLAN_DAY,slot:process.env.TX_PLAN_SLOT},
   });
 
   if (process.env.GITHUB_ENV) {
