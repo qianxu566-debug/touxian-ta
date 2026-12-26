@@ -293,7 +293,7 @@ jobs:
           if [[ "$TX_DAILY_REPLAY" == 'rebuild' ]]; then
             node -e 'if(process.env.TX_PLAN_DAY !== new Date(Date.now()+28800000).toISOString().slice(0,10)) process.exit(1)'
           fi
-          gh release download debut-latest -p debut-pool.json.gz -O debut-pool.json.gz 2>/dev/null || true
+          bash scripts/download-debut-pool.sh
           python3 scripts/prepare.py _site catalog.gz debut-pool.json.gz
           bash scripts/check-reader.sh
           python3 - <<'PY'
@@ -417,3 +417,18 @@ jobs:
         run: test "$(TZ=Asia/Shanghai date +%F)" = "$DAILY_DAY"
       - id: deploy
         uses: actions/deploy-pages@v4
+      - uses: actions/checkout@v4
+        continue-on-error: true
+        with:
+          persist-credentials: false
+      - name: 核对正式站封面与简介
+        continue-on-error: true
+        timeout-minutes: 3
+        run: python3 scripts/check-live-assets.py
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        if: always() && hashFiles('live-assets.json') != ''
+        with:
+          name: live-assets-${{ github.run_id }}-${{ github.run_attempt }}
+          path: live-assets.json
+          retention-days: 14

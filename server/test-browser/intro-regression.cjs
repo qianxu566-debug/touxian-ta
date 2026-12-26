@@ -88,6 +88,57 @@ async function checkDeepPage(page, number, {expectedId, skip = new Set()} = {}) 
   return id;
 }
 
+
+async function checkMediaRecovery(browser) {
+  const page = await browser.newPage({
+    viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, serviceWorkers: 'block',
+  });
+  let outage = true;
+  let coverFailures = 0;
+  const errors = [];
+  const coverPath = '/data/catalog-covers.json.gz';
+  try {
+    await page.clock.install({time: new Date(boot.updated)});
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.request().resourceType() === 'image'
+        ? route.fulfill({contentType: 'image/svg+xml', body: mockCover}) : route.abort();
+      const name = url.pathname;
+      if (outage && (name === coverPath || /^\/data\/(intro-pages|card-intros)\//.test(name))) {
+        if (name === coverPath) coverFailures++;
+        return route.fulfill({status: 503});
+      }
+      const file = path.join(site, name === '/' ? 'index.html' : name);
+      return fs.existsSync(file) && fs.statSync(file).isFile()
+        ? route.fulfill({path: file}) : route.fulfill({status: 404});
+    });
+    await page.goto(origin, {waitUntil: 'commit'});
+    await page.waitForFunction(() => Number(document.querySelector('#pageInput').max) > 900);
+    const ids = await jump(page, 650);
+    const id = ids.find(id => !excluded.has(id) && full[id]?.trim().length > 150 && validCover(id));
+    assert.ok(id, 'Need a deep book served by both unavailable resources');
+    const selector = '#list article[data-id="' + id + '"]';
+    const card = page.locator(selector);
+    await card.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
+    await page.waitForFunction(selector => document.querySelector(selector)?.dataset.introUnavailable === '1', selector);
+    assert.equal(await card.locator('img.coverImg').count(), 0);
+    assert.ok(coverFailures >= 3, 'Cover table should have exhausted initial retries');
+    outage = false;
+    await page.clock.fastForward(61_000);
+    await page.waitForFunction(({selector, prefix}) => {
+      const card = document.querySelector(selector);
+      return card?.querySelector('.blurb')?.textContent.startsWith(prefix)
+        && !card.querySelector('.blurb').dataset.retry
+        && card.querySelector('img.coverImg')?.naturalWidth === 40;
+    }, {selector, prefix: full[id].trim().slice(0, 20)}, {timeout: 12000});
+    assert.deepEqual(errors, []);
+    console.log('PASS mobile cover table and introduction recover after simultaneous HTTP 503');
+  } finally {
+    await page.close();
+  }
+}
+
 (async () => {
   const browser = await chromium.launch({
     channel: process.env.BROWSER_CHANNEL || (process.platform === 'win32' ? 'msedge' : 'chrome'), headless: true,
@@ -177,6 +228,7 @@ async function checkDeepPage(page, number, {expectedId, skip = new Set()} = {}) 
     assert.ok(!requests.some(name => /^\/data\/intros-\d/.test(name)), 'Browsing fetched full-text search chunks');
     assert.deepEqual(errors, []);
     console.log('PASS mobile cold and cached introductions outside the popular pack');
+    await checkMediaRecovery(browser);
   } finally {
     dataGate.resolve();
     hotGate.resolve();

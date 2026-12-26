@@ -201,3 +201,46 @@ test('conditional recovery resumes the primary C cursor once and keeps the late 
     };`);
   assert.equal(late.healthV1[day].debutC.status,'complete');
 });
+
+test('rank and library restart at the head on a new business day', t => {
+  const priorHealth = {
+    debutA: {status:'partial', cursor:{'1/1141':{lastOkDay:prior,nextPage:3,version:'old'}}},
+    debutB: {status:'partial', cursor:{'1/1141/0':{lastOkDay:prior,nextPage:43}}},
+  };
+  const {run} = fixture(t, {books:{1:{state:'baseline',lastSeen:prior}}, healthV1:{[prior]:priorHealth}});
+  const result = run('19:23', `
+    globalThis.fetch=async raw=>{
+      const url=new URL(raw);
+      const q=url.searchParams;
+      if(url.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(q.has('rank_version')&&(q.get('offset')!=='0'||q.get('rank_version')!==''))
+        throw Error('rank resumed yesterday');
+      if(q.has('page_index')&&q.get('page_index')!=='0')throw Error('library resumed yesterday');
+      return Response.json({code:0,data:{book_list:[],has_more:false}});
+    };`);
+  assert.equal(result.healthV1[day].debutA.status, 'complete');
+  assert.equal(result.healthV1[day].debutB.status, 'complete');
+  assert.deepEqual(result.healthV1[prior], priorHealth);
+});
+
+test('an unknown library count leaves the current page pending', t => {
+  const key = '1/1141/0';
+  const {run} = fixture(t, {books:{1:{state:'baseline',lastSeen:prior}}, healthV1:{
+    [day]:{debutA:complete, debutC:complete, debutB:{status:'partial', remaining:1,
+      cursor:{[key]:{lastOkDay:day,nextPage:4}}}},
+  }});
+  const result = run('23:23', `
+    globalThis.fetch=async raw=>{
+      const url=new URL(raw);
+      if(url.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      const page=Number(url.searchParams.get('page_index'));
+      return Response.json({code:0,data:{has_more:true,book_list:[
+        {book_id:String(77800+page),book_name:'Fixture',word_count:'20000',
+          read_count:page===4?'1234 unreadable':'未满1000人在读',creation_status:1}
+      ]}});
+    };`);
+  const phase = result.healthV1[day].debutB;
+  assert.equal(phase.status, 'partial');
+  assert.equal(phase.cursor[key].nextPage, 4);
+  assert.equal(phase.okPages, 0);
+});

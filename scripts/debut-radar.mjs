@@ -531,7 +531,7 @@ export function bookUnavailable(data) {
 }
 
 export function resumePage(cursor,day) {
-  return Math.max(0,(cursor.nextPage || 0) - (cursor.lastOkDay === day ? 0 : 1));
+  return cursor.lastOkDay === day ? Math.max(0, cursor.nextPage || 0) : 0;
 }
 
 async function main() {
@@ -595,23 +595,23 @@ async function main() {
     return;
   }
   const phases = selectDebutPhases(pool,today,slot);
-  let health, ledger, priorHealth;
+  let health, ledger;
   if (!coversOnly) {
     ledger = pool.healthV1 ??= {};
     health = ledger[today] ??= {};
     for (const d of Object.keys(ledger).sort().slice(0,-14)) delete ledger[d];
-    const priorDay = Object.keys(ledger).filter(day => day < today).sort().at(-1);
-    priorHealth = ledger[priorDay];
   }
   const mark = (key,ok,reason,extra={})=>{
     health[key]={status:ok?'complete':'partial',reason:ok?'complete':reason,
       attempts:(health[key]?.attempts||0)+1,updatedAt:new Date().toISOString(),...extra};
   };
-  // Never mutate yesterday's audit evidence. The recent list is sorted by
-  // update time, so a page number from another day cannot certify today's head.
-  const phaseCursor = key => health[key]?.cursor || (key === 'debutC' || key === 'earlyC' ? {} :
-    Object.fromEntries(Object.entries(priorHealth?.[key]?.cursor || {})
-      .filter(([, point]) => !point.done).map(([id,point]) => [id,{...point}])));
+  // List positions can change overnight. Keep today's checkpoint, but start
+  // a new day at page zero so newly ranked books cannot be skipped.
+  const phaseCursor = key => Object.fromEntries(
+    Object.entries(health[key]?.cursor || {}).filter(([, point]) =>
+      point.lastOkDay === today || (point.done && !point.lastOkDay && !point.nextPage)
+    )
+  );
   let rankErrors = 0;
   if (!coversOnly && !phases.length) return;
   const slotKey = process.env.TX_PLAN_KEY || slot;
@@ -723,7 +723,6 @@ async function main() {
     // Channel A: Official 40-category New Book Rank deep sweep (1..300+)
     const rankCursor = phaseCursor('debutA');
     const rankKey = scope => scope.gender + '/' + scope.cid;
-    const rankCarryover = Object.values(rankCursor).filter(point => !point.done && point.lastOkDay && point.lastOkDay !== today).length;
     const runChannelA = async () => {
       if (!phases.includes('debutA')) return;
       await runPool(
@@ -760,7 +759,7 @@ async function main() {
                 break;
               }
               const list = data.data.book_list;
-              if (!list.length) { point.done = true; break; }
+              if (!list.length) { Object.assign(point, {done:true, lastOkDay:today}); break; }
               const sig = list.map((b) => b.bookId).join(',');
               if (sig === lastSig) { rankErrors++; break; }
               lastSig = sig;
@@ -806,7 +805,7 @@ async function main() {
         { shouldStop: () => Boolean(rateLimited) || Date.now() >= discoveryDeadline }
       );
       mark('debutA',scopes.length > 0 && scopes.every(scope => rankCursor[rankKey(scope)]?.done),
-        'rank-incomplete',{rankRequests,rankErrors,cursor:rankCursor,carryoverScopes:rankCarryover,
+        'rank-incomplete',{rankRequests,rankErrors,cursor:rankCursor,
           remaining:scopes.filter(scope => !rankCursor[rankKey(scope)]?.done).length});
       console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
     };
@@ -817,7 +816,6 @@ async function main() {
       const startedSec = health[key]?.startedSec || Math.floor(Date.now()/1000);
       let errors = 0, capped = 0;
       const cursor = phaseCursor(key);
-      const carryoverScopes = Object.values(cursor).filter(point => !point.done && point.lastOkDay && point.lastOkDay !== today).length;
       const slice = s=>[s.gender,s.cid,sort].join('/');
       // Rotate overdue scopes forward so that repeated deadlines cannot always
       // strand the tail of the taxonomy. Both genders retain the same rules.
@@ -887,16 +885,16 @@ async function main() {
             if (!rows.length) {
               if (hasMore) throw new Error('Empty library page with more results');
               listCtrl.onSuccess();
-              point.done = true;
+              Object.assign(point, {done:true, lastOkDay:today});
               break;
             }
             const sig = rows.map((r) => r.book_id).join(',');
             if (sig === state.lastSig) throw new Error('Repeated library page');
+            const font = headers.get('x-tt-zhal') || '';
+            const { shouldBreakStreak } = onRows(rows, font, scope);
             listCtrl.onSuccess();
             state.lastSig = sig;
             state.pageRetries = 0;
-            const font = headers.get('x-tt-zhal') || '';
-            const { shouldBreakStreak } = onRows(rows, font, scope);
             point.nextPage=++state.pg;
             point.lastOkDay=today;
             pagesThisBatch++;
@@ -946,7 +944,7 @@ async function main() {
         return point?.done || point?.lastOkDay===today;
       }).length;
       mark(key,scopes.length>0 && completedScopes===scopes.length,
-        why,{cursor,startedSec,errors,okPages:sort?sort1Pages:sort0Pages,carryoverScopes,
+        why,{cursor,startedSec,errors,okPages:sort?sort1Pages:sort0Pages,
           visitedScopes,totalScopes:scopes.length,remaining:scopes.length-completedScopes});
       console.log('[debut-list]',key,health[key].reason,'visited='+visitedScopes+'/'+scopes.length,
         'remaining='+health[key].remaining,'errors='+errors);
@@ -957,7 +955,11 @@ async function main() {
       for (const b of rows) {
         const id = String(b.book_id || '');
         if (!/^\d+$/.test(id)) continue;
-        const readers = parseCount(decodeLibrary(b.read_count, font));
+        const readerLabel = decodeLibrary(b.read_count, font).trim();
+        const readers = /^\d+(?:\.\d+)?(?:万|亿)?(?:人(?:在读)?)?$/.test(readerLabel)
+          ? parseCount(readerLabel) : null;
+        const belowWaterline = /^未满\s*1000\s*人在读$/.test(readerLabel) ||
+          (Number.isSafeInteger(readers) && readers < 1000);
         const words = parseCount(decodeLibrary(b.word_count, font));
         const rawLpt = Number(b.last_chapter_time);
         const lpt = Number.isSafeInteger(rawLpt) && rawLpt > 946684800 ? rawLpt : null;
@@ -974,7 +976,7 @@ async function main() {
           lpt,
           coverUrl: b.thumb_url || b.thumb_uri, // 0.2h URLs automatically rejected by sanitizeDurableCover
         });
-        items.push({ readers, lpt, becameDebut: upRes.becameDebut });
+        items.push({ readers, belowWaterline, lpt, becameDebut: upRes.becameDebut });
       }
       return items;
     };
@@ -986,13 +988,13 @@ async function main() {
         maxPage: 100,
         deadlineMs,
         onRows: (rows, font, scope) => {
+          const items = parseLibraryRows(rows, font, scope);
+          for (const it of items) if (it.becameDebut) channelBNew++;
+          const hasGe1k = items.some(it => Number.isSafeInteger(it.readers) && it.readers >= 1000);
+          const allBelow = items.length === rows.length && items.every(it => it.belowWaterline);
+          if (!hasGe1k && !allBelow) throw new Error('Unknown reader counts at library waterline');
           sort0Pages++;
-          let hasGe1k = false;
-          for (const it of parseLibraryRows(rows, font, scope)) {
-            if (it.readers !== null && it.readers >= 1000) hasGe1k = true;
-            if (it.becameDebut) channelBNew++;
-          }
-          return { shouldBreakStreak: !hasGe1k };
+          return { shouldBreakStreak: allBelow };
         },
       });
       console.log(

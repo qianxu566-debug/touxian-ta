@@ -134,7 +134,12 @@ if debut_pool_src.exists():
             raw_debut_pool = json.load(fh)
     except Exception:
         raw_debut_pool = {}
+if not isinstance(raw_debut_pool, dict):
+    raw_debut_pool = {}
 raw_dp_books = raw_debut_pool.get('books') if isinstance(raw_debut_pool.get('books'), dict) else {}
+if os.environ.get('GITHUB_ACTIONS') == 'true' and not raw_dp_books:
+    raise ValueError('首秀原始快照缺失、损坏或为空，保留已发布网站')
+
 
 book_dates = {}
 bd_path = Path('data/book-dates.json.gz')
@@ -1504,9 +1509,9 @@ def compute_debut_metrics(bid, debut_date, obs_map, rad_row, fallback_tr):
     return day_num, period_gain, daily_avg, d7, dw1, sorted_days
 
 
-unified_debut_ids = sorted(
+unified_debut_ids = (
     {bid for bid, e in raw_dp_books.items() if isinstance(e, dict) and e.get('state') == 'debut'}
-    | set(debut_books.keys())
+    | set(debut_books)
 )
 debut_items = []
 debut_date_set = set()
@@ -1518,7 +1523,13 @@ debut_today_male = 0
 debut_today_female = 0
 debut_today_count = 0
 
-for bid in unified_debut_ids:
+# Index the rank history once so each debut only reads its own snapshots.
+debut_rank_readers = {}
+for (rank_bid, rank_day), readers in rank_readers_by_day.items():
+    if rank_bid in unified_debut_ids:
+        debut_rank_readers.setdefault(rank_bid, {})[rank_day] = readers
+
+for bid in sorted(unified_debut_ids):
     if bid in quarantined_ids:
         continue
     dp_e = raw_dp_books.get(bid)
@@ -1601,8 +1612,8 @@ for bid in unified_debut_ids:
             obs_sources[d_s] = main_sources.get(bid)
             if bid in main_pending:
                 pending_days.add(d_s)
-    for (r_bid, r_d), r_rc in rank_readers_by_day.items():
-        if r_bid == bid and r_d not in obs_map:
+    for r_d, r_rc in debut_rank_readers.get(bid, {}).items():
+        if r_d not in obs_map:
             obs_map[r_d] = (r_rc, None)
     hist_sources = (dp_e or {}).get('histSource')
     if not isinstance(hist_sources, dict):
@@ -2279,6 +2290,14 @@ sub_vers = {
     'debutIntros': debut_intros_ver,
 }
 
+debut_scan = raw_debut_pool.get('healthV1', {}).get(build_day_cn, {})
+def debut_scan_status(keys):
+    phases = [debut_scan.get(key, {}).get('status') for key in keys]
+    if all(phase == 'complete' for phase in phases):
+        return 'complete'
+    return 'partial' if any(phase in ('partial', 'complete', 'failed') for phase in phases) else 'pending'
+
+
 boot_payload = {
     'dataVer': data_ver,
     'subVers': sub_vers,
@@ -2310,6 +2329,11 @@ boot_payload = {
         'debutPoolCount': len(debut_items),
         'debutPreCount': len(pre_rows),
         'debutTodayCount': debut_today_count,
+        'debutScan': {
+            'day': build_day_cn,
+            'primary': debut_scan_status(('debutA', 'debutB', 'debutD')),
+            'recent': debut_scan_status(('debutC',)),
+        },
         'debutTodayMale': debut_today_male,
         'debutTodayFemale': debut_today_female,
         'debutLatestDate': debut_latest_date,
@@ -2358,7 +2382,11 @@ if out.resolve() != cwd:
 
 if os.environ.get('GITHUB_ACTIONS') == 'true':
     data_dir = out / 'data'
-    assets = ('catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz', 'cover-backups.json.gz')
+    assets = ['catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz',
+              'cover-backups.json.gz', 'boot.json.gz']
+    for directory in ('intro-pages', 'card-intros', 'books'):
+        assets.extend(file.relative_to(data_dir).as_posix()
+                      for file in sorted((data_dir / directory).glob('b*.json.gz')))
     publication = {
         'runId': os.environ['GITHUB_RUN_ID'],
         'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],

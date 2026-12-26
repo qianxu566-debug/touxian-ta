@@ -727,7 +727,21 @@ function rebuildDebut(){
   facetIndex.clear();
   const refLatest=debutPool?.latestDate||radar?.latestRankDate||'';
   const period=selectedDay||(debutWin===1&&refLatest?refLatest:'近 '+debutWin+' 天');
-  el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(refLatest?'（数据截至 '+refLatest.slice(5)+'）':'');
+  const today=dayString();
+  const scan=bootData?.stats?.debutScan;
+  let progress='';
+  if(!selectedDay||selectedDay===today){
+    if(scan?.day!==today||scan.primary!=='complete'){
+      progress='今日暂计 · '+(scan?.day===today&&scan.primary==='partial'?'主扫部分完成':'主扫待完成');
+    }else{
+      progress='今日主扫已完成';
+    }
+    const recent={pending:'近期更新待复扫',partial:'近期更新部分完成',complete:'近期更新复扫完成'};
+    if(scan?.day===today&&recent[scan.recent]&&(scan.primary==='complete'||scan.recent!=='pending')){
+      progress+=' · '+recent[scan.recent];
+    }
+  }
+  el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(refLatest?'（数据截至 '+refLatest.slice(5)+'）':'')+(progress?' · '+progress:'');
   renderDebutInsight();
 }
 function rebuildRank(){
@@ -1510,7 +1524,7 @@ function hydrateVisibleCardIntros(){
     }
   }
 }
-function fetchIntroBucket(dir,bucket,bid,priority){
+function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
   const pages=dir==='intro-pages';
   const versionKey=pages?'introPages':dir==='debut-intros'?'debutIntros':'cardIntros';
   const ver=verFor(versionKey);
@@ -1528,14 +1542,31 @@ function fetchIntroBucket(dir,bucket,bid,priority){
         const path='./data/'+dir+'/b'+bucket+'.json.gz';
         const cached=ver&&await readCachedData(path);
         if(signal.aborted)return;
-        let data=cached?.ver===ver?cached.data:null;
+        const hasRequestedIntro=map=>[...job.ids].some(id=>typeof map?.[id]==='string'&&map[id].trim());
+        let data=!revalidate&&cached?.ver===ver&&hasRequestedIntro(cached.data)?cached.data:null;
         if(!data){
-          const res=await fetchWithRetry(path,{ver,signal,retries:0,timeoutMs:pages?4500:9000,stallMs:5000,maxTotalMs:15000});
-          if(signal.aborted||ver!==verFor(versionKey))return;
-          data=res.data;
-          void writeCachedData(path,res.buf,ver);
+          try{
+            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?4500:9000,stallMs:5000,maxTotalMs:15000});
+            if(signal.aborted||ver!==verFor(versionKey))return;
+            data=res.data;
+            // A page pack from a different publication may still contain useful
+            // IDs. Only cache it for this placement when it serves a requested ID.
+            if(hasRequestedIntro(data)){
+              void writeCachedData(path,res.buf,ver);
+            }
+          }catch(error){
+            if(!cached?.data||signal.aborted)throw error;
+            // Apply cached text by book ID only. Never assume an old page number
+            // still holds the same books, and keep its original cache version.
+            data=cached.data;
+          }
         }
         if(ver!==verFor(versionKey))return;
+        if(data===cached?.data&&cached.ver!==ver){
+          data=Object.fromEntries([...job.ids].filter(id=>
+            typeof data[id]==='string'&&data[id].trim()&&!knownCardIntro(lookupBook(id)||{id})
+          ).map(id=>[id,data[id]]));
+        }
         applyIntroMap(data);
         hydrateVisibleCardIntros();
       }catch{
@@ -1554,7 +1585,7 @@ function fetchIntroBucket(dir,bucket,bid,priority){
   else drainIntroQueue();
   return job.promise;
 }
-async function ensureFullIntro(id,{priority=false}={}){
+async function ensureFullIntro(id,{priority=false,revalidate=false}={}){
   const bid=String(id||'').trim();
   if(!bid)return '';
   const immediate=knownCardIntro(lookupBook(bid)||{id:bid});
@@ -1566,26 +1597,33 @@ async function ensureFullIntro(id,{priority=false}={}){
     const book=byBook.get(bid)||belowSearchCutoff.get(bid);
     const index=book?source.books.indexOf(book):-1;
     if(index>=0){
-      if(!await fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority))return '';
+      if(!await fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority,revalidate))return '';
       const text=knownCardIntro(lookupBook(bid)||{id:bid});
       if(text)return text;
     }
   }
   const bucket=bookBucketId(bid);
-  await fetchIntroBucket(primaryDir,bucket,bid,priority);
+  await fetchIntroBucket(primaryDir,bucket,bid,priority,revalidate);
   let found=knownCardIntro(lookupBook(bid)||{id:bid});
   if(!found&&priority){
     const altDir=primaryDir==='debut-intros'?'card-intros':'debut-intros';
     const hasAlt=altDir==='debut-intros'?(debutPoolById.has(bid)||debutPreById.has(bid)):(byBook.has(bid)||belowSearchCutoff.has(bid)||extraById.has(bid));
     if(hasAlt){
-      await fetchIntroBucket(altDir,bucket,bid,priority);
+      await fetchIntroBucket(altDir,bucket,bid,priority,revalidate);
       found=knownCardIntro(lookupBook(bid)||{id:bid});
     }
   }
   return found||'';
 }
-async function fillCardIntro(cardOrBtn){
+const pendingCardIntros=new WeakSet();
+async function fillCardIntro(cardOrBtn,{revalidate=false}={}){
   const card=cardOrBtn?.matches?.('article.book')?cardOrBtn:cardOrBtn?.closest?.('article.book');
+  if(!card||pendingCardIntros.has(card))return;
+  pendingCardIntros.add(card);
+  try{await loadCardIntro(card,revalidate);}
+  finally{pendingCardIntros.delete(card);}
+}
+async function loadCardIntro(card,revalidate){
   const id=card?.dataset.id||'';
   if(!id)return;
   const btn=card.querySelector('.blurb');
@@ -1594,13 +1632,15 @@ async function fillCardIntro(cardOrBtn){
     if(preview&&btn&&btn.hidden){btn.textContent=preview;btn.hidden=false;}
     return;
   }
-  const text=await ensureFullIntro(id,{priority:false});
+  const text=await ensureFullIntro(id,{priority:false,revalidate});
   const preview=text||knownCardPreview(lookupBook(id)||{id});
   const liveCard=card.isConnected?card:[...listing.querySelectorAll('article.book')].find(a=>a.dataset.id===id);
   const liveBtn=liveCard?.querySelector('.blurb');
-  if(preview&&liveBtn&&liveBtn.hidden){
+  if(preview&&liveBtn&&(liveBtn.hidden||liveBtn.dataset.retry)){
+    delete liveBtn.dataset.retry;
     liveBtn.textContent=preview;liveBtn.hidden=false;
   }
+  if(text&&liveCard)delete liveCard.dataset.introUnavailable;
   if(!text&&liveCard?.isConnected&&(!cardIntroObserver||nearIntroCards.has(liveCard))){
     const tries=Number(liveCard.dataset.introRetry||0);
     if(tries<2){
@@ -1610,10 +1650,13 @@ async function fillCardIntro(cardOrBtn){
         if(knownCardIntro(lookupBook(id)||{id}))return;
         if(!cardIntroObserver||nearIntroCards.has(liveCard))void fillCardIntro(liveCard);
       },2500);
-    }else if(!preview&&liveBtn){
-      liveBtn.dataset.retry='1';
-      liveBtn.textContent='简介暂未加载，点击重试';
-      liveBtn.hidden=false;
+    }else{
+      liveCard.dataset.introUnavailable='1';
+      if(!preview&&liveBtn){
+        liveBtn.dataset.retry='1';
+        liveBtn.textContent='简介暂未加载，点击重试';
+        liveBtn.hidden=false;
+      }
     }
   }
 }
@@ -2009,13 +2052,17 @@ document.addEventListener('keydown',e=>{
 });
 import {bindCoverRecovery,refreshVisibleCovers} from './assets/cover-recovery.js?v=1';
 const coverRoots=[listing,el('bookDetailView'),el('shelfView'),el('mySubView')];
-let backupRequest,backupVersion;
+let backupRequest,backupVersion,backupRetryAt=0;
 async function resolveCoverUrls(id){
   const ver=activeSubVers?.coverBackups;
-  if(ver&&ver!==backupVersion){
+  if(ver&&(ver!==backupVersion||Date.now()>=backupRetryAt)){
     backupVersion=ver;
+    backupRetryAt=Infinity;
     backupRequest=fetchCached('./data/cover-backups.json.gz',{gz:true,ver,timeoutMs:4500,retries:0})
-      .then(res=>res.data).catch(()=>({}));
+      .then(res=>res.data).catch(()=>{
+        if(backupVersion===ver)backupRetryAt=Date.now()+30000;
+        return {};
+      });
   }
   const backups=ver?await backupRequest:null;
   return {primary:coverStore.get(id),alternate:backups?.[id]};
@@ -2786,12 +2833,12 @@ function prefetchBookShard(id){
   prefetchedShardBuckets.add(bucket);
   void loadBookShard(bid,activeDataVer||'').then(ingestShardPayload).catch(()=>{prefetchedShardBuckets.delete(bucket);});
 }
-async function ensureDetailIntro(id){
+async function ensureDetailIntro(id,{revalidate=false}={}){
   const bid=String(id||'').trim();
-  if(!bid||knownCardIntro(lookupBook(bid)||{id:bid}))return;
+  if(!bid||introLoadingIds.has(bid)||knownCardIntro(resolveDetailBook(bid)||{id:bid}))return;
   introLoadingIds.add(bid);
   try{
-    await ensureFullIntro(bid,{priority:true});
+    await ensureFullIntro(bid,{priority:true,revalidate});
   }finally{
     introLoadingIds.delete(bid);
     if(activeBookId===bid&&document.body.classList.contains('detailMode')){
@@ -4032,13 +4079,13 @@ async function ensureDebutPre({forceNetwork=false}={}){
   });
 }
 
-async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLocalCore=false}={}){
+async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLocalCore=false,retryKeys=null}={}){
   const ver=targetVer||'';
   const vOf=key=>{
     const sv=activeSubVers?.[key];
     return (typeof sv==='string'&&sv)?sv:ver;
   };
-  const need=key=>onlyFailed?failedTasks.has(key):!(vOf(key)&&cachedVers[key]===vOf(key));
+  const need=key=>onlyFailed?failedTasks.has(key)&&(!retryKeys||retryKeys.has(key)):!(vOf(key)&&cachedVers[key]===vOf(key));
 
   const startCore=()=>runSyncTask('core',async()=>{
     let data, usedVer=vOf('core');
@@ -4112,8 +4159,24 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
 
   const startCovers=()=>runSyncTask('covers',async()=>{
     const cv=vOf('covers');
-    const res=await fetchCached('./data/catalog-covers.json.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:cv,forceNetwork:onlyFailed});
-    const covMap=res.data||{};
+    const path='./data/catalog-covers.json.gz';
+    const usable=map=>map&&typeof map==='object'&&!Array.isArray(map)&&Object.keys(map).length>0;
+    const cached=await readCachedData(path);
+    let covMap=!onlyFailed&&cached?.ver===cv&&usable(cached.data)?cached.data:null;
+    let networkError;
+    if(!covMap){
+      try{
+        const res=await fetchWithRetry(path,{ver:cv,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,noCache:onlyFailed});
+        if(!usable(res.data))throw Error('EMPTY_COVERS');
+        if(cv!==verFor('covers'))throw Error('STALE_COVERS');
+        covMap=res.data;
+        void writeCachedData(path,res.buf,cv);
+      }catch(error){
+        networkError=error;
+        if(!usable(cached?.data))throw error;
+        covMap=cached.data;
+      }
+    }
     for(const [bid,url] of Object.entries(covMap)){
       if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
     }
@@ -4125,15 +4188,16 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
       const u=covMap[bid];
       if(isAllowedCoverUrl(u)&&!isAllowedCoverUrl(book.coverUrl))book.coverUrl=u;
     }
-    cachedVers.covers=cv||cachedVers.core||'loaded';
+    if(!networkError)cachedVers.covers=cv||cachedVers.core||'loaded';
     coverRoots.forEach(refreshVisibleCovers);
     refreshViewAfter('all');
+    if(networkError)throw networkError;
   });
 
   const startIntrosHot=()=>runSyncTask('introsHot',async()=>{
     const ihv=activeSubVers?.introsHot?(typeof activeSubVers.introsHot==='string'?activeSubVers.introsHot:''):'';
     if(!ihv){introsHotReady=true;return;}
-    const res=await fetchCached('./data/intros-hot.json.gz',{gz:true,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,ver:ihv,forceNetwork:onlyFailed});
+    const res=await fetchCached('./data/intros-hot.json.gz',{gz:true,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,ver:ihv,forceNetwork:onlyFailed,noCache:onlyFailed});
     const touched=applyIntroMap(res.data);
     cachedVers.introsHot=ihv;
     introsHotReady=true;
@@ -4161,11 +4225,11 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
 
   const wave2=[];
   if(!radarFirst&&need('radar'))wave2.push(startRadar());
-  if(onlyFailed?failedTasks.has('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))wave2.push(startIntrosHot());
+  if(onlyFailed?need('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))wave2.push(startIntrosHot());
   await Promise.allSettled(wave2);
   if(mode==='debut'){
-    if(onlyFailed?failedTasks.has('debutPool'):need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});
-    if(debutScope==='with_pre'&&(onlyFailed?failedTasks.has('debutPre'):need('debutPre')))void ensureDebutPre({forceNetwork:onlyFailed});
+    if(need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});
+    if(debutScope==='with_pre'&&need('debutPre'))void ensureDebutPre({forceNetwork:onlyFailed});
   }
 }
 
@@ -4221,6 +4285,27 @@ async function initBackgroundSync(bootP){
   }
 }
 
+const mediaRetryKeys=new Set(['covers','introsHot']);
+let lastMediaRetry=0;
+function retryVisibleMedia(){
+  if(!dataSyncStarted||document.hidden||!navigator.onLine||Date.now()-lastMediaRetry<30000)return;
+  lastMediaRetry=Date.now();
+  if([...mediaRetryKeys].some(key=>failedTasks.has(key))){
+    void syncDatasets(activeDataVer,{onlyFailed:true,retryKeys:mediaRetryKeys});
+  }
+  coverRoots.forEach(refreshVisibleCovers);
+  if(activeBookId&&document.body.classList.contains('detailMode')){
+    void ensureDetailIntro(activeBookId,{revalidate:true});
+    if(shardMeta.failedId===activeBookId&&shardMeta.loadingId!==activeBookId){
+      void ensureBookShard(activeBookId,{force:true});
+    }
+    return;
+  }
+  const cards=cardIntroObserver?nearIntroCards:listing.querySelectorAll('article.book[data-intro-unavailable]');
+  for(const card of cards){
+    if(card.dataset.introUnavailable&&card.isConnected)void fillCardIntro(card,{revalidate:true});
+  }
+}
 let visibleReaderDay=dayString();
 let nextReaderCheck=0;
 let checkingReaderDay=false;
@@ -4263,6 +4348,7 @@ async function checkMorningPublication(){
 }
 function refreshReaderDay(){
   void checkMorningPublication();
+  retryVisibleMedia();
   const today=dayString();
   if(today===visibleReaderDay)return;
   visibleReaderDay=today;
@@ -4272,6 +4358,7 @@ document.addEventListener('visibilitychange',()=>{
   if(!document.hidden)refreshReaderDay();
 });
 window.addEventListener('pageshow',refreshReaderDay);
+window.addEventListener('online',retryVisibleMedia);
 window.setInterval(()=>{if(!document.hidden)refreshReaderDay();},60_000);
 
 bindAccountPanel(el('mySubView'),accountController);
