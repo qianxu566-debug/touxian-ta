@@ -1863,6 +1863,16 @@ assert len(debut_pool_gz) < 15 * 1024 * 1024, f'debut-pool.json.gz exceeds 15 Mi
 (out / 'data' / 'debut-pool.json.gz').write_bytes(debut_pool_gz)
 debut_pool_ver = sha10(debut_pool_gz)
 
+# Keep the latest cohort usable even when the 30-day download stalls.
+today_rows = [row for row in debut_pool_payload['books'] if row[13] == debut_latest_date]
+assert len(today_rows) == debut_today_count
+today_payload = {**debut_pool_payload, 'books': today_rows}
+today_gz = gzip.compress(
+    json.dumps(today_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
+    compresslevel=6, mtime=0,
+)
+(out / 'data' / 'debut-today.json.gz').write_bytes(today_gz)
+
 # Encode pre-debut (50k..99.9k) books into separate lazy payload debut-pre.json.gz
 debut_item_ids = {it['id'] for it in debut_items}
 pre_items = []
@@ -2286,6 +2296,7 @@ sub_vers = {
     'cardIntros': card_intro_ver,
     'introPages': page_hasher.hexdigest()[:10],
     'debutPool': debut_pool_ver,
+    'debutToday': sha10(today_gz),
     'debutPre': debut_pre_ver,
     'debutIntros': debut_intros_ver,
 }
@@ -2308,7 +2319,9 @@ debut_publication = {
         'primary': debut_scan_status(('debutA', 'debutB', 'debutD')),
         'recent': recent_scan,
     },
-    'versions': {key: sub_vers[key] for key in ('debutPool', 'debutPre', 'debutIntros')},
+    'latestDate': debut_latest_date,
+    'todayCount': debut_today_count,
+    'versions': {key: sub_vers[key] for key in ('debutPool', 'debutToday', 'debutPre', 'debutIntros')},
 }
 
 boot_payload = {
@@ -2394,7 +2407,7 @@ if out.resolve() != cwd:
 if os.environ.get('GITHUB_ACTIONS') == 'true':
     data_dir = out / 'data'
     assets = ['catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz',
-              'cover-backups.json.gz', 'boot.json.gz']
+              'cover-backups.json.gz', 'boot.json.gz', 'debut-today.json.gz', 'debut-pool.json.gz']
     for directory in ('intro-pages', 'card-intros', 'books'):
         assets.extend(file.relative_to(data_dir).as_posix()
                       for file in sorted((data_dir / directory).glob('b*.json.gz')))

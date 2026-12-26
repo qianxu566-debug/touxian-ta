@@ -13,9 +13,11 @@ const freshPool = JSON.parse(gunzipSync(read('debut-pool.json.gz')));
 const freshStatus = JSON.parse(read('reader-status.json'));
 const freshPublication = freshStatus.debutPublication;
 const versions = {...freshPublication.versions, debutPool: 'previous-pool'};
+delete versions.debutToday;
 const oldPublication = {
   publishedAt: new Date(Date.parse(freshPublication.publishedAt) - 30 * 60_000).toISOString(),
   scan: {...freshPublication.scan, primary: 'pending', recent: 'pending'},
+  todayCount: freshPool.counts.today + 1,
   versions,
 };
 const oldPool = {...freshPool, counts: {...freshPool.counts, today: freshPool.counts.today + 1}};
@@ -24,6 +26,47 @@ const beforeStatus = {...freshStatus, debutPublication: oldPublication};
 const marker = /(<script type="application\/json" id="firstPage">).*?(<\/script>)/s;
 const oldHTML = fs.readFileSync(path.join(site, 'index.html'), 'utf8').replace(marker,
   (_, head, tail) => head + JSON.stringify({...oldBoot, books: oldBoot.books.slice(0, 30)}).replace(/</g, '\\u003c') + tail);
+
+async function checkTodayWithoutFullPool(browser) {
+  const daily = JSON.parse(gunzipSync(read('debut-today.json.gz')));
+  const rows = freshPool.books.filter(row => row[13] === freshPool.latestDate);
+  assert.deepEqual(daily.books, rows);
+  assert.equal(rows.length, freshPublication.todayCount);
+  const page = await browser.newPage({viewport: {width: 390, height: 844},
+    isMobile: true, hasTouch: true, serviceWorkers: 'block'});
+  const dailyGate = Promise.withResolvers();
+  try {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (url.pathname === '/data/debut-pool.json.gz') return route.fulfill({status: 404});
+      if (url.pathname === '/data/debut-today.json.gz') await dailyGate.promise;
+      const file = path.join(site, url.pathname === '/' ? 'index.html' : url.pathname);
+      return fs.existsSync(file) && fs.statSync(file).isFile()
+        ? route.fulfill({path: file}) : route.fulfill({status: 404});
+    });
+    await page.goto(origin + '/?view=debut', {waitUntil: 'domcontentloaded'});
+    await page.locator('#debutWin button').first().evaluate(button => button.click());
+    await page.waitForFunction(() => document.querySelector('#count .syncRetryBtn'), null, {timeout: 10000});
+    assert.doesNotMatch(await page.locator('#count').innerText(), /共/);
+    dailyGate.resolve();
+    await page.waitForFunction(total => {
+      const count = document.querySelector('#count .cntNum');
+      return count && Number(count.textContent.replace(/\D/g, '')) === total;
+    }, rows.length, {timeout: 10000});
+    const onPage = await page.locator('#list article[data-id]').evaluateAll(nodes => nodes.map(n => n.dataset.id));
+    const ids = new Set(rows.map(row => String(row[0])));
+    assert.equal(onPage.length, Math.min(rows.length, 30));
+    assert.ok(onPage.every(id => ids.has(id)));
+    assert.deepEqual(errors, []);
+    console.log('PASS latest day without full pool', rows.length, 'books');
+  } finally {
+    dailyGate.resolve();
+    await page.close();
+  }
+}
 
 (async () => {
   const catalogGate = Promise.withResolvers();
@@ -46,6 +89,7 @@ const oldHTML = fs.readFileSync(path.join(site, 'index.html'), 'utf8').replace(m
       if (name === '/') return route.fulfill({contentType: 'text/html; charset=utf-8', body: oldHTML});
       if (name === '/data/reader-status.json') return route.fulfill({json: released ? freshStatus : beforeStatus});
       if (name === '/data/boot.json.gz') return route.fulfill({body: gzipSync(JSON.stringify(oldBoot))});
+      if (name === '/data/debut-today.json.gz' && unavailable) return route.fulfill({status: 404});
       if (name === '/data/catalog-core.json.gz' || name === '/data/radar.json.gz') await catalogGate.promise;
       if (name === '/data/debut-pool.json.gz') {
         if (!released || url.searchParams.get('v') === oldPublication.versions.debutPool) {
@@ -74,9 +118,11 @@ const oldHTML = fs.readFileSync(path.join(site, 'index.html'), 'utf8').replace(m
     unavailable = false;
     await page.clock.fastForward(61_000);
     await visibleCount(countText(freshPool.counts.today));
+    await page.waitForFunction(() => !/显示上一版|正在同步新版/.test(document.querySelector('#debutState').textContent));
     assert.doesNotMatch(await page.locator('#debutState').textContent(), /显示上一版|正在同步新版/);
     assert.deepEqual(errors, []);
     console.log('PASS open mobile radar picks up an evening publication and retains the last count during HTTP 503');
+    await checkTodayWithoutFullPool(browser);
   } finally {
     catalogGate.resolve();
     await browser.close();
