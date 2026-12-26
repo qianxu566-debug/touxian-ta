@@ -382,7 +382,7 @@ let starts={}, hotOrder=new Map(), trends={latestDate:null,prevDate:null,dates:[
 let radar={rankDates:[],latestRankDate:null,top30BaseDate:'',top100BaseDate:'',catalogBaseDate:'',cats:[],sweep:{},debut:{},badges:{},extraBooks:{}};
 let books=[], byBook=new Map(), belowSearchCutoff=new Map(), extraById=new Map(), startupBooks=new Map(), introTotal=0;
 let debutPool=null, debutPoolById=new Map(), debutPre=null, debutPreById=new Map();
-let bootData=null, catalogReady=false;
+let bootData=null, catalogReady=false, debutPublication=null;
 const categoryChannels=new Map(),mainNames=new Set();
 const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:'',introsHot:'',debutPool:'',debutPre:'',debutIntros:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
 const activeTaskPromises=new Map(), introLoadingIds=new Set(), prefetchedShardBuckets=new Set();
@@ -396,7 +396,7 @@ function verFor(key,idx=-1){
     if(Array.isArray(arr)&&arr[idx])return String(arr[idx]);
     return activeDataVer||cachedVers.core||'';
   }
-  const v=activeSubVers?.[key];
+  const v=debutPublication?.versions?.[key]||activeSubVers?.[key];
   return (typeof v==='string'&&v)?v:(activeDataVer||cachedVers.core||'');
 }
 function introSetSig(){
@@ -669,7 +669,7 @@ function renderDebutInsight(){
   const counts=debutPool.counts||{};
   const chKey=channel==='女频'?'女频':'男频';
   const latestLabel=debutPool.latestDate?debutPool.latestDate.slice(5):'今日';
-  sum.textContent='首秀晴雨表 · '+latestLabel+' 新晋 '+(counts.today?number.format(counts.today)+' 本（男频 '+number.format(counts.todayMale||0)+' / 女频 '+number.format(counts.todayFemale||0)+'）':number.format(debutPool.books.length)+' 本')+' · 分类分布 & 14 天在读对照';
+  sum.textContent='首秀晴雨表 · '+latestLabel+' 新晋 '+(Number.isInteger(counts.today)?number.format(counts.today)+' 本（男频 '+number.format(counts.todayMale||0)+' / 女频 '+number.format(counts.todayFemale||0)+'）':number.format(debutPool.books.length)+' 本')+' · 分类分布 & 14 天在读对照';
   const scopeKey=debutWin===1?'latest':'win7';
   const catRows=debutPool.catStats?.[scopeKey]?.[chKey]||debutPool.catStats?.win7?.[chKey]||[];
   const catTitle=(debutWin===1?(latestLabel+' 各分类首秀'):'近 7 天各分类首秀')+'（'+chKey+' · 点击直筛）';
@@ -728,7 +728,8 @@ function rebuildDebut(){
   const refLatest=debutPool?.latestDate||radar?.latestRankDate||'';
   const period=selectedDay||(debutWin===1&&refLatest?refLatest:'近 '+debutWin+' 天');
   const today=dayString();
-  const scan=bootData?.stats?.debutScan;
+  const scan=debutPublication?.scan||bootData?.stats?.debutScan;
+  const stalePool=debutPoolReady&&debutPublication&&cachedVers.debutPool!==verFor('debutPool');
   let progress='';
   if(!selectedDay||selectedDay===today){
     if(scan?.day!==today||scan.primary!=='complete'){
@@ -741,7 +742,16 @@ function rebuildDebut(){
       progress+=' · '+recent[scan.recent];
     }
   }
-  el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(refLatest?'（数据截至 '+refLatest.slice(5)+'）':'')+(progress?' · '+progress:'');
+  if(stalePool)progress=failedTasks.has('debutPool')?'首秀更新暂未取到 · 显示上一版':'正在同步新版首秀';
+  if(debutPoolReady){
+    el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(refLatest?'（数据截至 '+refLatest.slice(5)+'）':'')+(progress?' · '+progress:'');
+  }else{
+    const stats=bootData?.stats;
+    const publishedTotal=stats?.debutLatestDate&&Number.isInteger(stats.debutTodayCount)
+      ?stats.debutLatestDate.slice(5)+' 全站新晋 '+number.format(stats.debutTodayCount)+' 本 · ':'';
+    const loading=failedTasks.has('debutPool')?'暂未取得完整首秀':'正在读取完整首秀';
+    el('debutState').textContent=publishedTotal+loading+(debutBooks.length?' · 榜单预览 '+number.format(debutBooks.length)+' 本':'');
+  }
   renderDebutInsight();
 }
 function rebuildRank(){
@@ -2265,6 +2275,7 @@ function changeMode(next,opts={}){
   if(dataSyncStarted&&next==='debut'){
     if(!debutPoolReady&&!activeTaskPromises.has('debutPool'))void ensureDebutPool();
     if(debutScope==='with_pre'&&!debutPreReady&&!activeTaskPromises.has('debutPre'))void ensureDebutPre();
+    void checkDebutPublication();
   }
   resetFilters('all');if(mode==='rank'&&!rankDay)loadRank(el('rankDate').value);syncRankDateBtn();
 }
@@ -3912,6 +3923,7 @@ function runSyncTask(key,fn){
       await fn();
     }catch{
       failedTasks.add(key);
+      if(key==='debutPool'&&mode==='debut')rebuildDebut();
       applyFilters({keepPage:true,preserveIfSame:true});
       if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
     }finally{
@@ -3975,9 +3987,19 @@ function setHotOrder(ids){
   hotOrder=new Map(ids.map((id,index)=>[String(id),index]));
 }
 
+function acceptDebutPublication(publication){
+  const publishedAt=Date.parse(publication?.publishedAt);
+  if(!Number.isFinite(publishedAt)||!publication?.scan?.day||
+    !['debutPool','debutPre','debutIntros'].every(key=>typeof publication.versions?.[key]==='string'&&publication.versions[key])||
+    (debutPublication&&publishedAt<=Date.parse(debutPublication.publishedAt)))return false;
+  debutPublication=publication;
+  return true;
+}
+
 function applyStartupData(data){
   if(!data)return;
   bootData=data;
+  acceptDebutPublication(data.debutPublication);
   if(data.subVers&&typeof data.subVers==='object')activeSubVers=data.subVers;
   if(data.updated)setMetaUpdated(data.updated);
   for(const b of data.books||[]){
@@ -4032,13 +4054,10 @@ async function ensureDebutPool({forceNetwork=false}={}){
   const v=verFor('debutPool');
   if(!forceNetwork&&debutPoolReady&&(!v||cachedVers.debutPool===v))return debutPool;
   return runSyncTask('debutPool',async()=>{
-    const raw=await loadDebutPool({ver:v,forceNetwork});
-    if(!raw){
-      debutPoolReady=false;
-      return;
-    }
+    const raw=await loadDebutPool({ver:v,forceNetwork,requireExists:Boolean(debutPublication)});
+    if(v!==verFor('debutPool')||!raw)return;
     const decoded=decodeDebutPool(raw);
-    if(!decoded)return;
+    if(!decoded)throw Error('INVALID_DEBUT_POOL');
     debutPool=decoded;
     debutPoolById=decoded.byId;
     cachedVers.debutPool=v||'loaded';
@@ -4057,15 +4076,10 @@ async function ensureDebutPre({forceNetwork=false}={}){
   const v=verFor('debutPre');
   if(!forceNetwork&&debutPreReady&&(!v||cachedVers.debutPre===v))return debutPre;
   return runSyncTask('debutPre',async()=>{
-    const raw=await loadDebutPre({ver:v,forceNetwork});
-    if(!raw){
-      debutPreReady=false;
-      activeTaskPromises.delete('debutPre');
-      refreshViewAfter('debut');
-      return;
-    }
+    const raw=await loadDebutPre({ver:v,forceNetwork,requireExists:Boolean(debutPublication)});
+    if(v!==verFor('debutPre')||!raw)return;
     const decoded=decodeDebutPre(raw);
-    if(!decoded)return;
+    if(!decoded)throw Error('INVALID_DEBUT_PRE');
     debutPre=decoded;
     debutPreById=decoded.byId;
     cachedVers.debutPre=v||'loaded';
@@ -4082,7 +4096,7 @@ async function ensureDebutPre({forceNetwork=false}={}){
 async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLocalCore=false,retryKeys=null}={}){
   const ver=targetVer||'';
   const vOf=key=>{
-    const sv=activeSubVers?.[key];
+    const sv=debutPublication?.versions?.[key]||activeSubVers?.[key];
     return (typeof sv==='string'&&sv)?sv:ver;
   };
   const need=key=>onlyFailed?failedTasks.has(key)&&(!retryKeys||retryKeys.has(key)):!(vOf(key)&&cachedVers[key]===vOf(key));
@@ -4211,6 +4225,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
   if(priorityMode==='trends')return need('trends')?startTrends():undefined;
   const radarFirst=mode==='sweep'||mode==='debut';
   const trendsFirst=mode==='rank'&&mold===8;
+  if(mode==='debut'&&need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});
   const priority=[];
   if(radarFirst&&need('radar'))priority.push(startRadar());
   if(trendsFirst&&need('trends'))priority.push(startTrends());
@@ -4346,8 +4361,26 @@ async function checkMorningPublication(){
     checkingReaderDay=false;
   }
 }
+let nextDebutCheck=0;
+async function checkDebutPublication(){
+  const now=Date.now();
+  if(!dataSyncStarted||mode!=='debut'||document.hidden||!navigator.onLine||now<nextDebutCheck)return;
+  nextDebutCheck=now+60_000;
+  try{
+    const {data}=await fetchWithRetry('./data/reader-status.json',{gz:false,timeoutMs:6000,retries:0,noCache:true});
+    if(!data?.debutPublication)return;
+    const updated=acceptDebutPublication(data.debutPublication);
+    if(mode!=='debut')return;
+    if(updated||failedTasks.has('debutPool'))rebuildDebut();
+    await ensureDebutPool();
+    if(debutScope==='with_pre')await ensureDebutPre();
+  }catch{
+    // Keep the usable snapshot and retry while the radar is open.
+  }
+}
 function refreshReaderDay(){
   void checkMorningPublication();
+  void checkDebutPublication();
   retryVisibleMedia();
   const today=dayString();
   if(today===visibleReaderDay)return;

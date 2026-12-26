@@ -2298,8 +2298,22 @@ def debut_scan_status(keys):
     return 'partial' if any(phase in ('partial', 'complete', 'failed') for phase in phases) else 'pending'
 
 
+recent_scan = debut_scan_status(('debutC',))
+if recent_scan == 'pending' and debut_scan_status(('earlyC',)) != 'pending':
+    recent_scan = 'partial'
+debut_publication = {
+    'publishedAt': datetime.now(timezone.utc).isoformat(),
+    'scan': {
+        'day': build_day_cn,
+        'primary': debut_scan_status(('debutA', 'debutB', 'debutD')),
+        'recent': recent_scan,
+    },
+    'versions': {key: sub_vers[key] for key in ('debutPool', 'debutPre', 'debutIntros')},
+}
+
 boot_payload = {
     'dataVer': data_ver,
+    'debutPublication': debut_publication,
     'subVers': sub_vers,
     'introChunks': INTRO_CHUNKS,
     'bookBuckets': BOOK_BUCKETS,
@@ -2329,11 +2343,7 @@ boot_payload = {
         'debutPoolCount': len(debut_items),
         'debutPreCount': len(pre_rows),
         'debutTodayCount': debut_today_count,
-        'debutScan': {
-            'day': build_day_cn,
-            'primary': debut_scan_status(('debutA', 'debutB', 'debutD')),
-            'recent': debut_scan_status(('debutC',)),
-        },
+        'debutScan': debut_publication['scan'],
         'debutTodayMale': debut_today_male,
         'debutTodayFemale': debut_today_female,
         'debutLatestDate': debut_latest_date,
@@ -2359,7 +2369,8 @@ if out.resolve() != cwd:
     write_startup(out, boot_payload)
     reader_status = {
         'day': latest_date,
-        'publishedBuild': datetime.now(timezone.utc).isoformat(),
+        'publishedBuild': debut_publication['publishedAt'],
+        'debutPublication': debut_publication,
         'revision': boot_payload['dataVer'],
         'trendVersion': boot_payload['subVers']['trends'],
         'books': len(ge8k_books),

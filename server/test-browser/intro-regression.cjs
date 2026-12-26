@@ -105,7 +105,7 @@ async function checkMediaRecovery(browser) {
       if (url.origin !== origin) return route.request().resourceType() === 'image'
         ? route.fulfill({contentType: 'image/svg+xml', body: mockCover}) : route.abort();
       const name = url.pathname;
-      if (outage && (name === coverPath || /^\/data\/(intro-pages|card-intros)\//.test(name))) {
+      if (outage && (name === coverPath || /^\/data\/(intro-pages|card-intros|books)\//.test(name))) {
         if (name === coverPath) coverFailures++;
         return route.fulfill({status: 503});
       }
@@ -120,8 +120,13 @@ async function checkMediaRecovery(browser) {
     assert.ok(id, 'Need a deep book served by both unavailable resources');
     const selector = '#list article[data-id="' + id + '"]';
     const card = page.locator(selector);
-    await card.evaluate(node => node.scrollIntoView({block: 'center', behavior: 'instant'}));
-    await page.waitForFunction(selector => document.querySelector(selector)?.dataset.introUnavailable === '1', selector);
+    await page.waitForFunction(selector => {
+      const node = document.querySelector(selector);
+      if (!node) return false;
+      const rect = node.getBoundingClientRect();
+      if (rect.bottom <= 0 || rect.top >= innerHeight) node.scrollIntoView({block: 'center', behavior: 'instant'});
+      return node.dataset.introUnavailable === '1';
+    }, selector);
     assert.equal(await card.locator('img.coverImg').count(), 0);
     assert.ok(coverFailures >= 3, 'Cover table should have exhausted initial retries');
     outage = false;
