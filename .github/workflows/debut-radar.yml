@@ -3,7 +3,7 @@ on:
   schedule:
     # 北京时间每天 19:23（全平台 40 分类首秀深扫 + 14 天精测）
     - cron: '23 11 * * *'
-    # 北京时间每天 23:23（同日幂等兜底：19:23 已完成则秒级跳过）
+    # 北京时间每天 23:23（末班可等待上游冷却，再续扫当天未完成的阶段）
     - cron: '23 14 * * *' # 22:23 optional global-break recovery
     - cron: '23 15 * * *'
     # 北京时间每天 07:23（12 小时封面续命，仅刷临期 24h 封面）
@@ -148,7 +148,8 @@ jobs:
           bash scripts/download-catalog.sh
           bash scripts/download-debut-pool.sh
           echo "sha=$(sha256sum debut-pool.json.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
-      - name: 同日幂等兜底检查
+      - name: 核对首秀进度与冷却
+        timeout-minutes: 20
         if: inputs.dry_run != true && steps.plan.outputs.status != 'invalid' && steps.slot.outputs.skip != 'true'
         id: guard
         run: |
@@ -205,6 +206,7 @@ jobs:
         if: always() && inputs.dry_run != true
         env:
           TX_GUARDED: ${{ steps.guard.outputs.skip }}
+          TX_GUARD_REASON: ${{ steps.guard.outputs.reason }}
         run: node scripts/health-audit.mjs --snapshot=health.json
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('health.json') != ''

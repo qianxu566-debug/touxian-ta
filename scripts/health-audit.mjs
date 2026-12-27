@@ -146,7 +146,7 @@ export function publishedReview(day, sample) {
     remaining:last.remaining, fallback:Boolean(fallbackReview)};
 }
 
-export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, exitReasons, sample, daily = {}}) {
+export function captureRun({plan, catalog, pool, searchable, probe, guarded = false, guardReason, exitReasons, sample, daily = {}}) {
   const day = plan.day;
   if (plan.status === 'invalid') {
     return {day, key: plan.key || null, planStatus: 'invalid', planReason: safePlanRejectionReason(plan.reason)};
@@ -160,6 +160,7 @@ export function captureRun({plan, catalog, pool, searchable, probe, guarded = fa
     key: plan.key || null,
     ...(['scheduled', 'manual'].includes(plan.status) ? {planStatus: plan.status} : {}),
     guarded,
+    ...(guarded && guardReason ? {guardReason} : {}),
     slotStatus: pool?.healthV1?.[day]?.slots?.[plan.key]?.status ?? catalog?.healthV1?.[day]?.slots?.[plan.key]?.status ?? null,
     phases: projectedPhases({...catalog?.healthV1?.[day], ...pool?.healthV1?.[day]}),
     // Valueless IDs make the set diff possible without exposing response data.
@@ -432,6 +433,7 @@ function snapshot(file, args) {
       action: process.env.TX_DISCOVERY_ACTION, outcome: process.env.TX_DISCOVERY_OUTCOME,
     },
     guarded: process.env.TX_GUARDED === 'true',
+    guardReason: process.env.TX_GUARD_REASON,
   })) + '\n');
 }
 

@@ -4,6 +4,16 @@ export const RECOVERY_SLOT = '22:23';
 export const RECOVERY_TASK = 'debut-recovery';
 export const RECOVERY_MAX_MINUTES = 20;
 export const RECOVERY_CLOSE = '22:53';
+export const FINAL_SLOT = '23:23';
+export const DEBUT_CUTOFF = '23:58';
+export const FINAL_OBSERVE_MINUTES = 8;
+export const DATE_RESERVE_MINUTES = 4;
+const MIN_FINAL_DISCOVERY_MINUTES = 5;
+
+export function latestFinalStart(day) {
+  return Date.parse(day+'T'+DEBUT_CUTOFF+':00+08:00') -
+    (FINAL_OBSERVE_MINUTES+DATE_RESERVE_MINUTES+MIN_FINAL_DISCOVERY_MINUTES)*60000;
+}
 export const RECOVERY_PHASES = ['earlyC','debutA','debutB','debutD'];
 
 export function retryAfterMs(value, now) {

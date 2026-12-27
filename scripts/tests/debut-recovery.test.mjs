@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {makeDebutPause,recordDebutPause,retryAfterMs,debutRecoveryDecision} from '../debut-recovery.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {writeGzJson} from '../lib.mjs';
+import {evaluateDebutRunNeeded,waitForDebutCooldown} from '../check-debut-needed.mjs';
+import {makeDebutPause,recordDebutPause,retryAfterMs,debutRecoveryDecision,latestFinalStart} from '../debut-recovery.mjs';
 import {debutSchedule} from '../debut-radar.mjs';
 import {resolveRunSlot} from '../run-health.mjs';
 
@@ -57,4 +62,46 @@ test('a concurrent error cannot shorten a persisted embargo',()=>{
   const next=recordDebutPause(p,{day,slot:'primary',source:'D',now:at('20:00'),reason:'transport-streak'});
   assert.equal(next.notBefore,first.notBefore);
   assert.equal(p.debutPause.notBefore,first.notBefore);
+});
+
+test('final slot resumes after the recorded 23:28:42 cooldown without skipping unfinished C', async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'debut-final-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const poolPath=path.join(dir,'pool.json.gz');
+  const day='2026-12-26';
+  const now=Date.parse(day+'T23:24:13.127+08:00');
+  const end=Date.parse(day+'T23:28:42.196+08:00');
+  const pool={
+    lastRunDay:day,
+    stats:{lastRun:{newDebuts:679,observedRatio:.993}},
+    debutPause:{day,slot:'recovery',source:'earlyC',kind:'empty-response',failedAt:end-3600000,notBefore:end},
+    healthV1:{[day]:{debutA:{status:'complete'},debutB:{status:'complete'},debutD:{status:'complete'},earlyC:{status:'partial'}}},
+  };
+  writeGzJson(poolPath,pool);
+  const plan={day,slot:'23:23',status:'scheduled'};
+  const evaluate=now=>evaluateDebutRunNeeded({poolPath,now,plan});
+  assert.equal(evaluate(end-1).skip,true);
+  assert.equal(evaluate(end-1).resumeAt,end);
+  let clock=now;
+  const waits=[];
+  const decision=await waitForDebutCooldown(evaluate,{now:()=>clock,sleep:async ms=>{waits.push(ms);clock+=ms;}});
+  assert.deepEqual(waits,[end-now]);
+  assert.equal(decision.skip,false);
+  assert.deepEqual(decision.pending,['debutC']);
+  const run=debutSchedule({day,startTime:clock,planStatus:plan.status,planDay:plan.day,planSlot:plan.slot,automatic:true});
+  assert.equal(run.slot,'fallback');
+  assert.equal(run.observationLimit,8);
+  assert.equal(run.cutoff,Date.parse(day+'T23:58:00+08:00'));
+  assert.equal(latestFinalStart(day),Date.parse(day+'T23:41:00+08:00'));
+
+  pool.debutPause.notBefore=latestFinalStart(day)+1;
+  writeGzJson(poolPath,pool);
+  assert.equal(evaluate(now).reason,'cooldown-beyond-final-window');
+  assert.equal(evaluate(now).resumeAt,undefined);
+  assert.equal(evaluate(pool.debutPause.notBefore+1).reason,'final-window-closed');
+  assert.equal(evaluate(Date.parse(day+'T23:59:59+08:00')+1000).reason,'past-business-day');
+  pool.healthV1[day].debutC={status:'complete'};
+  writeGzJson(poolPath,pool);
+  assert.equal(evaluate(now).reason,'debut-complete');
+  assert.equal(evaluate(now).resumeAt,undefined);
 });

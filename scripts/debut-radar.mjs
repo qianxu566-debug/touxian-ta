@@ -13,7 +13,10 @@
  */
 import fs from 'node:fs';
 import {claimSlot, finishSlot} from './run-health.mjs';
-import {RECOVERY_SLOT,RECOVERY_CLOSE,RECOVERY_MAX_MINUTES,RECOVERY_PHASES,recordDebutPause,debutRecoveryDecision} from './debut-recovery.mjs';
+import {
+  DATE_RESERVE_MINUTES, DEBUT_CUTOFF, FINAL_OBSERVE_MINUTES, FINAL_SLOT, latestFinalStart,
+  RECOVERY_SLOT, RECOVERY_CLOSE, RECOVERY_MAX_MINUTES, RECOVERY_PHASES, recordDebutPause, debutRecoveryDecision,
+} from './debut-recovery.mjs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -511,12 +514,12 @@ export function debutSchedule({day, startTime, planStatus, planDay, planSlot, au
   if (planStatus === 'invalid' || (planStatus === 'scheduled' && planDay !== day)) return null;
   const hour = new Date(startTime + 28800000).getUTCHours();
   const scheduled = planStatus === 'scheduled';
-  const planned = {'07:23':'covers', '19:23':'primary', [RECOVERY_SLOT]:'recovery', '23:23':'fallback'}[planSlot];
+  const planned = {'07:23':'covers', '19:23':'primary', [RECOVERY_SLOT]:'recovery', [FINAL_SLOT]:'fallback'}[planSlot];
   if (scheduled && (!planned || (planned === 'covers') !== coversOnly)) return null;
   const slot = scheduled ? planned : coversOnly ? 'covers' : (explicitSlot || (automatic && hour < 22 ? 'primary' : 'fallback'));
-  const lateRound = scheduled ? planSlot === '23:23' : hour === 23;
-  return {slot, observationLimit: slot==='recovery' ? 4 : lateRound ? 8 : 65,
-    cutoff: Date.parse(day + 'T' + (slot==='recovery' ? RECOVERY_CLOSE : '23:58') + ':00+08:00')};
+  const lateRound = scheduled ? planSlot === FINAL_SLOT : hour === 23;
+  return {slot, observationLimit: slot==='recovery' ? 4 : lateRound ? FINAL_OBSERVE_MINUTES : 65,
+    cutoff: Date.parse(day + 'T' + (slot==='recovery' ? RECOVERY_CLOSE : DEBUT_CUTOFF) + ':00+08:00')};
 }
 
 // The early pass uses spare primary discovery time only. A completed early
@@ -575,6 +578,10 @@ async function main() {
     return;
   }
   const {slot, observationLimit, cutoff} = schedule;
+  if (process.env.TX_PLAN_SLOT===FINAL_SLOT && startTime>latestFinalStart(today)) {
+    console.log('[debut-recovery] final-window-closed');
+    return;
+  }
   const maxMs = Math.min(maxMinutes * 60000, slot==='recovery' ? RECOVERY_MAX_MINUTES*60000 : Infinity, cutoff - startTime);
   const observeMinutes = Math.min(requestedObserveMinutes, observationLimit);
   if (maxMs < 60000) {
@@ -709,7 +716,7 @@ async function main() {
 
   if (!coversOnly) {
     // Reserve time for D and start-date lookups, including during taxonomy discovery.
-    const reserve = skipObserve ? 0 : (observeMinutes + 4) * 60000;
+    const reserve = skipObserve ? 0 : (observeMinutes + DATE_RESERVE_MINUTES) * 60000;
     const discoveryDeadline = startTime + Math.max(0, maxMs - reserve);
     const preScan = slot === 'primary' && automatic && !skipObserve && !health.debutC && !health.earlyC;
     const needScopes = preScan || phases.some(phase => phase !== 'debutD');
