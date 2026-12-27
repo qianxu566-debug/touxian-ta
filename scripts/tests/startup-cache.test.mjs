@@ -28,39 +28,41 @@ test('a late local manifest restores auxiliary data after an offline launch with
 });
 
 
-test('an open app keeps yesterday until the morning trend is available and checks once per interval',async()=>{
-  const code=page.slice(page.indexOf('let nextReaderCheck='),page.indexOf('function refreshReaderDay()'));
-  const today='2026-12-17';
-  let now=Date.parse(today+'T05:22:00+08:00');
-  let ready=false;
-  let calls=0;
+test('an open app retries the whole publication on reconnect and refuses a lagging boot',async()=>{
+  const code=page.slice(page.indexOf('let nextPublicationCheck='),page.indexOf('function refreshReaderDay()'));
+  const old={dataVer:'yesterday',debutPublication:{publishedAt:'2026-12-16T12:00:00Z'}};
+  const fresh={dataVer:'today',subVers:{core:'new-core'},debutPublication:{publishedAt:'2026-12-17T01:00:00Z'}};
+  let now=Date.parse('2026-12-17T01:01:00Z');
+  let response=old;
+  let statusRequests=0;
+  const synced=[], rejected=[];
   const context={
     Date:class extends Date {static now(){return now;}},
-    dayString:()=>today,document:{hidden:false},navigator:{onLine:true},trendsReady:true,coreReady:true,
-    activeTaskPromises:new Map(),trends:{latestDate:'2026-12-16'},cachedVers:{},source:{books:[]},
-    fetchWithRetry:async url=>{
-      calls++;
-      return url.includes('status')?{data:{day:today}}:
-        {data:{latestDate:today,subVers:{core:'a',trends:'b'},dataVer:'c'}};
-    },
-    loadTrends:async()=>ready?{latestDate:today,books:{'1':[100]}}:null,
-    applyStartupData(){},writeCachedData(){},hydrateBooks(){},hydrateExtraBooks(){},refreshViewAfter(){},
-    async syncDatasets(){},
+    document:{hidden:false},navigator:{onLine:true},dataSyncStarted:true,coreReady:true,mode:'search',
+    bootData:old, activeDataVer:'yesterday',cachedVers:{core:'old-core'},failedTasks:new Set(),
+    acceptDebutPublication(){return false;},
+    async fetchWithRetry(){statusRequests++;return {data:{publishedBuild:fresh.debutPublication.publishedAt,revision:'today'}};},
+    async loadBoot(){return {data:response};},
+    syncRequestError(code){return code;},
+    reportSyncFailure(error){rejected.push(error);},
+    applyStartupData(data){context.bootData=data;context.activeDataVer=data.dataVer;return true;},
+    writeCachedData(){},
+    verFor(){return context.bootData===fresh?'new-core':'old-core';},
+    async syncDatasets(ver){synced.push(ver);},
   };
-  const check=vm.runInNewContext(code+';checkMorningPublication',context);
-  await check();
-  assert.equal(calls,0);
-  now+=60000;
+  const check=vm.runInNewContext(code+';checkReaderPublication',context);
   await check();
   await check();
-  assert.equal(calls,2);
-  assert.equal(context.trends.latestDate,'2026-12-16');
-  ready=true;
-  now+=300000;
+  assert.equal(statusRequests,1);
+  assert.deepEqual(rejected,['STALE_BOOT']);
+  assert.equal(context.bootData,old);
+  response=fresh;
+  await check({immediate:true});
+  assert.equal(context.bootData,fresh);
+  assert.deepEqual(synced,['today']);
+  context.cachedVers.core='new-core';
+  now+=61000;
   await check();
-  assert.equal(context.trends.latestDate,today);
-  assert.equal(context.cachedVers.trends,'b');
-  now+=300000;
-  await check();
-  assert.equal(calls,4);
+  assert.equal(statusRequests,3);
+  assert.deepEqual(synced,['today']);
 });

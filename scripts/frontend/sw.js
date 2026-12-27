@@ -25,7 +25,8 @@ function refreshHome() {
       }
       return;
     }
-    await cache.put(root.href, response);
+    await cache.put(root.href, response.clone());
+    return response;
   })().finally(() => { clearTimeout(timer); updating = null; });
   return updating;
 }
@@ -40,9 +41,15 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   if (url.origin !== root.origin || ![root.pathname, root.pathname+'index.html'].includes(url.pathname)) return;
   if (url.searchParams.has('refresh') || url.searchParams.has('v')) return;
-  // Serve the last working page immediately. A background check prepares the
-  // next navigation, without replacing a page the reader is already using.
-  event.waitUntil(refreshHome().catch(() => {}));
-  event.respondWith(caches.open(shellCache).then(cache => cache.match(root.href))
-    .catch(() => null).then(hit => hit || fetch(request)));
+  const fresh=refreshHome().catch(() => null);
+  const stored=caches.open(shellCache).then(cache => cache.match(root.href)).catch(() => null);
+  event.waitUntil(fresh);
+  // WebView can retain an older shell for many launches. Give the network a
+  // short chance while preserving the previous shell when offline or slow.
+  const agent=request.headers.get('user-agent')||'';
+  const webView=agent.includes('; wv')||/TouxianTaApp/i.test(agent);
+  const response=webView
+    ?Promise.race([fresh,new Promise(resolve=>setTimeout(()=>resolve(null),750))]).then(hit=>hit||stored)
+    :stored;
+  event.respondWith(response.then(hit=>hit||fresh).then(hit=>hit||fetch(request)));
 });

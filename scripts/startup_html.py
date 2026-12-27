@@ -49,8 +49,9 @@ def startup_html(template, boot):
         'updated', 'dataVer', 'subVers', 'introChunks', 'coverage',
         'latestDate', 'prevDate', 'dates', 'stats',
     )}
-    if 'debutPublication' in boot:
-        preview['debutPublication'] = boot['debutPublication']
+    for key in ('debutPublication', 'coreBookCount'):
+        if key in boot:
+            preview[key] = boot[key]
     preview['books'] = boot['books'][:30]
     # Titles and blurbs are untrusted even inside a non-executable script tag.
     data = json.dumps(preview, ensure_ascii=False, separators=(',', ':')).replace('<', r'\u003c')

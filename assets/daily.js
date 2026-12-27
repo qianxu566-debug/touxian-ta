@@ -18,6 +18,7 @@ export function loadTrends(opts = {}) {
     retries: opts.retries ?? 2,
     ver: opts.ver || '',
     forceNetwork: Boolean(opts.forceNetwork),
+    validate: opts.validate,
   }).then((r) => r.data);
   return opts.strict ? p : p.catch(() => fallback);
 }
@@ -273,6 +274,7 @@ export function evaluateSweepBook(radar, id, opts = {}) {
 export async function loadDebutPool(opts = {}) {
   try {
     const res = await fetchCached('./data/debut-pool.json.gz', {
+      validate: opts.validate,
       gz: true,
       timeoutMs: opts.timeoutMs ?? 24000,
       stallMs: opts.stallMs ?? 20000,
@@ -291,6 +293,7 @@ export async function loadDebutPool(opts = {}) {
 export async function loadDebutPre(opts = {}) {
   try {
     const res = await fetchCached('./data/debut-pre.json.gz', {
+      validate: opts.validate,
       gz: true,
       timeoutMs: opts.timeoutMs ?? 20000,
       stallMs: opts.stallMs ?? 18000,

@@ -1308,6 +1308,7 @@ cover_health.update(missing=len(slim_books)-len(cover_index), withBackup=len(cov
 
 core_payload = {
     'dataVer': data_ver,
+    'coreVersion': core_ver,
     'introChunks': INTRO_CHUNKS,
     'bookBuckets': BOOK_BUCKETS,
     'separateCovers': True,
@@ -2356,6 +2357,7 @@ debut_publication = {
 
 boot_payload = {
     'dataVer': data_ver,
+    'coreBookCount': len(core_books),
     'debutPublication': debut_publication,
     'subVers': sub_vers,
     'introChunks': INTRO_CHUNKS,

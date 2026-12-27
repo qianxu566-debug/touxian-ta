@@ -215,6 +215,10 @@ setTimeout(()=>{
     <span id="brief"></span>
   </div>
 
+  <details id="syncDetails" hidden>
+    <summary>同步请求详情</summary>
+    <pre id="syncRequestDetails" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+  </details>
   <div class="results" id="resultsBar">
     <div class="resLeft">
       <button type="button" id="expandSide" class="expandSideBtn">筛选 ›</button>
@@ -295,7 +299,7 @@ setTimeout(()=>{
 <script type="module">
 'use strict';
 import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,readerNote,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=50';
-import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
+import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,syncRequestError,reportSyncFailure,syncFailureDetails,verifyGzipVersion,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
 import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
 import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=38';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
@@ -506,11 +510,13 @@ if(isColdDetailStart){
   el('bookDetailView').hidden=false;
   initialShardPromise=loadBookShard(initialBookParam,'',{timeoutMs:15000,stallMs:15000,maxTotalMs:40000,retries:2}).catch(e=>({_err:e}));
 }
-const initialBootPromise=fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries:1,noCache:true})
-  .then(({data,buf})=>{
-    if(data?.subVers?.core)void writeCachedData('./data/boot.json.gz',buf,data.subVers.core);
-    return data;
-  }).catch(()=>null);
+function loadBoot(retries=0){
+  return fetchWithRetry('./data/boot.json.gz',{timeoutMs:15000,stallMs:12000,maxTotalMs:35000,retries,noCache:true,
+    validate:({data},ver,path)=>{
+      if(!data?.dataVer||!data.subVers?.core||!Array.isArray(data.books))throw syncRequestError('INVALID_BOOT',path,ver);
+    }});
+}
+const initialBootPromise=loadBoot(1).catch(()=>null);
 let previewTrendVer='';
 const currentTrends=()=>!activeSubVers?.trends||(trendsReady?cachedVers.trends:previewTrendVer)===activeSubVers.trends;
 const cachedSearch=Promise.all([
@@ -2180,6 +2186,21 @@ function renderPage(opts={}){
   }else{
     el('count').innerHTML=fmtTotal(results.length);
   }
+  if(mode==='debut'&&!previewOnly&&lastBlockedHiddenCount){
+    el('count').insertAdjacentHTML('beforeend','<span class="syncBadge">已按屏蔽规则隐藏 '+number.format(lastBlockedHiddenCount)+' 本</span>');
+  }
+  const details=el('syncDetails');
+  const diagnostics=syncFailureDetails().filter(row=>/\/(?:boot\.json\.gz|reader-status\.json|catalog-core\.json\.gz|debut-(?:pool|today|pre)\.json\.gz)$/.test(row.path));
+  details.hidden=!diagnostics.length;
+  el('syncRequestDetails').textContent=diagnostics.map(row=>[
+    row.origin+row.path,
+    row.version?'版本 '+row.version:'',
+    row.code,
+    row.stage?row.stage:'',
+    row.status?'HTTP '+row.status:'',
+    Number.isInteger(row.elapsedMs)?row.elapsedMs+' ms':'',
+    Number.isInteger(row.bytes)?row.bytes+' B':'',
+  ].filter(Boolean).join(' · ')).join('\n');
   if(mode==='rank'&&!isSimpleRank()&&!rankBusy&&!rankError&&rankStateBase){
     el('rankState').textContent=(coreReady&&results.length!==rankBooks.length)?(rankStateBase+' · 筛选后 '+number.format(results.length)+' 本'):rankStateBase;
   }
@@ -2325,7 +2346,7 @@ function changeMode(next,opts={}){
   if(dataSyncStarted&&next==='debut'){
     if(!debutPoolReady&&!activeTaskPromises.has('debutPool'))void ensureDebutPool();
     if(debutScope==='with_pre'&&!debutPreReady&&!activeTaskPromises.has('debutPre'))void ensureDebutPre();
-    void checkDebutPublication();
+    void checkReaderPublication();
   }
   resetFilters('all');if(mode==='rank'&&!rankDay)loadRank(el('rankDate').value);syncRankDateBtn();
 }
@@ -2718,7 +2739,8 @@ function coverageSummary(){
     lines.push('<p>全站榜单履历、扫榜与独立首秀雷达（已累积 '+rankDaysCount+' 天 40 主分类榜单）：扫榜池 '+number.format(sweepLen)+' 本，首秀新书池 '+number.format(debutLen)+' 本'+(st.debutTodayCount?'（最新日新晋 '+number.format(st.debutTodayCount)+' 本）':'')+'。</p>');
   }
   const host=(location.hostname||'').toLowerCase();
-  const routeTxt=host.includes('pages.dev')?'Cloudflare 主线':(host==='touxianta.top'||host.includes('github.io'))?'GitHub Pages 备线':'本地调试';
+  const routeTxt=host==='touxianta.top'?'正式主站':host==='touxianta.pages.dev'?'Cloudflare 备用站':
+    host.includes('github.io')?'GitHub Pages 入口':'本地调试';
   const storageTxt=hasNativeShelfBridge()?('App 本机共享书篓 v'+(getNativeAppVersion()||'2.1.1')+'（主/备双线路互通）'):'当前浏览器本机存储';
   const verTxt=activeDataVer?(' · 快照版 '+esc(activeDataVer)):'';
   lines.push('<p>当前访问线路与存储：'+esc(routeTxt)+' · '+esc(storageTxt)+verTxt+'。</p>');
@@ -3971,9 +3993,13 @@ function runSyncTask(key,fn){
   const p=(async()=>{
     try{
       await fn();
-    }catch{
+    }catch(error){
       failedTasks.add(key);
-      if(key==='debutPool'&&mode==='debut')rebuildDebut();
+      if(!error?.sync&&['core','debutToday','debutPool','debutPre'].includes(key)){
+        const file={core:'catalog-core',debutToday:'debut-today',debutPool:'debut-pool',debutPre:'debut-pre'}[key];
+        reportSyncFailure(syncRequestError(error?.message||'DATA_SYNC_FAILED','./data/'+file+'.json.gz',verFor(key)));
+      }
+      if((key==='debutPool'||key==='debutToday')&&mode==='debut')rebuildDebut();
       applyFilters({keepPage:true,preserveIfSame:true});
       if(document.body.classList.contains('detailMode')&&activeBookId)renderActiveDetail({preserveScroll:true});
     }finally{
@@ -4047,7 +4073,13 @@ function acceptDebutPublication(publication){
 }
 
 function applyStartupData(data){
-  if(!data)return;
+  if(!data)return false;
+  const known=Date.parse(bootData?.debutPublication?.publishedAt);
+  const announced=Date.parse(debutPublication?.publishedAt);
+  const received=Date.parse(data.debutPublication?.publishedAt);
+  if((Number.isFinite(known)&&!(received>=known))||(Number.isFinite(announced)&&!(received>=announced)))return false;
+  activeDataVer=data.dataVer||activeDataVer;
+  if(data.introChunks)introChunkTotal=Number(data.introChunks);
   bootData=data;
   acceptDebutPublication(data.debutPublication);
   if(data.subVers&&typeof data.subVers==='object')activeSubVers=data.subVers;
@@ -4098,6 +4130,7 @@ function applyStartupData(data){
     initDebutDays();
   }
   refreshViewAfter('all');
+  return true;
 }
 
 function loadLatestDebuts(){
@@ -4106,7 +4139,7 @@ function loadLatestDebuts(){
   if(!ver||debutTodayVersion===ver||activeTaskPromises.has('debutToday'))return;
   const retry=failedTasks.has('debutToday');
   void runSyncTask('debutToday',async()=>{
-    const {data}=await fetchCached('./data/debut-today.json.gz',{ver,retries:1,timeoutMs:10000,forceNetwork:retry,noCache:retry});
+    const {data}=await fetchCached('./data/debut-today.json.gz',{ver,retries:1,timeoutMs:10000,forceNetwork:retry,validate:verifyGzipVersion});
     if(ver!==verFor('debutToday')||cachedVers.debutPool===verFor('debutPool'))return;
     const todayRows=data?.books;
     const mainRows=data?.mainBooks||[];
@@ -4126,13 +4159,37 @@ function loadLatestDebuts(){
     refreshViewAfter('debut');
   });
 }
+function installDebutPool(decoded,version){
+  debutPool=decoded;
+  debutPoolById=decoded.byId;
+  cachedVers.debutPool=version||'loaded';
+  debutPoolReady=true;
+  for(const b of decoded.books){
+    if(b.introPreview&&!cardIntroPreviews.has(b.id))cardIntroPreviews.set(b.id,b.introPreview);
+    if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl)&&!coverStore.has(b.id))coverStore.set(b.id,b.coverUrl);
+  }
+  initDebutDays();
+  refreshViewAfter('debut');
+}
+
+let checkedStoredDebut=false;
 async function ensureDebutPool({forceNetwork=false}={}){
   const v=verFor('debutPool');
   if(!forceNetwork&&debutPoolReady&&(!v||cachedVers.debutPool===v))return debutPool;
   loadLatestDebuts();
   const retry=forceNetwork||failedTasks.has('debutPool');
+  if(!checkedStoredDebut&&!debutPoolReady){
+    checkedStoredDebut=true;
+    void readCachedData('./data/debut-pool.json.gz').then(async hit=>{
+      if(!hit||hit.ver===v||debutPoolReady)return;
+      try{await verifyGzipVersion(hit,hit.ver,'./data/debut-pool.json.gz');}
+      catch(error){reportSyncFailure(error);return;}
+      const previous=decodeDebutPool(hit.data);
+      if(!debutPoolReady&&previous?.books.length)installDebutPool(previous,hit.ver);
+    });
+  }
   return runSyncTask('debutPool',async()=>{
-    const raw=await loadDebutPool({ver:v,forceNetwork:retry,requireExists:Boolean(debutPublication)});
+    const raw=await loadDebutPool({ver:v,forceNetwork:retry,requireExists:Boolean(debutPublication),validate:verifyGzipVersion});
     if(v!==verFor('debutPool')||!raw)return;
     const decoded=decodeDebutPool(raw);
     if(!decoded||decoded.byId.size!==raw.books.length||
@@ -4142,17 +4199,8 @@ async function ensureDebutPool({forceNetwork=false}={}){
     }
     debutToday=null;
     debutTodayVersion='';
-    debutPool=decoded;
-    debutPoolById=decoded.byId;
-    cachedVers.debutPool=v||'loaded';
-    debutPoolReady=true;
-    for(const b of decoded.books){
-      if(b.introPreview&&!cardIntroPreviews.has(b.id))cardIntroPreviews.set(b.id,b.introPreview);
-      if(b.coverUrl&&isAllowedCoverUrl(b.coverUrl)&&!coverStore.has(b.id))coverStore.set(b.id,b.coverUrl);
-    }
     activeTaskPromises.delete('debutPool');
-    initDebutDays();
-    refreshViewAfter('debut');
+    installDebutPool(decoded,v);
   });
 }
 
@@ -4160,7 +4208,7 @@ async function ensureDebutPre({forceNetwork=false}={}){
   const v=verFor('debutPre');
   if(!forceNetwork&&debutPreReady&&(!v||cachedVers.debutPre===v))return debutPre;
   return runSyncTask('debutPre',async()=>{
-    const raw=await loadDebutPre({ver:v,forceNetwork,requireExists:Boolean(debutPublication)});
+    const raw=await loadDebutPre({ver:v,forceNetwork,requireExists:Boolean(debutPublication),validate:verifyGzipVersion});
     if(v!==verFor('debutPre')||!raw)return;
     const decoded=decodeDebutPre(raw);
     if(!decoded)throw Error('INVALID_DEBUT_PRE');
@@ -4183,28 +4231,41 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
     const sv=debutPublication?.versions?.[key]||activeSubVers?.[key];
     return (typeof sv==='string'&&sv)?sv:ver;
   };
-  const need=key=>onlyFailed?failedTasks.has(key)&&(!retryKeys||retryKeys.has(key)):!(vOf(key)&&cachedVers[key]===vOf(key));
+  const need=key=>onlyFailed?failedTasks.has(key)&&(!retryKeys||retryKeys.has(key)):
+    !(vOf(key)&&cachedVers[key]===vOf(key))||(key==='core'&&(
+      (Number.isInteger(bootData?.coreBookCount)&&
+        (source.coreVersion!==vOf('core')||source.books?.length!==bootData.coreBookCount))
+    ));
 
   const startCore=()=>runSyncTask('core',async()=>{
-    let data, usedVer=vOf('core');
+    const expected=vOf('core'), expectedCount=bootData?.coreBookCount;
+    const path='./data/catalog-core.json.gz';
+    let data, buf;
     try{
-      const path='./data/catalog-core.json.gz';
-      const res=await fetchWithRetry(path,{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:90000,retries:2,ver:usedVer});
-      data=res.data;usedVer=usedVer||data?.dataVer||'';
-      if(!data?.books?.length)throw Error('EMPTY_CATALOG');
-      // The cache was already checked during startup. Do not wait on storage to paint.
-      void writeCachedData(path,res.buf,usedVer);
-    }catch(e){
-      if(e?.status===404){
-        const fb=await fetchWithRetry('./catalog.gz',{gz:true,timeoutMs:25000,stallMs:20000,maxTotalMs:120000,retries:1,ver:usedVer});
-        data=fb.data;usedVer=usedVer||data?.dataVer||'';
-        // The public fallback contains previews, never authoritative full text.
-        for(const book of data.books||[]){
+      ({data,buf}=await fetchWithRetry(path,{timeoutMs:18000,stallMs:15000,maxTotalMs:50000,retries:1,
+        ver:expected,noCache:onlyFailed,validate:({data},ver,url)=>{
+          if(!data?.books?.length)throw syncRequestError('EMPTY_CATALOG',url,ver);
+          if((Number.isInteger(expectedCount)&&data.coreVersion!==ver)||(data.coreVersion&&ver&&data.coreVersion!==ver)||
+              (Number.isInteger(expectedCount)&&data.books.length!==expectedCount)){
+            throw syncRequestError('CATALOG_VERSION_MISMATCH',url,ver);
+          }
+        }}));
+    }catch(error){
+      if(error?.status===404&&!coreReady&&!bootData){
+        const fallback=await fetchWithRetry('./catalog.gz',{retries:0,noCache:true});
+        for(const book of fallback.data.books||[]){
           book.introPreview=book.intro||'';
           delete book.intro;
         }
-      }else{throw e;}
+        source=fallback.data;
+        refreshCategoryIndex();
+        hydrateBooks(source.books||[]);
+      }
+      throw error;
     }
+    if(expected!==verFor('core'))return;
+    const usedVer=expected||data.coreVersion||data.dataVer||'';
+    void writeCachedData(path,buf,usedVer);
     const prevVer=cachedVers.core;
     source=data;
     cachedVers.core=usedVer;
@@ -4222,7 +4283,8 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
   });
   const startTrends=()=>runSyncTask('trends',async()=>{
     const tv=vOf('trends');
-    const fullTrends=await loadTrends({ver:tv,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
+    const fullTrends=await loadTrends({ver:tv,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed,validate:verifyGzipVersion});
+    if(tv!==verFor('trends'))return;
     trends=fullTrends;trendsReady=true;cachedVers.trends=tv;
     hydrateBooks(source?.books||books);
     hydrateExtraBooks();
@@ -4231,6 +4293,7 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
   const startRadar=()=>runSyncTask('radar',async()=>{
     const rv=vOf('radar');
     const fullRadar=await loadRadar({ver:rv,timeoutMs:22000,stallMs:18000,maxTotalMs:60000,retries:2,strict:true,forceNetwork:onlyFailed});
+    if(rv!==verFor('radar'))return;
     radar=fullRadar;radarReady=true;cachedVers.radar=rv;
     hydrateExtraBooks();
     initDebutDays();
@@ -4350,12 +4413,10 @@ async function initBackgroundSync(bootP){
   clearTimeout(timer);
   if(isColdDetailStart&&!coreReady)await initialShardPromise;
   let liveManifest=false;
-  const renderStartup=bootP.then(data=>{
-    if(!data)return;
+  const renderStartup=bootP.then(response=>{
+    if(!response||!applyStartupData(response.data))return;
     liveManifest=true;
-    if(data.dataVer)activeDataVer=data.dataVer;
-    if(data.introChunks)introChunkTotal=Number(data.introChunks);
-    applyStartupData(data);
+    void writeCachedData('./data/boot.json.gz',response.buf,response.data.subVers.core);
   });
   // A complete local catalog stays usable while checking for a newer release.
   // Never replace it with an old version advertised by a cached document.
@@ -4363,7 +4424,6 @@ async function initBackgroundSync(bootP){
   if(!embedded||coreReady){
     local=coreReady?readCachedData('./data/boot.json.gz').then(hit=>{
       if(!liveManifest&&hit?.data?.subVers?.core===cachedVers.core){
-        activeDataVer=hit.data.dataVer;
         applyStartupData(hit.data);
       }
     }):null;
@@ -4406,65 +4466,54 @@ function retryVisibleMedia(){
   }
 }
 let visibleReaderDay=dayString();
-let nextReaderCheck=0;
-let checkingReaderDay=false;
-async function checkMorningPublication(){
+let nextPublicationCheck=0;
+let checkingPublication=false;
+async function checkReaderPublication({immediate=false}={}){
   const now=Date.now();
-  const today=dayString(now);
-  const sameDay=trends.latestDate===today;
-  if(checkingReaderDay || now<nextReaderCheck || document.hidden || !navigator.onLine ||
-     !trendsReady || !coreReady || !trends.latestDate || trends.latestDate>today ||
-     activeTaskPromises.size || now<Date.parse(today+(sameDay?'T10:23:00+08:00':'T05:23:00+08:00')))return;
-  checkingReaderDay=true;
-  nextReaderCheck=now+(sameDay?20:5)*60_000;
+  if(!dataSyncStarted||checkingPublication||document.hidden||!navigator.onLine||
+    (!immediate&&now<nextPublicationCheck))return;
+  nextPublicationCheck=now+60_000;
+  checkingPublication=true;
+  let publicationChanged=false;
   try{
-    const status=await fetchWithRetry('./data/reader-status.json',{gz:false,timeoutMs:6000,retries:0,noCache:true});
-    if(status.data?.day!==today)return;
-    // A review can correct the current day without advancing its date.
-    if(sameDay&&(!status.data.revision||status.data.revision===activeDataVer||
-       (status.data.trendVersion&&status.data.trendVersion===cachedVers.trends)))return;
-    const {data,buf}=await fetchWithRetry('./data/boot.json.gz',{gz:true,timeoutMs:15000,retries:0,noCache:true});
-    if(data?.latestDate!==today || !data.subVers?.trends || !data.subVers.core || !data.dataVer)return;
-    if(sameDay&&(status.data.revision!==data.dataVer||data.subVers.trends===cachedVers.trends))return;
-    // Keep the dated, usable comparison until the replacement actually arrives.
-    const fresh=await loadTrends({ver:data.subVers.trends,strict:true,retries:0});
-    if(dayString()!==today || fresh?.latestDate!==today || !fresh.books ||
-       !Object.keys(fresh.books).length || activeTaskPromises.size)return;
-    trends=fresh;
-    cachedVers.trends=data.subVers.trends;
-    activeDataVer=data.dataVer;
-    applyStartupData(data);
-    void writeCachedData('./data/boot.json.gz',buf,data.subVers.core);
-    hydrateBooks(source?.books||books);
-    hydrateExtraBooks();
-    refreshViewAfter('all');
-    await syncDatasets(activeDataVer);
+    const {data:status}=await fetchWithRetry('./data/reader-status.json',{gz:false,timeoutMs:6000,retries:0,noCache:true});
+    if(acceptDebutPublication(status?.debutPublication)&&mode==='debut'){
+      rebuildDebut();
+      applyFilters({keepPage:true,preserveIfSame:true});
+    }
+    const publishedAt=Date.parse(status?.publishedBuild);
+    const bootAt=Date.parse(bootData?.debutPublication?.publishedAt);
+    const needsBoot=Number.isFinite(publishedAt)?!(bootAt>=publishedAt):
+      Boolean(status?.revision&&status.revision!==activeDataVer);
+    if(needsBoot){
+      const {data,buf}=await loadBoot();
+      if(Number.isFinite(publishedAt)&&!(Date.parse(data.debutPublication?.publishedAt)>=publishedAt)){
+        const error=syncRequestError('STALE_BOOT','./data/boot.json.gz',status.revision);
+        reportSyncFailure(error);
+        throw error;
+      }
+      if(applyStartupData(data)){
+        publicationChanged=true;
+        void writeCachedData('./data/boot.json.gz',buf,data.subVers.core);
+      }
+    }
   }catch{
-    // A suspended or offline phone retries on the next visible check.
+    // Keep the last usable publication if the network or its cache is behind.
   }finally{
-    checkingReaderDay=false;
+    checkingPublication=false;
   }
-}
-let nextDebutCheck=0;
-async function checkDebutPublication(){
-  const now=Date.now();
-  if(!dataSyncStarted||mode!=='debut'||document.hidden||!navigator.onLine||now<nextDebutCheck)return;
-  nextDebutCheck=now+60_000;
-  try{
-    const {data}=await fetchWithRetry('./data/reader-status.json',{gz:false,timeoutMs:6000,retries:0,noCache:true});
-    if(!data?.debutPublication)return;
-    const updated=acceptDebutPublication(data.debutPublication);
-    if(mode!=='debut')return;
-    if(updated||failedTasks.has('debutPool'))rebuildDebut();
-    await ensureDebutPool();
-    if(debutScope==='with_pre')await ensureDebutPre();
-  }catch{
-    // Keep the usable snapshot and retry while the radar is open.
+  if(publicationChanged||!coreReady||cachedVers.core!==verFor('core')){
+    void syncDatasets(activeDataVer);
+  }else if(failedTasks.size){
+    void syncDatasets(activeDataVer,{onlyFailed:true});
+  }
+  if(mode==='debut'){
+    void ensureDebutPool();
+    if(debutScope==='with_pre')void ensureDebutPre();
   }
 }
 function refreshReaderDay(){
-  void checkMorningPublication();
-  void checkDebutPublication();
+  void checkReaderPublication();
   retryVisibleMedia();
   const today=dayString();
   if(today===visibleReaderDay)return;
@@ -4475,7 +4524,10 @@ document.addEventListener('visibilitychange',()=>{
   if(!document.hidden)refreshReaderDay();
 });
 window.addEventListener('pageshow',refreshReaderDay);
-window.addEventListener('online',retryVisibleMedia);
+window.addEventListener('online',()=>{
+  void checkReaderPublication({immediate:true});
+  refreshReaderDay();
+});
 window.setInterval(()=>{if(!document.hidden)refreshReaderDay();},60_000);
 
 bindAccountPanel(el('mySubView'),accountController);

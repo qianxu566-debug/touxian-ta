@@ -11,61 +11,110 @@ async function decodeBuf(buf,gz){
   if(gz)return new Response(new Response(buf).body.pipeThrough(new DecompressionStream('gzip'))).json();
   return JSON.parse(new TextDecoder().decode(buf));
 }
-export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal}={}){
-  const url=ver?path+(path.includes('?')?'&':'?')+'v='+encodeURIComponent(ver):path;
+export function syncRequestError(code, path, version=''){
+  const url=new URL(path,location.href);
+  const error=Error(code);
+  error.code=code;
+  error.sync={origin:url.origin,path:url.pathname,version,code};
+  return error;
+}
+
+const recentSyncFailures=new Map();
+export function syncFailureDetails(){return [...recentSyncFailures.values()].slice(-12);}
+export function reportSyncFailure(error){
+  if(!error?.sync)return;
+  const info=error.sync;
+  const key=info.path;
+  recentSyncFailures.delete(key);
+  recentSyncFailures.set(key,info);
+  if(recentSyncFailures.size>24)recentSyncFailures.delete(recentSyncFailures.keys().next().value);
+  window.dispatchEvent(new CustomEvent('touxian:sync-error',{detail:info}));
+}
+
+export async function verifyGzipVersion({buf},version,path){
+  if(!/^[a-f0-9]{10}$/.test(version)||!globalThis.crypto?.subtle)return;
+  const digest=await crypto.subtle.digest('SHA-1',buf);
+  const short=[...new Uint8Array(digest).slice(0,5)].map(byte=>byte.toString(16).padStart(2,'0')).join('');
+  if(short!==version)throw syncRequestError('VERSION_MISMATCH',path,version);
+}
+
+export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal,validate}={}){
+  const local=new URL(path,location.href);
+  const routes=local.origin==='https://touxianta.pages.dev'&&/^\/(?:data\/|history\/|catalog\.gz$)/.test(local.pathname)
+    ?[new URL(local.pathname+local.search,'https://touxianta.top'),local]:[local];
   const effStallMs=stallMs>0?stallMs:Math.max(timeoutMs,15000);
   const effMaxTotalMs=Math.max(maxTotalMs||90000,timeoutMs+effStallMs);
-  for(let attempt=0;attempt<=retries;attempt++){
-    if(signal?.aborted)throw Error('CANCELLED');
-    const ctrl=new AbortController();
-    const cancel=()=>ctrl.abort();
-    signal?.addEventListener('abort',cancel,{once:true});
-    let headTimer=setTimeout(()=>ctrl.abort(Error('TIMEOUT')),timeoutMs);
-    let stallTimer=0;
-    const totalTimer=setTimeout(()=>ctrl.abort(Error('TIMEOUT_TOTAL')),effMaxTotalMs);
-    const armStall=()=>{
-      if(stallTimer)clearTimeout(stallTimer);
-      stallTimer=setTimeout(()=>ctrl.abort(Error('TIMEOUT_STALL')),effStallMs);
-    };
-    try{
-      const r=await fetch(url,{cache:(noCache||!ver)?'no-cache':'default',signal:ctrl.signal});
-      clearTimeout(headTimer);headTimer=0;
-      if(!r.ok){const e=Error('HTTP '+r.status);e.status=r.status;throw e;}
-      let buf;
-      if(r.body&&typeof r.body.getReader==='function'){
-        const reader=r.body.getReader();
-        const chunks=[];
-        let totalLen=0;
-        armStall();
-        while(true){
-          const {done,value}=await reader.read();
-          if(done)break;
-          if(value&&value.byteLength){
-            armStall();
-            chunks.push(value);
-            totalLen+=value.byteLength;
+  let lastError;
+  for(const target of routes){
+    if(ver)target.searchParams.set('v',ver);
+    for(let attempt=0;attempt<=retries;attempt++){
+      if(signal?.aborted)throw Error('CANCELLED');
+      const ctrl=new AbortController();
+      const cancel=()=>ctrl.abort();
+      signal?.addEventListener('abort',cancel,{once:true});
+      const started=Date.now();
+      let status=0, bytes=0, stage='headers', timedOut='';
+      const stop=code=>{timedOut=code;ctrl.abort();};
+      let headTimer=setTimeout(()=>stop('HEADER_TIMEOUT'),timeoutMs);
+      let stallTimer=0;
+      const totalTimer=setTimeout(()=>stop('TOTAL_TIMEOUT'),effMaxTotalMs);
+      const armStall=()=>{
+        clearTimeout(stallTimer);
+        stallTimer=setTimeout(()=>stop('BODY_TIMEOUT'),effStallMs);
+      };
+      try{
+        const r=await fetch(target.href,{cache:attempt?'reload':noCache||!ver?'no-cache':'default',signal:ctrl.signal});
+        clearTimeout(headTimer);headTimer=0;
+        status=r.status;
+        if(!r.ok)throw syncRequestError('HTTP_'+status,target.href,ver);
+        stage='body';
+        let buf;
+        if(r.body&&typeof r.body.getReader==='function'){
+          const reader=r.body.getReader();
+          const chunks=[];
+          armStall();
+          while(true){
+            const {done,value}=await reader.read();
+            if(done)break;
+            if(value&&value.byteLength){
+              armStall();
+              chunks.push(value);
+              bytes+=value.byteLength;
+            }
           }
+          const merged=new Uint8Array(bytes);
+          let offset=0;
+          for(const c of chunks){merged.set(c,offset);offset+=c.byteLength;}
+          buf=merged.buffer;
+        }else{
+          armStall();
+          buf=await r.arrayBuffer();
+          bytes=buf.byteLength;
         }
-        const merged=new Uint8Array(totalLen);
-        let offset=0;
-        for(const c of chunks){merged.set(c,offset);offset+=c.byteLength;}
-        buf=merged.buffer;
-      }else{
-        armStall();
-        buf=await r.arrayBuffer();
+        clearTimeout(stallTimer);stallTimer=0;
+        stage='decode';
+        const data=await decodeBuf(buf,gz);
+        stage='validate';
+        if(validate)await validate({data,buf},ver,target.href);
+        recentSyncFailures.delete(target.pathname);
+        return {data,buf};
+      }catch(err){
+        if(signal?.aborted)throw err;
+        const code=timedOut||err.code||(stage==='decode'?'INVALID_DATA':stage==='validate'?'VALIDATION_ERROR':
+          navigator.onLine===false?'OFFLINE':'NETWORK_ERROR');
+        lastError=err.sync?err:syncRequestError(code,target.href,ver);
+        lastError.status=status;
+        Object.assign(lastError.sync,{stage,status,attempt:attempt+1,bytes,elapsedMs:Date.now()-started});
+        reportSyncFailure(lastError);
+      }finally{
+        signal?.removeEventListener('abort',cancel);
+        clearTimeout(headTimer);clearTimeout(stallTimer);clearTimeout(totalTimer);
       }
-      const data=await decodeBuf(buf,gz);
-      return {data,buf};
-    }catch(err){
-      if(signal?.aborted||attempt>=retries||err?.status===404)throw err;
-      await new Promise(res=>setTimeout(res,(attempt+1)*900));
-    }finally{
-      signal?.removeEventListener('abort',cancel);
-      if(headTimer)clearTimeout(headTimer);
-      if(stallTimer)clearTimeout(stallTimer);
-      clearTimeout(totalTimer);
+      if(lastError.status===404||lastError.status===403||navigator.onLine===false)break;
+      if(attempt<retries)await new Promise(res=>setTimeout(res,(attempt+1)*900));
     }
   }
+  throw lastError;
 }
 export async function readCachedData(path,{gz=true}={}){
   const cache=await openDataCache();
@@ -77,7 +126,7 @@ export async function readCachedData(path,{gz=true}={}){
     const ver=res.headers.get('X-Touxian-Ver')||'';
     const buf=await res.arrayBuffer();
     const data=await decodeBuf(buf,gz);
-    return {data,ver};
+    return {data,ver,buf};
   }catch{
     try{await cache.delete(key);}catch{}
     return null;
@@ -105,12 +154,17 @@ export async function pruneHistoryCache(maxKeep=6){
     await Promise.all(dated.slice(maxKeep).map(x=>cache.delete(x.req)));
   }catch{}
 }
-export async function fetchCached(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',forceNetwork=false,noCache=false}={}){
+export async function fetchCached(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',forceNetwork=false,noCache=false,validate}={}){
   if(!forceNetwork&&ver){
     const hit=await readCachedData(path,{gz});
-    if(hit&&hit.ver===ver)return {data:hit.data,fromCache:true,ver};
+    if(hit&&hit.ver===ver){
+      try{
+        if(validate)await validate(hit,ver,path);
+        return {data:hit.data,fromCache:true,ver};
+      }catch(error){reportSyncFailure(error);}
+    }
   }
-  const {data,buf}=await fetchWithRetry(path,{gz,timeoutMs,stallMs,maxTotalMs,retries,ver,noCache});
+  const {data,buf}=await fetchWithRetry(path,{gz,timeoutMs,stallMs,maxTotalMs,retries,ver,noCache:noCache||forceNetwork,validate});
   await writeCachedData(path,buf,ver);
   return {data,fromCache:false,ver};
 }
