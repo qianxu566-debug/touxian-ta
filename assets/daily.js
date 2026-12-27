@@ -395,6 +395,7 @@ export function decodeDebutPool(raw) {
     latestDate: raw.latestDate || '',
     dates,
     counts: raw.counts || {},
+    main: raw.main || null,
     catStats: raw.catStats || {},
     benchmarks: raw.benchmarks || {},
     books,

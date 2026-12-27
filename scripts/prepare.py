@@ -1801,11 +1801,11 @@ def encode_dp_rows(items_list):
     return rows_out
 
 
-def build_cat_stats(items_list):
-    win7_cut = str(debut_ref_d - timedelta(days=6))
+def build_cat_stats(items_list, ref_date=debut_latest_date):
+    win7_cut = str(date.fromisoformat(ref_date) - timedelta(days=6))
     out_stats = {'latest': {'男频': [], '女频': []}, 'win7': {'男频': [], '女频': []}}
     for ch_name in ('男频', '女频'):
-        for scope_k, fn in (('latest', lambda x: x['debutDate'] == debut_latest_date), ('win7', lambda x: x['debutDate'] >= win7_cut)):
+        for scope_k, fn in (('latest', lambda x: x['debutDate'] == ref_date), ('win7', lambda x: x['debutDate'] >= win7_cut)):
             grp = {}
             for it in items_list:
                 if it['ch'] == ch_name and it['cat'] and fn(it):
@@ -1838,8 +1838,35 @@ for ch_name in ('男频', '女频'):
             b_rows.append([n_day, 0, None, None, None, None])
     dp_benchmarks[ch_name] = b_rows
 
+# The business day advances before its evening collection is published.
+cohort_dates = {item['debutDate'] for item in debut_items}
+main_days = []
+for day, health in raw_debut_pool.get('healthV1', {}).items():
+    if day not in cohort_dates or day > debut_latest_date:
+        continue
+    primary = health.get('slots', {}).get(f'{day}/debut/19:23', {})
+    status = [health.get(phase, {}).get('status') for phase in ('debutA', 'debutB', 'debutD')]
+    if all(phase == 'complete' for phase in status) or (
+        primary.get('status') in ('complete', 'partial') and primary.get('finishedAt')
+        and any(phase == 'complete' for phase in status[:2])
+    ):
+        main_days.append(day)
+main_date = max(main_days, default=max(
+    (day for day in cohort_dates if day < build_day_cn), default=debut_latest_date))
+main_cohort = [item for item in debut_items if item['debutDate'] == main_date]
+main_debut = {
+    'day': main_date,
+    'counts': {
+        'today': len(main_cohort),
+        'todayMale': sum(item['ch'] == '男频' for item in main_cohort),
+        'todayFemale': sum(item['ch'] == '女频' for item in main_cohort),
+    },
+    'catStats': build_cat_stats(main_cohort, main_date)['latest'],
+}
+
 debut_pool_payload = {
     'latestDate': debut_latest_date,
+    'main': main_debut,
     'dates': dp_dates,
     'cats': dp_cats,
     'tags': dp_tags,
@@ -1863,10 +1890,11 @@ assert len(debut_pool_gz) < 15 * 1024 * 1024, f'debut-pool.json.gz exceeds 15 Mi
 (out / 'data' / 'debut-pool.json.gz').write_bytes(debut_pool_gz)
 debut_pool_ver = sha10(debut_pool_gz)
 
-# Keep the latest cohort usable even when the 30-day download stalls.
+# Keep both day views usable even when the 30-day download stalls.
 today_rows = [row for row in debut_pool_payload['books'] if row[13] == debut_latest_date]
 assert len(today_rows) == debut_today_count
-today_payload = {**debut_pool_payload, 'books': today_rows}
+main_rows = [row for row in debut_pool_payload['books'] if row[13] == main_date] if main_date != debut_latest_date else []
+today_payload = {**debut_pool_payload, 'books': today_rows, 'mainBooks': main_rows}
 today_gz = gzip.compress(
     json.dumps(today_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
     compresslevel=6, mtime=0,
@@ -2321,6 +2349,8 @@ debut_publication = {
     },
     'latestDate': debut_latest_date,
     'todayCount': debut_today_count,
+    'mainDate': main_date,
+    'mainCount': len(main_cohort),
     'versions': {key: sub_vers[key] for key in ('debutPool', 'debutToday', 'debutPre', 'debutIntros')},
 }
 

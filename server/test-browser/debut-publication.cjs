@@ -32,9 +32,24 @@ async function checkTodayWithoutFullPool(browser) {
   const rows = freshPool.books.filter(row => row[13] === freshPool.latestDate);
   assert.deepEqual(daily.books, rows);
   assert.equal(rows.length, freshPublication.todayCount);
+  const mainRows = freshPool.books.filter(row => row[13] === freshPublication.mainDate);
+  assert.equal(mainRows.length, freshPublication.mainCount);
+  assert.deepEqual(daily.mainBooks, freshPublication.mainDate === freshPool.latestDate ? [] : mainRows);
   const page = await browser.newPage({viewport: {width: 390, height: 844},
     isMobile: true, hasTouch: true, serviceWorkers: 'block'});
   const dailyGate = Promise.withResolvers();
+  let eveningPublished = false;
+  const evening = {
+    ...freshPublication,
+    publishedAt: new Date(Date.parse(freshPublication.publishedAt) + 1000).toISOString(),
+    mainDate: freshPool.latestDate,
+    mainCount: freshPublication.todayCount,
+    versions: {...freshPublication.versions, debutToday:'published-evening'},
+  };
+  const eveningDaily = {
+    ...daily, mainBooks: [],
+    main: {day:evening.mainDate, counts:daily.counts, catStats:daily.catStats.latest},
+  };
   try {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -42,26 +57,52 @@ async function checkTodayWithoutFullPool(browser) {
       const url = new URL(route.request().url());
       if (url.origin !== origin) return route.abort();
       if (url.pathname === '/data/debut-pool.json.gz') return route.fulfill({status: 404});
-      if (url.pathname === '/data/debut-today.json.gz') await dailyGate.promise;
+      if (url.pathname === '/data/reader-status.json' && eveningPublished) {
+        return route.fulfill({json: {...freshStatus, debutPublication:evening}});
+      }
+      if (url.pathname === '/data/debut-today.json.gz') {
+        await dailyGate.promise;
+        if(url.searchParams.get('v')===evening.versions.debutToday){
+          return route.fulfill({body:gzipSync(JSON.stringify(eveningDaily))});
+        }
+      }
       const file = path.join(site, url.pathname === '/' ? 'index.html' : url.pathname);
       return fs.existsSync(file) && fs.statSync(file).isFile()
         ? route.fulfill({path: file}) : route.fulfill({status: 404});
     });
+    await page.clock.install({time: new Date(freshPool.latestDate + 'T16:00:00+08:00')});
     await page.goto(origin + '/?view=debut', {waitUntil: 'domcontentloaded'});
-    await page.locator('#debutWin button').first().evaluate(button => button.click());
     await page.waitForFunction(() => document.querySelector('#count .syncRetryBtn'), null, {timeout: 10000});
     assert.doesNotMatch(await page.locator('#count').innerText(), /共/);
     dailyGate.resolve();
-    await page.waitForFunction(total => {
-      const count = document.querySelector('#count .cntNum');
-      return count && Number(count.textContent.replace(/\D/g, '')) === total;
-    }, rows.length, {timeout: 10000});
-    const onPage = await page.locator('#list article[data-id]').evaluateAll(nodes => nodes.map(n => n.dataset.id));
-    const ids = new Set(rows.map(row => String(row[0])));
-    assert.equal(onPage.length, Math.min(rows.length, 30));
-    assert.ok(onPage.every(id => ids.has(id)));
+    async function verifyCohort(cohort, day) {
+      await page.waitForFunction(({total, day}) => {
+        const count = document.querySelector('#count .cntNum');
+        return count && Number(count.textContent.replace(/\D/g, '')) === total
+          && document.querySelector('#debutState').textContent.includes(day);
+      }, {total: cohort.length, day}, {timeout: 10000});
+      const onPage = await page.locator('#list article[data-id]').evaluateAll(nodes => nodes.map(n => n.dataset.id));
+      const ids = new Set(cohort.map(row => String(row[0])));
+      assert.equal(onPage.length, Math.min(cohort.length, 30));
+      assert.ok(onPage.every(id => ids.has(id)));
+    }
+    await verifyCohort(mainRows, freshPublication.mainDate);
+    await page.getByRole('button', {name:'今天', exact:true}).click();
+    await verifyCohort(rows, freshPool.latestDate);
+    await page.getByRole('button', {name:'最新主采', exact:true}).click();
+    const followingDay = new Date(Date.parse(freshPool.latestDate) + 86400000).toISOString().slice(0,10);
+    await page.clock.fastForward(8 * 3600000 + 60000);
+    await verifyCohort(mainRows, freshPublication.mainDate);
+    assert.match(await page.locator('#debutState').textContent(), /今日暂计 0 本/);
+    await page.getByRole('button', {name:'今天', exact:true}).click();
+    await page.waitForFunction(day => document.querySelector('#debutState').textContent.includes(day), followingDay);
+    assert.equal(await page.locator('#list article[data-id]').count(), 0);
+    await page.getByRole('button', {name:'最新主采', exact:true}).click();
+    eveningPublished=true;
+    await page.clock.fastForward(61000);
+    await verifyCohort(rows, freshPool.latestDate);
     assert.deepEqual(errors, []);
-    console.log('PASS latest day without full pool', rows.length, 'books');
+    console.log('PASS latest main cohort remains available after midnight without full pool', mainRows.length, 'books');
   } finally {
     dailyGate.resolve();
     await page.close();
@@ -103,6 +144,7 @@ async function checkTodayWithoutFullPool(browser) {
         ? route.fulfill({path: file}) : route.fulfill({status: 404});
     });
     await page.goto(origin + '/?view=debut');
+    await page.getByRole('button', {name:'今天', exact:true}).click();
     const countText = amount => '新晋 ' + amount.toLocaleString('zh-CN') + ' 本';
     const visibleCount = text => page.waitForFunction(text =>
       document.querySelector('#debutInsightSum')?.textContent.includes(text), text);

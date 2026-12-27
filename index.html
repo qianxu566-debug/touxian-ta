@@ -388,9 +388,22 @@ function latestDebutSnapshot(){
   if(debutToday&&debutTodayVersion===verFor('debutToday'))return debutToday;
   return debutPool;
 }
-function latestDebutOnly(){
+function debutFilterDay(){
   const selectedDay=el('day').value;
-  return selectedDay?selectedDay===(debutPublication?.latestDate||latestDebutSnapshot()?.latestDate):debutWin===1;
+  if(selectedDay)return selectedDay;
+  if(debutWin===0)return dayString();
+  if(debutWin===1)return debutPublication?.mainDate||latestDebutSnapshot()?.main?.day||
+    debutPublication?.latestDate||latestDebutSnapshot()?.latestDate||'';
+  return '';
+}
+function quickDebutHasDay(day){
+  return Boolean(day&&debutToday&&(day===debutToday.latestDate||day===debutToday.main?.day));
+}
+function debutListSnapshot(day){
+  if(debutToday&&debutTodayVersion===verFor('debutToday')&&
+      (quickDebutHasDay(day)||(day===dayString()&&day>debutToday.latestDate)))return debutToday;
+  if(debutPool&&day>debutPool.latestDate&&day<=debutPublication?.latestDate)return null;
+  return debutPool;
 }
 let bootData=null, catalogReady=false, debutPublication=null;
 const categoryChannels=new Map(),mainNames=new Set();
@@ -534,7 +547,7 @@ const PAGE_SIZE=30;
 let category='';
 let mode='search',page=1,pages=1,results=[],available=[],selectedTags=new Set(),channel='',status='',heat='all',words='all';
 let sweepWin=7,sweepScope='all',sweepDepth=100,sweepKind='all',sweepBooks=[];
-let debutScope='debuted',debutWin=7,debutKind='all',debutBooks=[];
+let debutScope='debuted',debutWin=1,debutKind='all',debutBooks=[];
 const heatRanges=[['all','不限'],['2','2 万以上'],['5','5 万以上'],['10','10 万以上'],['custom','自定义']];
 const debutHeatRanges=[['all','不限'],['0.1','1 千以上'],['0.5','5 千以上'],['1','1 万以上'],['5','5 万以上'],['custom','自定义']];
 const wordRanges=[['all','不限'],['under','30 万字以下',null,299999],['mid','30 万～50 万字',300000,499999],['high','50 万～100 万字',500000,999999],['long','100 万字以上',1000000,null],['custom','自定义']];
@@ -649,7 +662,7 @@ function rebuildSweep(){
 function initDebutDays(){
   const refToday=latestDebutSnapshot()?.latestDate||radar?.latestRankDate||trends?.latestDate||dayString();
   const refMs=Date.parse(refToday+'T00:00:00Z');
-  const rawDates=debutToday?[debutToday.latestDate]:[];
+  const rawDates=[dayString(),debutPublication?.mainDate,debutToday?.main?.day,debutToday?.latestDate].filter(Boolean);
   if(debutPoolReady&&debutPool?.books?.length){
     for(const b of debutPool.books)if(b._debut?.debutDate)rawDates.push(b._debut.debutDate);
   }
@@ -675,15 +688,18 @@ function mergeMainIntoDebutBook(b){
 function renderDebutInsight(){
   const box=el('debutInsight'), sum=el('debutInsightSum'), body=el('debutInsightBody');
   if(!box||!sum||!body)return;
-  const snapshot=latestDebutSnapshot();
+  const day=debutFilterDay();
+  const snapshot=debutListSnapshot(day)||latestDebutSnapshot();
   if(mode!=='debut'||!snapshot){box.hidden=true;return;}
-  const counts=snapshot.counts||{};
+  const main=snapshot.main?.day===day?snapshot.main:null;
+  const todayUnpublished=day===dayString()&&day>snapshot.latestDate;
+  const counts=todayUnpublished?{today:0}:main?.counts||snapshot.counts||{};
   const chKey=channel==='女频'?'女频':'男频';
-  const latestLabel=snapshot.latestDate?snapshot.latestDate.slice(5):'今日';
+  const latestLabel=(todayUnpublished?day:main?.day||snapshot.latestDate||'').slice(5)||'今日';
   sum.textContent='首秀晴雨表 · '+latestLabel+' 新晋 '+(Number.isInteger(counts.today)?number.format(counts.today)+' 本（男频 '+number.format(counts.todayMale||0)+' / 女频 '+number.format(counts.todayFemale||0)+'）':number.format(snapshot.books.length)+' 本')+' · 分类分布 & 14 天在读对照';
-  const scopeKey=debutWin===1?'latest':'win7';
-  const catRows=snapshot.catStats?.[scopeKey]?.[chKey]||snapshot.catStats?.win7?.[chKey]||[];
-  const catTitle=(debutWin===1?(latestLabel+' 各分类首秀'):'近 7 天各分类首秀')+'（'+chKey+' · 点击直筛）';
+  const scopeKey=day?'latest':'win7';
+  const catRows=todayUnpublished?[]:main?.catStats?.[chKey]||snapshot.catStats?.[scopeKey]?.[chKey]||[];
+  const catTitle=(day?(latestLabel+' 各分类首秀'):'近 7 天各分类首秀')+'（'+chKey+' · 点击直筛）';
   const catHtml=catRows.length
     ?'<div><div class="diSecTitle">'+esc(catTitle)+'</div><div class="diCats">'+catRows.slice(0,14).map(([cname,cnt,med])=>'<button type="button" class="diCatBtn" data-di-cat="'+esc(cname)+'" aria-pressed="'+(category===cname)+'"><span>'+esc(cname)+'</span><small>'+number.format(cnt)+(Number.isFinite(med)?' · 中位'+format(med):'')+'</small></button>').join('')+'</div></div>'
     :'';
@@ -705,10 +721,11 @@ el('debutInsightBody')?.addEventListener('click',e=>{
   renderDebutInsight();paintControls();renderTags();applyFilters();
 });
 function rebuildDebut(){
-  const selectedDay=el('day').value;
+  const explicitDay=el('day').value;
+  const selectedDay=debutFilterDay();
   const next=[];
   const seen=new Set();
-  const snapshot=latestDebutOnly()?latestDebutSnapshot():debutPool;
+  const snapshot=debutListSnapshot(selectedDay);
   const available=snapshot||debutToday;
   const addBooks=rows=>{
     for(const b of rows){
@@ -726,7 +743,7 @@ function rebuildDebut(){
   if(!snapshot){
     // Only use the ranking preview for dates outside the independent daily list.
     for(const id of Object.keys(radar?.debut||{})){
-      if(seen.has(id)||radar.debut[id]?.[0]===debutToday?.latestDate)continue;
+      if(seen.has(id)||quickDebutHasDay(radar.debut[id]?.[0]))continue;
       const ev=evaluateDebutBook(radar,id,{winDays:debutWin,day:selectedDay,kind:debutKind,scope:debutScope});
       if(!ev)continue;
       const base=lookupBook(id)||belowSearchCutoff.get(id);
@@ -738,14 +755,15 @@ function rebuildDebut(){
   debutBooks=next;
   facetIndex.clear();
   const refLatest=snapshot?.latestDate||radar?.latestRankDate||'';
-  const period=selectedDay||(debutWin===1&&refLatest?refLatest:'近 '+debutWin+' 天');
+  const period=(!explicitDay&&debutWin===1?'最新主采 · ':'')+
+    (selectedDay||(!explicitDay&&debutWin===1?'日期待确认':'近 '+debutWin+' 天'));
   const today=dayString();
   const scan=debutPublication?.scan||bootData?.stats?.debutScan;
   const stalePool=snapshot===debutPool&&debutPoolReady&&debutPublication&&cachedVers.debutPool!==verFor('debutPool');
   let progress='';
   if(!selectedDay||selectedDay===today){
     if(scan?.day!==today||scan.primary!=='complete'){
-      progress='今日暂计 · '+(scan?.day===today&&scan.primary==='partial'?'主扫部分完成':'主扫待完成');
+      progress='今日暂计 · '+(scan?.day===today&&scan.primary==='partial'?'主扫部分完成':'晚间主采待发布');
     }else{
       progress='今日主扫已完成';
     }
@@ -754,17 +772,21 @@ function rebuildDebut(){
       progress+=' · '+recent[scan.recent];
     }
   }
-  if(stalePool)progress=failedTasks.has('debutPool')?'首秀更新暂未取到 · 显示上一版':'正在同步新版首秀';
+  const stats=bootData?.stats;
+  const publishedDay=debutPublication?.latestDate||stats?.debutLatestDate;
+  const publishedCount=debutPublication?.todayCount??stats?.debutTodayCount;
+  if(!explicitDay&&debutWin===1&&selectedDay&&selectedDay!==today){
+    const counted=publishedDay===today?publishedCount:0;
+    if(Number.isInteger(counted))progress='今日暂计 '+number.format(counted)+' 本';
+  }
+  if(stalePool)progress=[progress,failedTasks.has('debutPool')?'首秀更新暂未取到 · 显示上一版':'正在同步新版首秀'].filter(Boolean).join(' · ');
   if(snapshot){
-    el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(refLatest?'（数据截至 '+refLatest.slice(5)+'）':'')+(progress?' · '+progress:'');
+    el('debutState').textContent=period+' · '+number.format(debutBooks.length)+' 本'+(debutScope==='with_pre'?'（含潜伏新苗）':'')+(!selectedDay&&refLatest?'（数据截至 '+refLatest.slice(5)+'）':'')+(progress?' · '+progress:'');
   }else{
-    const stats=bootData?.stats;
-    const publishedDay=debutPublication?.latestDate||stats?.debutLatestDate;
-    const publishedCount=debutPublication?.todayCount??stats?.debutTodayCount;
-    const publishedTotal=publishedDay&&Number.isInteger(publishedCount)
-      ?publishedDay.slice(5)+' 全站新晋 '+number.format(publishedCount)+' 本 · ':'';
+    const publishedTotal=selectedDay&&selectedDay===debutPublication?.mainDate
+      ?debutPublication.mainCount : selectedDay===publishedDay?publishedCount:null;
     const loading=failedTasks.has('debutPool')?'暂未取得完整首秀':'正在读取完整首秀';
-    el('debutState').textContent=publishedTotal+loading;
+    el('debutState').textContent=[period,Number.isInteger(publishedTotal)?'全站 '+number.format(publishedTotal)+' 本':'',progress,loading].filter(Boolean).join(' · ');
   }
   renderDebutInsight();
 }
@@ -1070,7 +1092,9 @@ function paintControls(){
       if(v==='with_pre'&&!debutPreReady&&!activeTaskPromises.has('debutPre'))void ensureDebutPre();
       rebuildDebut();paintControls();renderTags();applyFilters();
     });
-    controls('debutWin',[[1,'最新 1 天'],[7,'近 7 天'],[14,'近 14 天'],[30,'近 30 天']],debutWin,v=>{debutWin=v;rebuildDebut();paintControls();renderTags();applyFilters()});
+    controls('debutWin',[[1,'最新主采'],[0,'今天'],[7,'近 7 天'],[14,'近 14 天'],[30,'近 30 天']],el('day').value?-1:debutWin,v=>{
+      el('day').value='';debutWin=v;rebuildDebut();paintControls();renderTags();applyFilters();
+    });
     controls('debutKind',[['all','全部首秀'],['w100k','达 10 万字'],['w80k_r1k','8 万起量'],['newrank','新书榜'],['broke10k','破万新苗']],debutKind,v=>{debutKind=v;rebuildDebut();paintControls();renderTags();applyFilters()});
     renderDebutInsight();
   }
@@ -1229,7 +1253,7 @@ function showSelection(f){
   if(f.raw)chip('关键词 '+f.raw,()=>{el('q').value='';submitted=''});
   if(mode==='debut'&&f.day)chip('首秀 '+f.day,()=>{el('day').value='';rebuildDebut()});
   const hasSweepSub=mode==='sweep'&&(sweepWin!==7||sweepScope!=='all'||sweepDepth!==100||sweepKind!=='all');
-  const hasDebutSub=mode==='debut'&&(debutScope!=='debuted'||debutWin!==7||debutKind!=='all'||Boolean(f.day));
+  const hasDebutSub=mode==='debut'&&(debutScope!=='debuted'||debutWin!==1||debutKind!=='all'||Boolean(f.day));
   const hasModeSubFilter=hasSweepSub||hasDebutSub;
   const chipCount=node.children.length;
   const canReset=Boolean(chipCount)||hasModeSubFilter||heat!=='all'||words!=='all';
@@ -2099,7 +2123,7 @@ function skeletonCards(){
 function debutPreviewOnly(){
   if(mode!=='debut')return false;
   if(debutScope==='with_pre'&&!debutPreReady)return true;
-  return !debutPoolReady&&!(latestDebutOnly()&&latestDebutSnapshot());
+  return !debutListSnapshot(debutFilterDay());
 }
 function renderPage(opts={}){
   page=Math.min(Math.max(1,page),pages);const start=(page-1)*PAGE_SIZE;
@@ -2107,7 +2131,7 @@ function renderPage(opts={}){
   const fNow=filters();
   const hasCoreFail=failedTasks.has('core');
   const hasCoverFail=failedTasks.has('covers');
-  const hasModeFail=hasCoreFail
+  const hasModeFail=(hasCoreFail&&mode!=='debut')
     ||(mode==='sweep'&&failedTasks.has('radar'))
     ||(mode==='debut'&&failedTasks.has('radar')&&failedTasks.has('debutPool'))
     ||(mode==='rank'&&mold===8&&failedTasks.has('trends'));
@@ -2115,7 +2139,7 @@ function renderPage(opts={}){
   const introSyncing=coreReady&&introChunkTotal>0&&introsLoaded<introChunkTotal&&Boolean(fNow.raw);
   const retryHtml='<button type="button" class="syncRetryBtn" data-retry-sync="1">点击重试</button>';
   const previewOnly=debutPreviewOnly();
-  const debutPoolSyncing=mode==='debut'&&activeTaskPromises.has('debutPool')&&!latestDebutOnly();
+  const debutPoolSyncing=mode==='debut'&&activeTaskPromises.has('debutPool')&&!debutFilterDay();
   const discoveryLoading=(mode==='sweep'&&(!coreReady||!radarReady))||previewOnly;
   const rankLoading=mode==='rank'&&!live&&(rankBusy||!coreReady);
   const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||debutPoolSyncing||rankLoading||hasModeFail||hasCoverFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
@@ -2171,7 +2195,8 @@ function renderPage(opts={}){
     listing.innerHTML=skeletonCards();
     return;
   }
-  const modeLoading=!coreReady||(mode==='sweep'&&!radarReady)||(mode==='debut'&&!debutPoolReady&&!radarReady)||(mode==='rank'&&mold===8&&!trendsReady);
+  const modeLoading=mode==='debut'?previewOnly:
+    !coreReady||(mode==='sweep'&&!radarReady)||(mode==='rank'&&mold===8&&!trendsReady);
   const emptyMsg=previewOnly
     ?(failedTasks.has('debutPool')?'暂未取得完整首秀列表，请重试。':'正在加载首秀书目…')
     :mode==='rank'&&rankError&&!live
@@ -2198,7 +2223,7 @@ function resetFilters(defaultHeat){
   urlNotice='';category='';age='';submitted='';trendFilter='';scoreFilter='';channel=mode==='rank'&&mold<4?(channel||'男频'):'';status='';selectedTags.clear();heat=defaultHeat;words='all';
   if(mode==='rank'){surgeWin=7;surgeMode='pct';rebuildRank();}
   if(mode==='sweep'){sweepWin=7;sweepScope='all';sweepDepth=100;sweepKind='all';rebuildSweep();}
-  if(mode==='debut'){debutScope='debuted';debutWin=7;debutKind='all';el('day').value='';rebuildDebut();}
+  if(mode==='debut'){debutScope='debuted';debutWin=1;debutKind='all';el('day').value='';rebuildDebut();}
   for(const id of ['q','minread','maxread','lo','hi','tagSearch'])el(id).value='';
   if(mode!=='debut')el('day').value='';
   toggleCats(false);togglePanel(false,{skipFocus:true});paintControls();renderTags();applyFilters();
@@ -2356,7 +2381,7 @@ el('restoreFilter').onclick=()=>{
       rebuildSweep();
     }else if(mode==='debut'){
       debutScope=['debuted','with_pre'].includes(saved.debutScope)?saved.debutScope:'debuted';
-      debutWin=[1,7,14,30].includes(saved.debutWin)?saved.debutWin:7;
+      debutWin=[0,1,7,14,30].includes(saved.debutWin)?saved.debutWin:1;
       debutKind=['all','w100k','w80k_r1k','newrank','hotrank','broke10k'].includes(saved.debutKind)?saved.debutKind:'all';
       if(debutScope==='with_pre'&&!debutPreReady&&!activeTaskPromises.has('debutPre'))void ensureDebutPre();
       initDebutDays();
@@ -4083,9 +4108,18 @@ function loadLatestDebuts(){
   void runSyncTask('debutToday',async()=>{
     const {data}=await fetchCached('./data/debut-today.json.gz',{ver,retries:1,timeoutMs:10000,forceNetwork:retry,noCache:retry});
     if(ver!==verFor('debutToday')||cachedVers.debutPool===verFor('debutPool'))return;
-    const decoded=decodeDebutPool(data);
-    if(!decoded||decoded.latestDate!==publication.latestDate||decoded.byId.size!==publication.todayCount||
-        decoded.books.some(book=>book._debut.debutDate!==decoded.latestDate))throw Error('INVALID_DEBUT_TODAY');
+    const todayRows=data?.books;
+    const mainRows=data?.mainBooks||[];
+    const mainDay=publication.mainDate;
+    if(!Array.isArray(todayRows)||!Array.isArray(mainRows)||data.latestDate!==publication.latestDate||
+        todayRows.length!==publication.todayCount||todayRows.some(row=>row?.[13]!==data.latestDate)||
+        (mainDay&&data.main?.day!==mainDay)||
+        (mainDay&&mainDay!==data.latestDate&&
+          (mainRows.length!==publication.mainCount||mainRows.some(row=>row?.[13]!==mainDay)))){
+      throw Error('INVALID_DEBUT_TODAY');
+    }
+    const decoded=decodeDebutPool({...data,books:[...todayRows,...mainRows]});
+    if(!decoded||decoded.byId.size!==todayRows.length+mainRows.length)throw Error('INVALID_DEBUT_TODAY');
     debutToday=decoded;
     debutTodayVersion=ver;
     initDebutDays();
