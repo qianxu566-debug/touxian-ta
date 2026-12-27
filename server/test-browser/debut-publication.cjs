@@ -14,7 +14,11 @@ const freshStatus = JSON.parse(read('reader-status.json'));
 const freshPublication = freshStatus.debutPublication;
 const freshCore = JSON.parse(gunzipSync(read('catalog-core.json.gz')));
 const oldCore = {...freshCore, dataVer:'previous', coreVersion:'previous-core', books:freshCore.books.slice(30)};
-const oldSearchCount=oldCore.books.filter(b=>b.readers>=8000).length;
+const trendCounts=JSON.parse(gunzipSync(read('trends.json.gz'))).books;
+const oldSearchCount=oldCore.books.filter(b=> {
+  const readers=trendCounts[b.id]?.[0];
+  return (Number.isFinite(readers)?readers:b.readers)>=8000;
+}).length;
 const shelfId=String(oldCore.books[0].id);
 const oldBookRows = freshPool.books.filter(row => row[13] !== freshPool.latestDate).concat(
   freshPool.books.filter(row => row[13] === freshPool.latestDate).slice(0, Math.floor(freshPublication.todayCount/2)),
@@ -202,6 +206,7 @@ async function checkTodayWithoutFullPool(browser) {
       document.querySelector('#debutInsightSum')?.textContent.includes(text), text);
     await visibleCount(countText(oldPool.counts.today));
     const countValue = async locator=>Number((await page.locator(locator).textContent()).replace(/\D/g,''));
+    await page.waitForFunction(total=>Number(document.querySelector('#size').textContent.replace(/\D/g,''))===total,oldSearchCount);
     assert.equal(await countValue('#size'),oldSearchCount);
 
     released=true;

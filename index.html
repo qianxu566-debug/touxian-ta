@@ -534,7 +534,6 @@ function restoreSearch([warmCore,warmHot]){
   refreshCategoryIndex();
   hydrateBooks(source.books);
   setMetaUpdated(source.updated);
-  el('size').textContent=number.format(books.length);
   refreshViewAfter('all');
 }
 const modes={
@@ -2715,7 +2714,6 @@ function go(p){if(Number.isFinite(p)){page=Math.trunc(p);renderPage();(mode==='r
 el('prev').onclick=()=>go(page-1);el('next').onclick=()=>go(page+1);el('go').onclick=()=>go(Number(el('pageInput').value));
 el('pageInput').onkeydown=e=>{if(e.key==='Enter')go(Number(el('pageInput').value))};
 setMetaUpdated(source.updated);
-el('size').textContent=number.format(coreReady?books.length:(bootData?.stats?.totalBooks||books.length));
 function coverageSummary(){
   const st=(trendsReady?trends.stats:bootData?.stats)||trends.stats||{};
   const totalCount=coreReady?books.length:(st.totalBooks||books.length);
@@ -2747,6 +2745,7 @@ function coverageSummary(){
   return lines.join('');
 }
 function refreshCoverageUi(){
+  el('size').textContent=number.format(coreReady?books.length:(bootData?.stats?.totalBooks??books.length));
   const host=el('drawerCoverageBody');
   if(host)host.innerHTML=coverageSummary();
 }
@@ -4113,7 +4112,6 @@ function applyStartupData(data){
     refreshCategoryIndex();
     hydrateBooks(source.books);
     setMetaUpdated(source.updated);
-    el('size').textContent=number.format(data.stats?.totalBooks||books.length);
   }
   if(data.discovery){
     startupBooks=new Map(Object.entries(data.discovery.books||{}).map(([id,book])=>[id,{...book,id}]));
@@ -4278,7 +4276,6 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
     hydrateBooks(source?.books||[]);
     coreReady=catalogReady=true;
     setMetaUpdated(bootData?.updated||source.updated);
-    el('size').textContent=number.format(books.length);
     refreshViewAfter('all');
   });
   const startTrends=()=>runSyncTask('trends',async()=>{

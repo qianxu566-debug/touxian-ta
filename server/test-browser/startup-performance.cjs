@@ -66,7 +66,9 @@ const server = http.createServer((req, res) => {
 function waitForCatalog(page) {
   return page.waitForFunction(total => {
     const n = document.querySelector('#count .cntNum');
-    return n && Number(n.textContent.replace(/\D/g, '')) === total && !document.querySelector('#count .syncBadge');
+    const header = document.querySelector('#size');
+    return n && Number(n.textContent.replace(/\D/g, '')) === total
+      && Number(header?.textContent.replace(/\D/g, '')) === total && !document.querySelector('#count .syncBadge');
   }, Number(boot.stats.totalBooks));
 }
 
