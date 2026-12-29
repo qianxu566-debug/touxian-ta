@@ -24,7 +24,7 @@ export function syncFailureDetails(){return [...recentSyncFailures.values()].sli
 export function reportSyncFailure(error){
   if(!error?.sync)return;
   const info=error.sync;
-  const key=info.path;
+  const key=info.origin+info.path+':'+(info.attempt||0);
   recentSyncFailures.delete(key);
   recentSyncFailures.set(key,info);
   if(recentSyncFailures.size>24)recentSyncFailures.delete(recentSyncFailures.keys().next().value);
@@ -38,16 +38,76 @@ export async function verifyGzipVersion({buf},version,path){
   if(short!==version)throw syncRequestError('VERSION_MISMATCH',path,version);
 }
 
+const PRIMARY_ORIGIN='https://touxianta.top';
+const MIRROR_ORIGIN='https://touxianta.pages.dev';
+const hashedData=/^\/data\/(?:catalog-covers|cover-backups|intros-hot|intros-\d+|trends|radar|book-dates|debut-pool|debut-today|debut-pre)\.json\.gz$/;
+const groupedData=/^\/data\/(intro-pages|card-intros|debut-intros|books)\/b\d+\.json\.gz$/;
+const groupVersion={'intro-pages':'introPages','card-intros':'cardIntros','debut-intros':'debutIntros'};
+const mirrorChecks=new Map();
+function routeCandidates(local,ver){
+  if(!/^\/(?:data\/|history\/|catalog\.gz$)/.test(local.pathname))return [local];
+  if(local.origin===MIRROR_ORIGIN)return [new URL(local.pathname+local.search,PRIMARY_ORIGIN),local];
+  // Never send account actions, arbitrary URLs, or unidentified versioned data to the mirror.
+  const checked=local.pathname==='/data/catalog-core.json.gz'||hashedData.test(local.pathname)||groupedData.test(local.pathname);
+  const manifest=/^\/data\/(?:boot\.json\.gz|reader-status\.json)$/.test(local.pathname);
+  if(local.origin===PRIMARY_ORIGIN&&((ver&&checked)||manifest))return [local,new URL(local.pathname+local.search,MIRROR_ORIGIN)];
+  return [local];
+}
+async function mirrorBoot(origin){
+  const now=Date.now();
+  let record=mirrorChecks.get(origin);
+  if(record&&record.until>now)return record.promise;
+  const ctrl=new AbortController();
+  const timer=setTimeout(()=>ctrl.abort(),7000);
+  const promise=(async()=>{
+    const response=await fetch(origin+'/data/boot.json.gz',{cache:'no-cache',signal:ctrl.signal});
+    if(!response.ok)throw Error('MIRROR_MANIFEST_HTTP_'+response.status);
+    const data=await decodeBuf(await response.arrayBuffer(),true);
+    if(!data?.subVers||!data?.dataVer)throw Error('MIRROR_MANIFEST_INVALID');
+    return data;
+  })().finally(()=>clearTimeout(timer));
+  record={until:now+15000,promise};mirrorChecks.set(origin,record);
+  promise.catch(()=>{if(mirrorChecks.get(origin)===record)mirrorChecks.delete(origin);});
+  return promise;
+}
+async function validateRouteVersion({data,buf},ver,target,local){
+  if(!ver)return;
+  const path=target.pathname;
+  if(path==='/data/catalog-core.json.gz'&&/^[a-f0-9]{10}$/.test(ver)){
+    if(data?.coreVersion!==ver)throw syncRequestError('CATALOG_VERSION_MISMATCH',target.href,ver);
+    return;
+  }
+  if(hashedData.test(path)&&/^[a-f0-9]{10}$/.test(ver)){
+    if(target.origin!==local.origin&&!globalThis.crypto?.subtle)throw syncRequestError('MIRROR_VERSION_UNVERIFIABLE',target.href,ver);
+    await verifyGzipVersion({buf},ver,target.href);
+    return;
+  }
+  const group=path.match(groupedData)?.[1];
+  if(group&&target.origin!==local.origin){
+    let boot;
+    try{boot=await mirrorBoot(target.origin);}catch{throw syncRequestError('MIRROR_MANIFEST_UNAVAILABLE',target.href,ver);}
+    const expected=group==='books'?boot.dataVer:boot.subVers[groupVersion[group]];
+    if(expected!==ver)throw syncRequestError('MIRROR_VERSION_MISMATCH',target.href,ver);
+  }
+}
+function clearRouteFailures(path){
+  let changed=false;
+  for(const [key,row] of recentSyncFailures)if(row.path===path){recentSyncFailures.delete(key);changed=true;}
+  if(changed)window.dispatchEvent(new CustomEvent('touxian:sync-error'));
+}
 export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal,validate}={}){
   const local=new URL(path,location.href);
-  const routes=local.origin==='https://touxianta.pages.dev'&&/^\/(?:data\/|history\/|catalog\.gz$)/.test(local.pathname)
-    ?[new URL(local.pathname+local.search,'https://touxianta.top'),local]:[local];
+  const routes=routeCandidates(local,ver);
   const effStallMs=stallMs>0?stallMs:Math.max(timeoutMs,15000);
   const effMaxTotalMs=Math.max(maxTotalMs||90000,timeoutMs+effStallMs);
   let lastError;
-  for(const target of routes){
-    if(ver)target.searchParams.set('v',ver);
-    for(let attempt=0;attempt<=retries;attempt++){
+  const skipped=new Set();
+  // Try each available route before waiting for the next retry round. A quick
+  // network rejection on the primary must not block a healthy alternate.
+  for(let attempt=0;attempt<=retries;attempt++){
+    for(const target of routes){
+      if(skipped.has(target.origin))continue;
+      if(ver)target.searchParams.set('v',ver);
       if(signal?.aborted)throw Error('CANCELLED');
       const ctrl=new AbortController();
       const cancel=()=>ctrl.abort();
@@ -95,8 +155,9 @@ export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,max
         stage='decode';
         const data=await decodeBuf(buf,gz);
         stage='validate';
+        await validateRouteVersion({data,buf},ver,target,local);
         if(validate)await validate({data,buf},ver,target.href);
-        recentSyncFailures.delete(target.pathname);
+        clearRouteFailures(target.pathname);
         return {data,buf};
       }catch(err){
         if(signal?.aborted)throw err;
@@ -104,15 +165,19 @@ export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,max
           navigator.onLine===false?'OFFLINE':'NETWORK_ERROR');
         lastError=err.sync?err:syncRequestError(code,target.href,ver);
         lastError.status=status;
-        Object.assign(lastError.sync,{stage,status,attempt:attempt+1,bytes,elapsedMs:Date.now()-started});
+        Object.assign(lastError.sync,{stage,status,attempt:attempt+1,bytes,elapsedMs:Date.now()-started,
+          reason:String(err?.message||'').slice(0,120)});
         reportSyncFailure(lastError);
       }finally{
         signal?.removeEventListener('abort',cancel);
         clearTimeout(headTimer);clearTimeout(stallTimer);clearTimeout(totalTimer);
       }
-      if(lastError.status===404||lastError.status===403||navigator.onLine===false)break;
-      if(attempt<retries)await new Promise(res=>setTimeout(res,(attempt+1)*900));
+      if(navigator.onLine===false)throw lastError;
+      if([403,404].includes(lastError.status)||
+        (target.origin!==local.origin&&/VERSION_MISMATCH|VERSION_UNVERIFIABLE/.test(lastError.sync?.code||'')))skipped.add(target.origin);
     }
+    if(skipped.size===routes.length)break;
+    if(attempt<retries)await new Promise(res=>setTimeout(res,(attempt+1)*900));
   }
   throw lastError;
 }
@@ -159,7 +224,10 @@ export async function fetchCached(path,{gz=true,timeoutMs=15000,stallMs=0,maxTot
     const hit=await readCachedData(path,{gz});
     if(hit&&hit.ver===ver){
       try{
+        const local=new URL(path,location.href);
+        await validateRouteVersion(hit,ver,local,local);
         if(validate)await validate(hit,ver,path);
+        clearRouteFailures(local.pathname);
         return {data:hit.data,fromCache:true,ver};
       }catch(error){reportSyncFailure(error);}
     }

@@ -1,5 +1,5 @@
-import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=33';
-import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, readerNote, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap, visibleDailyTrend, matchesDailyPoints } from './daily.js?v=50';
+import { fetchCached, mobilePlatform, appLink, ageDays, dayString } from './reader.js?v=34';
+import { getTrend, shortDelta, deltaClass, formatPct, dayLabel, readerNote, renderRankBadges, renderTrendPanel, windowMetric, calendarDayGap, visibleDailyTrend, matchesDailyPoints } from './daily.js?v=51';
 
 const nf = new Intl.NumberFormat('zh-CN');
 const wanNf = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 });

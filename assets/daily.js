@@ -1,4 +1,4 @@
-import { compressed, fetchCached, dayString } from './reader.js?v=33';
+import { compressed, fetchCached, dayString } from './reader.js?v=34';
 
 const nf = new Intl.NumberFormat('zh-CN');
 

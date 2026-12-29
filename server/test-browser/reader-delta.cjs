@@ -39,7 +39,7 @@ const root=path.resolve(__dirname,'../..');
   await page.clock.setFixedTime(new Date('2026-12-16T23:30:00+08:00'));
   const contextChecks=await page.evaluate(async()=>{
    const {decodeDebutPool,dailyLabel,readerNote,renderTrendPanel,visibleDailyTrend}=await import('/assets/daily.js');
-   const {dayString}=await import('/assets/reader.js?v=33');
+   const {dayString}=await import('/assets/reader.js?v=34');
    const {renderDailyDetailTable}=await import('/assets/detail.js');
    const today=dayString();
    const yesterday=dayString(Date.now()-86400000);
@@ -115,7 +115,7 @@ const root=path.resolve(__dirname,'../..');
   const html=fs.readFileSync(path.join(root,'index.html'),'utf8');
   const checkSource=html.slice(html.indexOf('let nextReaderCheck='),html.indexOf('function refreshReaderDay()'));
   const sync=await page.evaluate(async checkCode=>{
-    const {dayString}=await import('/assets/reader.js?v=33');
+    const {dayString}=await import('/assets/reader.js?v=34');
     const today=dayString(), calls=[];
     let trends={latestDate:today}, activeDataVer='old', cachedVers={trends:'old'};
     let status={day:today,revision:'new',trendVersion:'old'};

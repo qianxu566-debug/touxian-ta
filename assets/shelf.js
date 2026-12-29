@@ -1,4 +1,4 @@
-import { isAndroidAppShell } from './reader.js?v=32';
+import { isAndroidAppShell } from './reader.js?v=34';
 import { mutateAccountShelf } from './account-store.js';
 import { queueShelfEdits } from './shelf-sync.js';
 

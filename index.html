@@ -298,10 +298,10 @@ setTimeout(()=>{
 <script type="application/json" id="firstPage">null</script>
 <script type="module">
 'use strict';
-import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,readerNote,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=50';
-import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,syncRequestError,reportSyncFailure,syncFailureDetails,verifyGzipVersion,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=33';
-import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=38';
-import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=38';
+import {loadTrends,loadRadar,loadDebutPool,loadDebutPre,decodeDebutPool,decodeDebutPre,getTrend,dailyLabel,readerNote,visibleDailyTrend,shortDelta,deltaClass,formatPct,dayLabel,formatWordStatus,trendStateLabel,classifyTrend,evaluateSweepBook,evaluateDebutBook,renderRankBadges,renderTrendPanel,bindTrendChart,windowMetric} from './assets/daily.js?v=51';
+import {dayString,ageDays,compressed,fetchWithRetry,fetchCached,readCachedData,writeCachedData,syncRequestError,reportSyncFailure,syncFailureDetails,verifyGzipVersion,pruneHistoryCache,appLink,mobilePlatform,isWeChat,isStandaloneApp,isAndroidAppShell} from './assets/reader.js?v=34';
+import {setShelfIdentityResolver,runShelfOperation,loadShelf,hasBook,getShelfItem,listShelfItems,shelfCount,saveBookToShelf,removeBookFromShelf,refreshShelfSnapshots,shouldShowOldAppTip,hasNativeShelfBridge,getNativeAppVersion,consumeShelfMigrationNotice,configureBookFatten,cancelBookFatten,acknowledgeFattenReady,setDefaultFattenWords,getDefaultFattenWords,evaluateFattenAlerts,recordHistoryBook,getHistoryItem,removeHistoryBook,clearHistoryBooks,isBookBlocked,blockBook,unblockBook,addBlockedTag,addBlockedTags,setBlockedTagsBatch,removeBlockedTag,addBlockedKeyword,removeBlockedKeyword,clearAllBlocks,matchBookBlock,findAllBookBlockMatches,getBlocks,exportBackupPayload,parseAndValidateBackup,buildBackupMergePreview,applyBackupImport} from './assets/shelf.js?v=39';
+import {bookBucketId,loadBookShard,resolveReadAction,renderDetailMarkup,bindWordBarChart} from './assets/detail.js?v=39';
 import {renderShelfViewMarkup,renderMyDrawerMarkup,renderMySubPageMarkup,renderFattenModalMarkup,renderBlockTagModalMarkup,renderBookBlockTagsModalMarkup} from './assets/shelf-ui.js?v=41';
 import {accountHost} from './assets/account-client.js?v=42';
 import {createAccountController} from './assets/account-controller.js?v=42';
@@ -1598,7 +1598,7 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
         let data=!revalidate&&cached?.ver===ver&&hasRequestedIntro(cached.data)?cached.data:null;
         if(!data){
           try{
-            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?4500:9000,stallMs:5000,maxTotalMs:15000});
+            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?9000:12000,stallMs:10000,maxTotalMs:25000});
             if(signal.aborted||ver!==verFor(versionKey))return;
             data=res.data;
             // A page pack from a different publication may still contain useful
@@ -2130,12 +2130,30 @@ function debutPreviewOnly(){
   if(debutScope==='with_pre'&&!debutPreReady)return true;
   return !debutListSnapshot(debutFilterDay());
 }
+function renderSyncRequestDetails(){
+  const details=el('syncDetails');
+  const diagnostics=syncFailureDetails().filter(row=>/^\/data\/(?:boot\.json\.gz|reader-status\.json|catalog-(?:core|covers)\.json\.gz|cover-backups\.json\.gz|intros-(?:hot|\d+)\.json\.gz|(?:intro-pages|card-intros|debut-intros|books)\/b\d+\.json\.gz|(?:trends|radar|book-dates|debut-(?:pool|today|pre))\.json\.gz)$/.test(row.path));
+  details.hidden=!diagnostics.length;
+  el('syncRequestDetails').textContent=diagnostics.map(row=>[
+    row.origin+row.path,
+    row.version?'版本 '+row.version:'',
+    row.code,
+    row.stage?row.stage:'',
+    row.status?'HTTP '+row.status:'',
+    Number.isInteger(row.attempt)?'尝试 '+row.attempt:'',
+    row.reason&&row.reason!==row.code?row.reason:'',
+    Number.isInteger(row.elapsedMs)?row.elapsedMs+' ms':'',
+    Number.isInteger(row.bytes)?row.bytes+' B':'',
+  ].filter(Boolean).join(' · ')).join('\n');
+}
+window.addEventListener('touxian:sync-error',renderSyncRequestDetails);
 function renderPage(opts={}){
   page=Math.min(Math.max(1,page),pages);const start=(page-1)*PAGE_SIZE;
   const live=isLiveBoard();
   const fNow=filters();
   const hasCoreFail=failedTasks.has('core');
   const hasCoverFail=failedTasks.has('covers');
+  const hasHotIntroFail=failedTasks.has('introsHot');
   const hasModeFail=(hasCoreFail&&mode!=='debut')
     ||(mode==='sweep'&&failedTasks.has('radar'))
     ||(mode==='debut'&&failedTasks.has('radar')&&failedTasks.has('debutPool'))
@@ -2147,7 +2165,7 @@ function renderPage(opts={}){
   const debutPoolSyncing=mode==='debut'&&activeTaskPromises.has('debutPool')&&!debutFilterDay();
   const discoveryLoading=(mode==='sweep'&&(!coreReady||!radarReady))||previewOnly;
   const rankLoading=mode==='rank'&&!live&&(rankBusy||!coreReady);
-  const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||debutPoolSyncing||rankLoading||hasModeFail||hasCoverFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
+  const hasSyncUi=(!coreReady&&mode==='search')||discoveryLoading||debutPoolSyncing||rankLoading||hasModeFail||hasCoverFail||hasHotIntroFail||(hasIntroFail&&Boolean(fNow.raw))||introSyncing;
   el('resultsBar').classList.toggle('hasSyncAlert',hasSyncUi);
 
   const fmtTotal=n=>'共 <b class="cntNum">'+number.format(n)+'</b> 本';
@@ -2171,15 +2189,15 @@ function renderPage(opts={}){
     const preview=results.length?'预览 '+number.format(results.length)+' 本':'';
     el('count').innerHTML=preview+(failed?'<span class="syncBadge warn">首秀列表未加载完整</span>'+retryHtml:'<span class="syncBadge">正在加载首秀</span>');
   }else if(hasModeFail){
-    el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分同步超时</span>'+retryHtml;
+    el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分同步失败</span>'+retryHtml;
   }else if(discoveryLoading){
     el('count').innerHTML=results.length?fmtTotal(results.length)+'<span class="syncBadge">书目先显 · 同步中</span>':'正在读取书目…';
   }else if(debutPoolSyncing){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge">首秀池同步中</span>';
   }else if(hasCoverFail){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分封面同步超时</span>'+retryHtml;
-  }else if(hasIntroFail&&fNow.raw){
-    el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分简介超时</span>'+retryHtml;
+  }else if(hasHotIntroFail||hasIntroFail&&fNow.raw){
+    el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge warn">部分简介加载失败</span>'+retryHtml;
   }else if(introSyncing){
     el('count').innerHTML=fmtTotal(results.length)+'<span class="syncBadge">简介补齐中 ('+introsLoaded+'/'+introChunkTotal+')</span>';
   }else{
@@ -2188,18 +2206,7 @@ function renderPage(opts={}){
   if(mode==='debut'&&!previewOnly&&lastBlockedHiddenCount){
     el('count').insertAdjacentHTML('beforeend','<span class="syncBadge">已按屏蔽规则隐藏 '+number.format(lastBlockedHiddenCount)+' 本</span>');
   }
-  const details=el('syncDetails');
-  const diagnostics=syncFailureDetails().filter(row=>/\/(?:boot\.json\.gz|reader-status\.json|catalog-core\.json\.gz|debut-(?:pool|today|pre)\.json\.gz)$/.test(row.path));
-  details.hidden=!diagnostics.length;
-  el('syncRequestDetails').textContent=diagnostics.map(row=>[
-    row.origin+row.path,
-    row.version?'版本 '+row.version:'',
-    row.code,
-    row.stage?row.stage:'',
-    row.status?'HTTP '+row.status:'',
-    Number.isInteger(row.elapsedMs)?row.elapsedMs+' ms':'',
-    Number.isInteger(row.bytes)?row.bytes+' B':'',
-  ].filter(Boolean).join(' · ')).join('\n');
+  renderSyncRequestDetails();
   if(mode==='rank'&&!isSimpleRank()&&!rankBusy&&!rankError&&rankStateBase){
     el('rankState').textContent=(coreReady&&results.length!==rankBooks.length)?(rankStateBase+' · 筛选后 '+number.format(results.length)+' 本'):rankStateBase;
   }
@@ -4320,7 +4327,10 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
     const path='./data/catalog-covers.json.gz';
     const usable=map=>map&&typeof map==='object'&&!Array.isArray(map)&&Object.keys(map).length>0;
     const cached=await readCachedData(path);
-    let covMap=!onlyFailed&&cached?.ver===cv&&usable(cached.data)?cached.data:null;
+    let covMap=null;
+    if(!onlyFailed&&cached?.ver===cv&&usable(cached.data)){
+      try{await verifyGzipVersion(cached,cv,path);covMap=cached.data;}catch(error){reportSyncFailure(error);}
+    }
     let networkError;
     if(!covMap){
       try{
@@ -4374,18 +4384,22 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
   if(radarFirst&&need('radar'))priority.push(startRadar());
   if(trendsFirst&&need('trends'))priority.push(startTrends());
   if(need('hot'))priority.push(startHot());
-  // The normal search path reserves the connection for the searchable catalog.
+  // Reserve separate foreground media work for the visible cards. A failed or
+  // slow catalog must not keep their media behind the full-book/trend downloads.
+  const media=[];
+  if(need('covers')&&source?.separateCovers!==false)media.push(startCovers());
+  if(onlyFailed?need('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))media.push(startIntrosHot());
   if(!keepLocalCore&&need('core'))await startCore();
   const wave1=[...priority];
-  if(need('covers')&&source?.separateCovers!==false)wave1.push(startCovers());
+  // The core may have proved that separate covers are needed after startup.
+  if(need('covers')&&source?.separateCovers!==false)media.push(startCovers());
   if(need('dates'))wave1.push(startDates());
   if(!trendsFirst&&need('trends'))wave1.push(startTrends());
   await Promise.allSettled(wave1);
 
   const wave2=[];
   if(!radarFirst&&need('radar'))wave2.push(startRadar());
-  if(onlyFailed?need('introsHot'):Boolean(activeSubVers?.introsHot&&cachedVers.introsHot!==activeSubVers.introsHot))wave2.push(startIntrosHot());
-  await Promise.allSettled(wave2);
+  await Promise.allSettled([...wave2,...media]);
   if(mode==='debut'){
     if(need('debutPool'))void ensureDebutPool({forceNetwork:onlyFailed});
     if(debutScope==='with_pre'&&need('debutPre'))void ensureDebutPre({forceNetwork:onlyFailed});
