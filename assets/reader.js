@@ -40,6 +40,7 @@ export async function verifyGzipVersion({buf},version,path){
 
 const PRIMARY_ORIGIN='https://touxianta.top';
 const MIRROR_ORIGIN='https://touxianta.pages.dev';
+const plainIntro=/^\/data\/intro-text\/b\d+\.json$/;
 const hashedData=/^\/data\/(?:catalog-covers|cover-backups|intros-hot|intros-\d+|trends|radar|book-dates|debut-pool|debut-today|debut-pre)\.json\.gz$/;
 const groupedData=/^\/data\/(intro-pages|card-intros|debut-intros|books)\/b\d+\.json\.gz$/;
 const groupVersion={'intro-pages':'introPages','card-intros':'cardIntros','debut-intros':'debutIntros'};
@@ -48,7 +49,7 @@ function routeCandidates(local,ver){
   if(!/^\/(?:data\/|history\/|catalog\.gz$)/.test(local.pathname))return [local];
   if(local.origin===MIRROR_ORIGIN)return [new URL(local.pathname+local.search,PRIMARY_ORIGIN),local];
   // Never send account actions, arbitrary URLs, or unidentified versioned data to the mirror.
-  const checked=local.pathname==='/data/catalog-core.json.gz'||hashedData.test(local.pathname)||groupedData.test(local.pathname);
+  const checked=local.pathname==='/data/catalog-core.json.gz'||hashedData.test(local.pathname)||plainIntro.test(local.pathname)||groupedData.test(local.pathname);
   const manifest=/^\/data\/(?:boot\.json\.gz|reader-status\.json)$/.test(local.pathname);
   if(local.origin===PRIMARY_ORIGIN&&((ver&&checked)||manifest))return [local,new URL(local.pathname+local.search,MIRROR_ORIGIN)];
   return [local];
@@ -77,7 +78,7 @@ async function validateRouteVersion({data,buf},ver,target,local){
     if(data?.coreVersion!==ver)throw syncRequestError('CATALOG_VERSION_MISMATCH',target.href,ver);
     return;
   }
-  if(hashedData.test(path)&&/^[a-f0-9]{10}$/.test(ver)){
+  if((hashedData.test(path)||plainIntro.test(path))&&/^[a-f0-9]{10}$/.test(ver)){
     if(target.origin!==local.origin&&!globalThis.crypto?.subtle)throw syncRequestError('MIRROR_VERSION_UNVERIFIABLE',target.href,ver);
     await verifyGzipVersion({buf},ver,target.href);
     return;
@@ -101,11 +102,13 @@ export async function fetchWithRetry(path,options={}){
   // WebView can reach a mirror for the shell while the primary hangs on media.
   // Hedge only public, version-checked media; don't cancel a slow valid response
   // just because the backup returned an older release faster.
-  if(routes.length!==2||!options.ver||!/^\/data\/(?:catalog-covers\.json\.gz|(?:intro-pages|card-intros|debut-intros)\/)/.test(local.pathname))
+  const mobileCore=local.pathname==='/data/catalog-core.json.gz'&&isAndroidAppShell();
+  const hedge=mobileCore||plainIntro.test(local.pathname)||/^\/data\/(?:catalog-covers\.json\.gz|(?:intro-pages|card-intros|debut-intros)\/)/.test(local.pathname);
+  if(routes.length!==2||!options.ver||!hedge)
     return fetchRoutes(local,routes,options);
   const ctrl=new AbortController();
   let startBackup,timer;
-  const delay=new Promise(resolve=>{startBackup=resolve;timer=setTimeout(resolve,1300);});
+  const delay=new Promise(resolve=>{startBackup=resolve;timer=setTimeout(resolve,plainIntro.test(local.pathname)?600:mobileCore?3200:1300);});
   const cancel=()=>{ctrl.abort();startBackup();};
   if(options.signal?.aborted)cancel();
   options.signal?.addEventListener('abort',cancel,{once:true});
@@ -120,6 +123,24 @@ export async function fetchWithRetry(path,options={}){
     options.signal?.removeEventListener('abort',cancel);
     cancel();
   }
+}
+// The small WebView sidecar deliberately uses neither the fetch body stream
+// nor an application-level gzip decoder. Keep progress and abort diagnostics.
+function readPlainIntro(url,signal,onHeaders,onBytes){
+  return new Promise((resolve,reject)=>{
+    if(signal.aborted){reject(Error('CANCELLED'));return;}
+    const req=new XMLHttpRequest();
+    req.open('GET',url);
+    req.responseType='arraybuffer';
+    const cancel=()=>req.abort();
+    req.onreadystatechange=()=>{if(req.readyState===2)onHeaders(req.status);};
+    req.onprogress=e=>onBytes(e.loaded);
+    req.onabort=req.onerror=()=>reject(Error('INTRO_XHR_FAILED'));
+    req.onload=()=>resolve({status:req.status,ok:req.status===200,arrayBuffer:async()=>req.response||new ArrayBuffer(0)});
+    req.onloadend=()=>signal.removeEventListener('abort',cancel);
+    signal.addEventListener('abort',cancel,{once:true});
+    req.send();
+  });
 }
 async function fetchRoutes(local,routes,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal,validate}){
   const effStallMs=stallMs>0?stallMs:Math.max(timeoutMs,15000);
@@ -147,7 +168,11 @@ async function fetchRoutes(local,routes,{gz=true,timeoutMs=15000,stallMs=0,maxTo
         stallTimer=setTimeout(()=>stop('BODY_TIMEOUT'),effStallMs);
       };
       try{
-        const r=await fetch(target.href,{cache:attempt?'reload':noCache||!ver?'no-cache':'default',signal:ctrl.signal});
+        const r=plainIntro.test(target.pathname)
+          ?await readPlainIntro(target.href,ctrl.signal,code=>{
+            clearTimeout(headTimer);status=code;stage='body';armStall();
+          },n=>{bytes=n;armStall();})
+          :await fetch(target.href,{cache:attempt?'reload':noCache||!ver?'no-cache':'default',signal:ctrl.signal});
         clearTimeout(headTimer);headTimer=0;
         status=r.status;
         if(!r.ok)throw syncRequestError('HTTP_'+status,target.href,ver);

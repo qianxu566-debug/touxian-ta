@@ -44,6 +44,14 @@ def check_site(data, source):
 
     # The core omits quarantined books. Check every published book, including those
     # below the search cutoff, against the original text (never the preview catalog).
+    plain = versions['introText']
+    if len(plain) != (len(core['books']) + 29) // 30:
+        raise ValueError('incomplete WebView introduction manifest')
+    for i, version in enumerate(plain):
+        raw = (data / 'intro-text' / f'b{i}.json').read_bytes()
+        page = {str(b['id']): source[str(b['id'])] for b in core['books'][30*i:30*i+30] if source[str(b['id'])]}
+        if hashlib.sha1(raw).hexdigest()[:10] != version or json.loads(raw) != page:
+            raise ValueError(f'WebView introduction page {i} differs from source or manifest')
     expected = {}
     for book in core['books']:
         bid = str(book['id'])

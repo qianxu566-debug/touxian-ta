@@ -2,7 +2,7 @@
 // containing a book ID, an account action, a query, or any other user input.
 const root = new URL('./', self.registration.scope);
 const shellCache = 'touxian-home-v1';
-let updating;
+let updating, lastVerifiedHome=0;
 
 function refreshHome() {
   if (updating) return updating;
@@ -26,6 +26,7 @@ function refreshHome() {
       return;
     }
     await cache.put(root.href, response.clone());
+    if(html.includes('intro-text'))lastVerifiedHome=Date.now();
     return response;
   })().finally(() => { clearTimeout(timer); updating = null; });
   return updating;
@@ -48,7 +49,9 @@ self.addEventListener('fetch', event => {
   // short chance while preserving the previous shell when offline or slow.
   const agent=request.headers.get('user-agent')||'';
   const webView=agent.includes('; wv')||/TouxianTaApp/i.test(agent);
-  const response=webView
+  // A just-verified WebView shell can start immediately. Still refresh in
+  // the background; old pre-migration shells do not qualify for this path.
+  const response=webView&&Date.now()-lastVerifiedHome>60000
     ?Promise.race([fresh,new Promise(resolve=>setTimeout(()=>resolve(null),750))]).then(hit=>hit||stored)
     :stored;
   event.respondWith(response.then(hit=>hit||fresh).then(hit=>hit||fetch(request)));

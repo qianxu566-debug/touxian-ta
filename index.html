@@ -1519,7 +1519,7 @@ function bookCard(b,index){
     +cardTags(b)+'</div>'
     +'<a class="cover" href="'+esc(detailHref)+'" data-open-book="'+esc(b.id)+'">'+tiqian+coverImg+'</a></div>'
     +historyRow
-    +'<button type="button" class="blurb" aria-expanded="false"'+(intro?'':' hidden')+'>'+esc(intro)+'</button><div class="blurbFull" hidden></div>'
+    +'<button type="button" class="blurb" aria-expanded="false"'+(intro?'':' data-retry="1"')+'>'+esc(intro||'正在读取简介，点此加载')+'</button><div class="blurbFull" hidden></div>'
     +radarStrip
     +'<div class="aud"><div class="audMetrics"><span class="audMain"><span class="audLbl">在读</span><b>'+esc(Number.isFinite(readersVal)?format(readersVal):b.readersText||'暂无')+'</b></span>'
     +deltaHtml+denseWords+wordLabel
@@ -1529,6 +1529,9 @@ function bookCard(b,index){
 }
 const listing=el('list');
 const cardIntroRequests=new Map();
+// Keep the bundled page manifest even when an older boot is restored from disk.
+let bundledTextVersions=[];
+const textPageVersion=n=>activeSubVers?.introText?.[n]||bundledTextVersions[n]||'';
 const MAX_CARD_INTRO_CONC=4;
 let cardIntroActive=0;
 // Pending requests double as the queue. A tap promotes the existing request.
@@ -1577,9 +1580,10 @@ function hydrateVisibleCardIntros(){
   }
 }
 function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
-  const pages=dir==='intro-pages';
+  const plain=dir==='intro-text',pages=dir==='intro-pages';
   const versionKey=pages?'introPages':dir==='debut-intros'?'debutIntros':'cardIntros';
-  const ver=verFor(versionKey);
+  const version=()=>plain?textPageVersion(bucket):verFor(versionKey);
+  const ver=version();
   const key=dir+':'+ver+':'+bucket;
   let job=cardIntroRequests.get(key);
   if(!job){
@@ -1591,11 +1595,14 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
       cardIntroActive++;
       const {signal}=job.controller;
       try{
-        const path='./data/'+dir+'/b'+bucket+'.json.gz';
-        const cached=ver&&await readCachedData(path);
+        const path='./data/'+dir+'/b'+bucket+(plain?'.json':'.json.gz');
+        const cached=ver&&await readCachedData(path,{gz:!plain});
         if(signal.aborted)return;
         const hasRequestedIntro=map=>[...job.ids].some(id=>typeof map?.[id]==='string'&&map[id].trim());
         let data=!revalidate&&cached?.ver===ver&&hasRequestedIntro(cached.data)?cached.data:null;
+        if(plain&&data){
+          try{await verifyGzipVersion(cached,ver,path);}catch(error){reportSyncFailure(error);data=null;}
+        }
         if(!data){
           try{
             if(cached?.ver&&cached.ver!==ver&&hasRequestedIntro(cached.data)){
@@ -1606,8 +1613,9 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
               }
               hydrateVisibleCardIntros();
             }
-            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?4000:5500,stallMs:5000,maxTotalMs:12000});
-            if(signal.aborted||ver!==verFor(versionKey))return;
+            const res=await fetchWithRetry(path,{ver,signal,gz:!plain,noCache:revalidate,retries:0,
+              timeoutMs:plain?2500:pages?4000:5500,stallMs:plain?2500:5000,maxTotalMs:plain?6000:12000});
+            if(signal.aborted||ver!==version())return;
             data=res.data;
             // A page pack from a different publication may still contain useful
             // IDs. Only cache it for this placement when it serves a requested ID.
@@ -1615,13 +1623,13 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
               void writeCachedData(path,res.buf,ver);
             }
           }catch(error){
-            if(!cached?.data||signal.aborted)throw error;
+            if(plain||!cached?.data||signal.aborted)throw error;
             // Apply cached text by book ID only. Never assume an old page number
             // still holds the same books, and keep its original cache version.
             data=cached.data;
           }
         }
-        if(ver!==verFor(versionKey))return;
+        if(ver!==version())return;
         if(data===cached?.data&&cached.ver!==ver){
           data=Object.fromEntries([...job.ids].filter(id=>
             typeof data[id]==='string'&&data[id].trim()&&!knownCardIntro(lookupBook(id)||{id})
@@ -1629,6 +1637,8 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
         }
         applyIntroMap(data);
         hydrateVisibleCardIntros();
+        if(plain&&activeBookId&&data[activeBookId]&&document.body.classList.contains('detailMode'))
+          renderActiveDetail({preserveScroll:true});
       }catch{
         // Try the independent ID bucket on failure. The card also retries.
       }finally{
@@ -1657,6 +1667,19 @@ async function ensureFullIntro(id,{priority=false,revalidate=false}={}){
     const book=byBook.get(bid)||belowSearchCutoff.get(bid);
     const index=book?source.books.indexOf(book):-1;
     if(index>=0){
+      const textBucket=Math.floor(index/30);
+      // Native WebViews and old catalogs with no embedded previews must not
+      // depend on a successful multi-MB core upgrade or either binary endpoint.
+      if((window.TouxianNativeShelf||!knownCardPreview(book))&&textPageVersion(textBucket)){
+        const plain=fetchIntroBucket('intro-text',textBucket,bid,priority,revalidate);
+        let timer;
+        const ready=await Promise.race([plain,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),850);})]);
+        clearTimeout(timer);
+        const available=knownCardIntro(lookupBook(bid)||{id:bid});
+        if(available)return available;
+        if(ready===false||(!priority&&![...listing.querySelectorAll('article.book')].some(card=>card.dataset.id===bid)))return '';
+        // A different catalog order can legitimately miss the exact ID.
+      }
       const pending=fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority,revalidate);
       if(priority){
         // A tap must not queue behind the full page timeout on both routes.
@@ -2158,7 +2181,7 @@ function debutPreviewOnly(){
 }
 function renderSyncRequestDetails(){
   const details=el('syncDetails');
-  const diagnostics=syncFailureDetails().filter(row=>/^\/data\/(?:boot\.json\.gz|reader-status\.json|catalog-(?:core|covers)\.json\.gz|cover-backups\.json\.gz|intros-(?:hot|\d+)\.json\.gz|(?:intro-pages|card-intros|debut-intros|books)\/b\d+\.json\.gz|(?:trends|radar|book-dates|debut-(?:pool|today|pre))\.json\.gz)$/.test(row.path));
+  const diagnostics=syncFailureDetails().filter(row=>/^\/data\/(?:boot\.json\.gz|reader-status\.json|catalog-(?:core|covers)\.json\.gz|cover-backups\.json\.gz|intros-(?:hot|\d+)\.json\.gz|intro-text\/b\d+\.json|(?:intro-pages|card-intros|debut-intros|books)\/b\d+\.json\.gz|(?:trends|radar|book-dates|debut-(?:pool|today|pre))\.json\.gz)$/.test(row.path));
   details.hidden=!diagnostics.length;
   el('syncRequestDetails').textContent=diagnostics.map(row=>[
     row.origin+row.path,
@@ -2171,6 +2194,11 @@ function renderSyncRequestDetails(){
     Number.isInteger(row.elapsedMs)?row.elapsedMs+' ms':'',
     Number.isInteger(row.bytes)?row.bytes+' B':'',
   ].filter(Boolean).join(' · ')).join('\n');
+  if(diagnostics.length){
+    const local=cachedVers.core||'未载入';
+    el('syncRequestDetails').textContent='简介版 2 · 本机书目 '+local+' · 目标 '+(activeSubVers?.core||'检查中')+
+      ' · '+(source?.books?.some(b=>b.introPreview)?'自带预览':'旧书目按页补齐')+'\n'+el('syncRequestDetails').textContent;
+  }
 }
 window.addEventListener('touxian:sync-error',renderSyncRequestDetails);
 function renderPage(opts={}){
@@ -4486,6 +4514,7 @@ async function initBackgroundSync(bootP){
   let embedded;
   try{embedded=JSON.parse(el('firstPage').textContent);}catch{}
   if(embedded){
+    bundledTextVersions=embedded.subVers?.introText||[];
     activeDataVer=embedded.dataVer;
     introChunkTotal=embedded.introChunks;
     applyStartupData(embedded);

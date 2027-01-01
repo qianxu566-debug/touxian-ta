@@ -1342,6 +1342,17 @@ for offset in range(0, len(ordered_slim), 90):
     (page_dir / f'b{offset // 90}.json.gz').write_bytes(page_gz)
     page_hasher.update(page_gz)
 
+# WebView can stall after 200 headers on both binary gzip endpoints. Provide
+# independent, browser-decoded JSON pages small enough for a single screen jump.
+text_dir = out / 'data' / 'intro-text'
+text_dir.mkdir(exist_ok=True)
+text_versions = []
+for offset in range(0, len(ordered_slim), 30):
+    texts = {b['id']: b['intro'] for b in ordered_slim[offset:offset + 30] if b.get('intro')}
+    raw = json.dumps(texts, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    (text_dir / f'b{offset // 30}.json').write_bytes(raw)
+    text_versions.append(sha10(raw))
+
 intro_pairs = [
     (b['id'], b['intro'])
     for b in sorted(slim_books, key=lambda b: (-(eff_readers(b) or 0), b['id']))
@@ -2334,6 +2345,7 @@ sub_vers = {
     'introsHot': intros_hot_ver,
     'cardIntros': card_intro_ver,
     'introPages': page_hasher.hexdigest()[:10],
+    'introText': text_versions,
     'debutPool': debut_pool_ver,
     'debutToday': sha10(today_gz),
     'debutPre': debut_pre_ver,
@@ -2450,6 +2462,7 @@ if os.environ.get('GITHUB_ACTIONS') == 'true':
     data_dir = out / 'data'
     assets = ['catalog-core.json.gz', 'catalog-covers.json.gz', 'trends.json.gz',
               'cover-backups.json.gz', 'boot.json.gz', 'debut-today.json.gz', 'debut-pool.json.gz']
+    assets.extend(file.relative_to(data_dir).as_posix() for file in sorted((data_dir / 'intro-text').glob('b*.json')))
     for directory in ('intro-pages', 'card-intros', 'books'):
         assets.extend(file.relative_to(data_dir).as_posix()
                       for file in sorted((data_dir / directory).glob('b*.json.gz')))
