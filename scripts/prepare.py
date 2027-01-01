@@ -54,6 +54,7 @@ if out.resolve() != cwd:
 
 from cover_candidates import ALLOWED_COVER_HOSTS, backup_url
 from startup_html import write_startup
+from debut_snapshot import load_debut_snapshot
 
 
 def is_allowed_cover_url(u):
@@ -127,18 +128,12 @@ if catalog_src.exists():
 
 catalog_ids = set(catalog_map.keys())
 
-raw_debut_pool = {}
-if debut_pool_src.exists():
-    try:
-        with gzip.open(debut_pool_src, 'rt', encoding='utf-8') as fh:
-            raw_debut_pool = json.load(fh)
-    except Exception:
-        raw_debut_pool = {}
-if not isinstance(raw_debut_pool, dict):
-    raw_debut_pool = {}
-raw_dp_books = raw_debut_pool.get('books') if isinstance(raw_debut_pool.get('books'), dict) else {}
-if os.environ.get('GITHUB_ACTIONS') == 'true' and not raw_dp_books:
-    raise ValueError('首秀原始快照缺失、损坏或为空，保留已发布网站')
+raw_debut_pool = load_debut_snapshot(
+    debut_pool_src,
+    actions=os.environ.get('GITHUB_ACTIONS') == 'true',
+    pages=os.environ.get('CF_PAGES') in ('1', 'true'),
+)
+raw_dp_books = raw_debut_pool.get('books', {})
 
 
 book_dates = {}
