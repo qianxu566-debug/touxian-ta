@@ -584,11 +584,11 @@ export function renderDetailMarkup(ctx) {
     introSectionHtml = `<div class="dIntroBody${isLongIntro && !introExpanded ? ' clamped' : ''}" id="detailIntroBody">${renderIntroParas(introParas)}</div>
              ${isLongIntro ? `<button type="button" class="dIntroToggle" id="detailIntroToggle" aria-expanded="${introExpanded}">${introExpanded ? '收起简介 ▴' : '展开全部简介 ▾'}</button>` : ''}`;
   } else if (previewParas.length) {
-    introSectionHtml = `<div class="dIntroBody" id="detailIntroBody">${renderIntroParas(previewParas)}</div>${introLoading ? '<p class="dIntroStatus" role="status">正在加载完整简介…</p>' : ''}`;
+    introSectionHtml = `<div class="dIntroBody" id="detailIntroBody">${renderIntroParas(previewParas)}</div>${introLoading ? '<p class="dIntroStatus" role="status">正在加载完整简介…</p>' : '<button type="button" id="detailIntroRetry" class="dIntroStatus">完整简介暂未加载，点此重试</button>'}`;
   } else if (introLoading) {
     introSectionHtml = '<p class="dIntroStatus dIntroStatusSolo" role="status">正在加载作品简介…</p>';
   } else {
-    introSectionHtml = '<p class="dIntroMissing">当前暂无简介（资料待补），可直接前往番茄官方查看最新章节与导读。</p>';
+    introSectionHtml = '<p class="dIntroMissing"><button type="button" id="detailIntroRetry">简介暂未加载，点此重试</button></p>';
   }
 
   const badgeHtml = renderRankBadges(radarPayload, book.id, book._badges || book.badges);

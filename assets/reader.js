@@ -95,9 +95,33 @@ function clearRouteFailures(path){
   for(const [key,row] of recentSyncFailures)if(row.path===path){recentSyncFailures.delete(key);changed=true;}
   if(changed)window.dispatchEvent(new CustomEvent('touxian:sync-error'));
 }
-export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal,validate}={}){
+export async function fetchWithRetry(path,options={}){
   const local=new URL(path,location.href);
-  const routes=routeCandidates(local,ver);
+  const routes=routeCandidates(local,options.ver);
+  // WebView can reach a mirror for the shell while the primary hangs on media.
+  // Hedge only public, version-checked media; don't cancel a slow valid response
+  // just because the backup returned an older release faster.
+  if(routes.length!==2||!options.ver||!/^\/data\/(?:catalog-covers\.json\.gz|(?:intro-pages|card-intros|debut-intros)\/)/.test(local.pathname))
+    return fetchRoutes(local,routes,options);
+  const ctrl=new AbortController();
+  let startBackup,timer;
+  const delay=new Promise(resolve=>{startBackup=resolve;timer=setTimeout(resolve,1300);});
+  const cancel=()=>{ctrl.abort();startBackup();};
+  if(options.signal?.aborted)cancel();
+  options.signal?.addEventListener('abort',cancel,{once:true});
+  const load=target=>fetchRoutes(local,[target],{...options,signal:ctrl.signal});
+  try{
+    const first=load(routes[0]).catch(err=>{startBackup();throw err;});
+    return await Promise.any([first,delay.then(()=>load(routes[1]))]);
+  }catch(error){
+    throw error.errors?.[1]||error.errors?.[0]||error;
+  }finally{
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort',cancel);
+    cancel();
+  }
+}
+async function fetchRoutes(local,routes,{gz=true,timeoutMs=15000,stallMs=0,maxTotalMs=90000,retries=2,ver='',noCache=false,signal,validate}){
   const effStallMs=stallMs>0?stallMs:Math.max(timeoutMs,15000);
   const effMaxTotalMs=Math.max(maxTotalMs||90000,timeoutMs+effStallMs);
   let lastError;
@@ -157,6 +181,7 @@ export async function fetchWithRetry(path,{gz=true,timeoutMs=15000,stallMs=0,max
         stage='validate';
         await validateRouteVersion({data,buf},ver,target,local);
         if(validate)await validate({data,buf},ver,target.href);
+        if(signal?.aborted)throw Error('CANCELLED');
         clearRouteFailures(target.pathname);
         return {data,buf};
       }catch(err){

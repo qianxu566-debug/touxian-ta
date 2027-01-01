@@ -51,6 +51,9 @@ def check_site(data, source):
             raise ValueError(f'core book {bid} missing from source')
         if source[bid]:
             expected[bid] = source[bid]
+            preview = source[bid][:46].rstrip() + ('…' if len(source[bid]) > 46 else '')
+            if book.get('introPreview') != preview:
+                raise ValueError(f'catalog preview missing or different for {bid}')
     if not expected:
         raise ValueError('published core contains no books with introductions')
 

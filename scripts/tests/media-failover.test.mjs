@@ -49,6 +49,30 @@ test('bucket failover verifies the independent group version and rejects stale m
     assert.equal(calls.filter(x=>x.pathname.endsWith('boot.json.gz')).length,1);
   }
 });
+test('a stalled cover route is cancelled only after the verified alternate succeeds',async()=>{
+  const bytes=makeGzip({'123':'https://p.byteimg.com/cover'});
+  const ver=createHash('sha1').update(bytes).digest('hex').slice(0,10);
+  let cancelled=false;
+  const {reader,calls}=await start((u,{signal})=>u.origin===M?new Response(bytes):new Promise((_,reject)=>{
+    signal.addEventListener('abort',()=>{cancelled=true;reject(Error('cancelled'));});
+  }));
+  const result=await reader.fetchWithRetry('/data/catalog-covers.json.gz',{ver,timeoutMs:20000,retries:0});
+  assert.equal(result.data['123'],'https://p.byteimg.com/cover');
+  assert.equal(cancelled,true);
+  assert.deepEqual(calls.map(u=>u.origin),[P,M]);
+  assert.deepEqual(reader.syncFailureDetails(),[]);
+});
+test('a failed backup does not cancel the valid slow page',async()=>{
+  const valid=Promise.withResolvers(),ver='55bc67ff10';
+  const {reader}=await start(u=>{
+    if(u.origin===P)return valid.promise;
+    setTimeout(()=>valid.resolve(gz({123:'full text'})),80);
+    throw new TypeError('unreachable');
+  });
+  const result=await reader.fetchWithRetry('/data/intro-pages/b50.json.gz',{ver,retries:0});
+  assert.equal(result.data['123'],'full text');
+  assert.deepEqual(reader.syncFailureDetails(),[]);
+});
 test('do not route account API or arbitrary URLs to the mirror',async()=>{
   const {reader,calls}=await start(()=>{throw new TypeError('Failed to fetch');});
   await assert.rejects(reader.fetchWithRetry('/api/account',{retries:0,gz:false}));

@@ -413,7 +413,6 @@ let bootData=null, catalogReady=false, debutPublication=null;
 const categoryChannels=new Map(),mainNames=new Set();
 const introStore=new Map(), coverStore=new Map(), cardIntroPreviews=new Map(), cachedVers={core:'',trends:'',radar:'',dates:'',hot:'',covers:'',introsHot:'',debutPool:'',debutPre:'',debutIntros:''}, failedTasks=new Set(), loadedIntroChunks=new Map();
 const activeTaskPromises=new Map(), introLoadingIds=new Set(), prefetchedShardBuckets=new Set();
-const isIntrosHotInFlight=()=>activeTaskPromises.has('introsHot');
 let coreReady=false, trendsReady=false, radarReady=false, datesReady=false, hotReady=false, introsHotReady=false, debutPoolReady=false, debutPreReady=false;
 let introChunkTotal=0, introsLoaded=0, activeDataVer='', activeSubVers=null, syncingCount=0, introLoadStartedVer='';
 let activeIntroStream=null, dataSyncStarted=false;
@@ -1562,11 +1561,12 @@ function hydrateVisibleCardIntros(){
     const book=lookupBook(id)||{id};
     const preview=knownCardPreview(book);
     const blurbBtn=card.querySelector('.blurb');
-    if(preview&&blurbBtn&&(blurbBtn.hidden||blurbBtn.dataset.retry)){
+    const full=knownCardIntro(book);
+    if(full)delete card.dataset.introUnavailable;
+    if(preview&&blurbBtn&&(blurbBtn.hidden||blurbBtn.dataset.retry||blurbBtn.textContent!==preview)){
       delete blurbBtn.dataset.retry;
       blurbBtn.textContent=preview;blurbBtn.hidden=false;
     }
-    const full=knownCardIntro(book);
     if(full&&card.classList.contains('introOpen')){
       const box=card.querySelector('.blurbFull');
       if(box&&box.dataset.loading==='1'&&!box.hidden){
@@ -1598,7 +1598,15 @@ function fetchIntroBucket(dir,bucket,bid,priority,revalidate){
         let data=!revalidate&&cached?.ver===ver&&hasRequestedIntro(cached.data)?cached.data:null;
         if(!data){
           try{
-            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?9000:12000,stallMs:10000,maxTotalMs:25000});
+            if(cached?.ver&&cached.ver!==ver&&hasRequestedIntro(cached.data)){
+              for(const id of job.ids){
+                const text=cached.data[id];
+                if(typeof text==='string'&&text.trim()&&!knownCardPreview(lookupBook(id)||{id}))
+                  cardIntroPreviews.set(id,text.slice(0,112)+(text.length>112?'…':''));
+              }
+              hydrateVisibleCardIntros();
+            }
+            const res=await fetchWithRetry(path,{ver,signal,noCache:revalidate,retries:0,timeoutMs:pages?4000:5500,stallMs:5000,maxTotalMs:12000});
             if(signal.aborted||ver!==verFor(versionKey))return;
             data=res.data;
             // A page pack from a different publication may still contain useful
@@ -1649,7 +1657,22 @@ async function ensureFullIntro(id,{priority=false,revalidate=false}={}){
     const book=byBook.get(bid)||belowSearchCutoff.get(bid);
     const index=book?source.books.indexOf(book):-1;
     if(index>=0){
-      if(!await fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority,revalidate))return '';
+      const pending=fetchIntroBucket('intro-pages',Math.floor(index/90),bid,priority,revalidate);
+      if(priority){
+        // A tap must not queue behind the full page timeout on both routes.
+        let timer;
+        const fast=await Promise.race([pending,new Promise(resolve=>{timer=setTimeout(()=>resolve(null),650);})]);
+        clearTimeout(timer);
+        if(fast===null&&!knownCardIntro(lookupBook(bid)||{id:bid})){
+          const byId=fetchIntroBucket(primaryDir,bookBucketId(bid),bid,true,revalidate);
+          await Promise.any([pending,byId].map(async task=>{
+            await task;
+            if(!knownCardIntro(lookupBook(bid)||{id:bid}))throw Error('NO_INTRO');
+          })).catch(()=>{});
+          return knownCardIntro(lookupBook(bid)||{id:bid})||'';
+        }
+        if(!fast)return '';
+      }else if(!await pending)return '';
       const text=knownCardIntro(lookupBook(bid)||{id:bid});
       if(text)return text;
     }
@@ -2219,7 +2242,7 @@ function renderPage(opts={}){
   const slice=results.slice(start,start+PAGE_SIZE);
   const nextSigs=slice.map(bookSig).join('\n');
   const curSigs=[...listing.querySelectorAll('article.book:not(.skelCard)')].map(a=>a.dataset.sig||'').join('\n');
-  if(opts.preserveIfSame&&nextSigs&&nextSigs===curSigs)return;
+  if(opts.preserveIfSame&&nextSigs&&nextSigs===curSigs){hydrateVisibleCardIntros();return;}
   if(!slice.length&&rankLoading&&!rankError&&!hasCoreFail){
     cardIntroObserver?.disconnect();
     listing.innerHTML=skeletonCards();
@@ -2871,7 +2894,7 @@ function renderActiveDetail({preserveScroll=false}={}){
   const milestones=Array.isArray(shard?.ms)?shard.ms:[];
   const fullIntro=(book?.intro||'').trim();
   const introPreview=!fullIntro&&book?knownCardPreview(book):'';
-  const introLoading=!fullIntro&&(introLoadingIds.has(bid)||shardMeta.loadingId===bid||isIntrosHotInFlight());
+  const introLoading=!fullIntro&&(introLoadingIds.has(bid)||shardMeta.loadingId===bid);
   const subLabels={history:'浏览足迹',blocks:'屏蔽管理',backup:'备份与恢复'};
   const customBackLabel=subPageReturnState?('返回'+(subLabels[subPageReturnState.myPage]||'我的')):'';
   view.innerHTML=renderDetailMarkup({
@@ -2940,6 +2963,7 @@ async function ensureDetailIntro(id,{revalidate=false}={}){
   if(!bid||introLoadingIds.has(bid)||knownCardIntro(resolveDetailBook(bid)||{id:bid}))return;
   introLoadingIds.add(bid);
   try{
+    if(revalidate&&activeBookId===bid)renderActiveDetail({preserveScroll:true});
     await ensureFullIntro(bid,{priority:true,revalidate});
   }finally{
     introLoadingIds.delete(bid);
@@ -3432,6 +3456,7 @@ window.addEventListener('popstate',e=>{
 el('bookDetailView').addEventListener('click',async e=>{
   if(e.target.closest('#detailBackBtn')){stepDetailBack();return;}
   if(e.target.closest('#detailGoSearch')){exitDetailToSearch();return;}
+  if(e.target.closest('#detailIntroRetry')){void ensureDetailIntro(activeBookId,{revalidate:true});return;}
   if(e.target.closest('#detailShardRetry')){ensureBookShard(activeBookId,{force:true});return;}
   const titleButton=e.target.closest('#detailCopyTitle');
   if(titleButton){
@@ -4011,6 +4036,8 @@ function applyIntroMap(chunkObj){
     if(below&&below.intro!==text){below.intro=text;textIndex.delete(below);}
     const eb=extraById.get(bid);
     if(eb&&eb.intro!==text){eb.intro=text;textIndex.delete(eb);}
+    const today=debutToday?.byId.get(bid);
+    if(today&&today.intro!==text){today.intro=text;textIndex.delete(today);}
     const db=debutPoolById.get(bid);
     if(db&&db.intro!==text){db.intro=text;textIndex.delete(db);}
     const pb=debutPreById.get(bid);
@@ -4173,7 +4200,7 @@ function loadLatestDebuts(){
   const retry=failedTasks.has('debutToday');
   void runSyncTask('debutToday',async()=>{
     const {data}=await fetchCached('./data/debut-today.json.gz',{ver,retries:1,timeoutMs:10000,forceNetwork:retry,validate:verifyGzipVersion});
-    if(ver!==verFor('debutToday')||cachedVers.debutPool===verFor('debutPool'))return;
+    if(ver!==verFor('debutToday'))return;
     const todayRows=data?.books;
     const mainRows=data?.mainBooks||[];
     const mainDay=publication.mainDate;
@@ -4186,6 +4213,14 @@ function loadLatestDebuts(){
     }
     const decoded=decodeDebutPool({...data,books:[...todayRows,...mainRows]});
     if(!decoded||decoded.byId.size!==todayRows.length+mainRows.length)throw Error('INVALID_DEBUT_TODAY');
+    const dayTexts={};
+    for(const b of decoded.books){
+      const text=data.intros?.[b.id];
+      if(typeof text==='string'&&text.trim())dayTexts[b.id]=b.intro=text;
+    }
+    applyIntroMap(dayTexts);
+    hydrateVisibleCardIntros();
+    if(cachedVers.debutPool===verFor('debutPool'))return;
     debutToday=decoded;
     debutTodayVersion=ver;
     initDebutDays();
@@ -4356,6 +4391,18 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
     const usable=map=>map&&typeof map==='object'&&!Array.isArray(map)&&Object.keys(map).length>0;
     const cached=await readCachedData(path);
     let covMap=null;
+    // Do not leave a warm WebView without covers for the entire retry window.
+    // Use only previously verified URLs, keyed by ID; coverSource checks expiry.
+    if(cached?.ver&&cached.ver!==cv&&usable(cached.data)&&!cachedVers.covers){
+      try{
+        await verifyGzipVersion(cached,cached.ver,path);
+        if(cv!==verFor('covers'))return;
+        for(const [id,url] of Object.entries(cached.data)){
+          if(!coverStore.has(id)&&isAllowedCoverUrl(url))coverStore.set(id,url);
+        }
+        if(coreReady)refreshViewAfter('all');
+      }catch(error){reportSyncFailure(error);}
+    }
     if(!onlyFailed&&cached?.ver===cv&&usable(cached.data)){
       try{await verifyGzipVersion(cached,cv,path);covMap=cached.data;}catch(error){reportSyncFailure(error);}
     }
@@ -4373,12 +4420,13 @@ async function syncDatasets(targetVer,{onlyFailed=false,priorityMode='',keepLoca
         covMap=cached.data;
       }
     }
+    if(cv!==verFor('covers'))return;
     for(const [bid,url] of Object.entries(covMap)){
       if(isAllowedCoverUrl(url))coverStore.set(String(bid),url);
     }
     for(const book of source?.books||[]){
       const u=covMap[book.id];
-      if(isAllowedCoverUrl(u))book.coverUrl=u;
+      if(u&&coverStore.get(String(book.id))===u)book.coverUrl=u;
     }
     for(const [bid,book] of extraById){
       const u=covMap[bid];
@@ -4460,13 +4508,16 @@ async function initBackgroundSync(bootP){
   // A complete local catalog stays usable while checking for a newer release.
   // Never replace it with an old version advertised by a cached document.
   let local;
-  if(!embedded||coreReady){
+  // A WebView may start from yesterday's shell or a lagging backup.
+  // Avoid downloading that entire publication before processing the live boot.
+  if(!embedded||coreReady||isAndroidAppShell()||location.hostname==='touxianta.pages.dev'){
     local=coreReady?readCachedData('./data/boot.json.gz').then(hit=>{
       if(!liveManifest&&hit?.data?.subVers?.core===cachedVers.core){
         applyStartupData(hit.data);
       }
     }):null;
-    await Promise.race([renderStartup,new Promise(resolve=>{timer=setTimeout(resolve,1000);})]);
+    const bootBudget=globalThis.location?.hostname==='touxianta.pages.dev'?3000:1000;
+    await Promise.race([renderStartup,new Promise(resolve=>{timer=setTimeout(resolve,bootBudget);})]);
     if(local&&!liveManifest)await Promise.race([local,new Promise(resolve=>setTimeout(resolve,150))]);
   }
   clearTimeout(timer);
@@ -4474,6 +4525,20 @@ async function initBackgroundSync(bootP){
   const publication=()=>JSON.stringify([activeDataVer,activeSubVers]);
   const startedVer=publication();
   const keepLocalCore=coreReady&&!liveManifest;
+  // The cached catalog already has card previews. When offline, avoid decoding
+  // trends, radar and the hot pack in the middle of the user's first search.
+  // Visible ID/page lookups still use Cache Storage, and reconnect wakes sync.
+  if(keepLocalCore&&globalThis.navigator?.onLine===false&&mode==='search'){
+    await new Promise(resolve=>{
+      function resume(){
+        clearTimeout(delay);
+        window.removeEventListener('online',resume);
+        resolve();
+      }
+      const delay=setTimeout(resume,3000);
+      window.addEventListener('online',resume);
+    });
+  }
   await syncDatasets(activeDataVer,{keepLocalCore});
   // A late boot can describe a newer publication than the cached HTML.
   await renderStartup;

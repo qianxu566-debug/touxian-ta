@@ -3,7 +3,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { gunzipSync } = require('node:zlib');
+const { gunzipSync, gzipSync } = require('node:zlib');
+const { createHash } = require('node:crypto');
 const { chromium } = require('playwright-core');
 
 const site = path.resolve(process.argv[2] || path.join(__dirname, '../../_site'));
@@ -145,6 +146,10 @@ async function checkMediaRecovery(browser) {
     await page.goto(origin, {waitUntil: 'commit'});
     await page.waitForFunction(() => Number(document.querySelector('#pageInput').max) > 900);
     const ids = await jump(page, 650);
+    const previews = await page.locator('#list article[data-id]').evaluateAll(cards =>
+      cards.map(c => [c.dataset.id, c.querySelector('.blurb:not([hidden])')?.textContent]));
+    assert.equal(previews.length,30);
+    for(const [bid,text] of previews)assert.ok(text?.startsWith(full[bid].trim().slice(0,20)),bid+' missing offline preview');
     const id = ids.find(id => !excluded.has(id) && full[id]?.trim().length > 150 && validCover(id));
     assert.ok(id, 'Need a deep book served by both unavailable resources');
     const selector = '#list article[data-id="' + id + '"]';
@@ -162,10 +167,10 @@ async function checkMediaRecovery(browser) {
     await page.clock.fastForward(61_000);
     await page.waitForFunction(({selector, prefix}) => {
       const card = document.querySelector(selector);
-      return card?.querySelector('.blurb')?.textContent.startsWith(prefix)
+      return card?.querySelector('.blurb')?.textContent===prefix
         && !card.querySelector('.blurb').dataset.retry
         && card.querySelector('img.coverImg')?.naturalWidth === 40;
-    }, {selector, prefix: full[id].trim().slice(0, 20)}, {timeout: 12000});
+    }, {selector, prefix: full[id]}, {timeout: 12000});
     assert.deepEqual(errors, []);
     console.log('PASS mobile cover table and introduction recover after simultaneous HTTP 503');
   } finally {
@@ -179,7 +184,8 @@ async function checkMediaRecovery(browser) {
     args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'],
   });
   const dataGate = Promise.withResolvers(), hotGate = Promise.withResolvers(), oldGate = Promise.withResolvers();
-  let holdOld = false, failPages = false;
+  let holdOld = false, failPages = false, holdCovers = false, slowPages = false;
+  const lateMedia=Promise.withResolvers();
   const blocked = new Set(), missing = new Set(), oldPaths = new Set();
   const errors = [], requests = [];
   try {
@@ -204,6 +210,10 @@ async function checkMediaRecovery(browser) {
         requests.push(name);
         await dataGate.promise;
         if (name === hot) await hotGate.promise;
+        if ((holdCovers && name === '/data/catalog-covers.json.gz') || (slowPages && name.startsWith('/data/intro-pages/'))) {
+          blocked.add(name);
+          await lateMedia.promise;
+        }
         if (failPages && name.startsWith('/data/intro-pages/')) {
           missing.add(name);
           return route.fulfill({status: 404});
@@ -253,6 +263,15 @@ async function checkMediaRecovery(browser) {
     await checkDeepPage(page, 650, { skip: new Set([...requests, ...oldPaths]) });
     oldGate.resolve();
     assert.equal(requests.filter(name => name === core).length, 1);
+    // WebView may reopen from an older cover cache while both live media
+    // endpoints stall. Keep the pack unavailable until the tap test completes.
+    const oldCoverBytes=gzipSync(JSON.stringify({[firstId]:covers[firstId]}));
+    const oldCoverVer=createHash('sha1').update(oldCoverBytes).digest('hex').slice(0,10);
+    await page.evaluate(async ({bytes,ver})=>{
+      const cache=await caches.open('touxian-data-v1');
+      await cache.put('/data/catalog-covers.json.gz',new Response(new Uint8Array(bytes),{headers:{'X-Touxian-Ver':ver}}));
+    },{bytes:[...oldCoverBytes],ver:oldCoverVer});
+    holdCovers=true;
     const warmStart = requests.length;
     await page.reload({ waitUntil: 'commit' });
     await ready();
@@ -260,10 +279,25 @@ async function checkMediaRecovery(browser) {
     assert.ok(!requests.slice(warmStart).includes(core), 'Reopening downloaded unchanged catalog');
     assert.ok(!requests.slice(warmStart).includes(pagePath(firstId)), 'Reopening downloaded unchanged intro page');
     assert.ok(!requests.some(name => /^\/data\/intros-\d/.test(name)), 'Browsing fetched full-text search chunks');
+    assert.ok(blocked.has('/data/catalog-covers.json.gz'),'new covers should still be blocked');
+    slowPages=true;
+    const slowIds=await jump(page,182);
+    const slowId=slowIds.find(id=>!excluded.has(id)&&full[id]?.length>150&&!requests.includes(bucketPath(id)));
+    assert.ok(slowId);
+    const slowPage=pagePath(slowId);
+    {
+      const selector='#list article[data-id="'+slowId+'"]';
+      await page.locator(selector+' .blurb').tap();
+      await page.waitForFunction(({selector,text})=>
+        document.querySelector(selector+' .blurb')?.textContent===text,{selector,text:full[slowId]},{timeout:3500});
+      assert.ok(blocked.has(slowPage)&&requests.includes(bucketPath(slowId)));
+    }
+    lateMedia.resolve();
     assert.deepEqual(errors, []);
     console.log('PASS mobile cold and cached introductions outside the popular pack');
     await checkMediaRecovery(browser);
   } finally {
+    lateMedia.resolve();
     dataGate.resolve();
     hotGate.resolve();
     oldGate.resolve();

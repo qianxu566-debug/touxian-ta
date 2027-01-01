@@ -121,15 +121,46 @@ export function bindCoverRecovery(root,resolveUrls) {
     run(img,s);
   }
   function loaded({target:img}) {
+    if(watching.has(img))unwatch(img);
     if(img.naturalWidth && pending.has(img)){img.style.opacity='';clear(img);}
   }
-  const cleanup=new MutationObserver(()=>{for(const img of pending.keys())if(!root.contains(img))clear(img);});
+  // A stalled initial WebView image request may never dispatch 'error'.
+  // Only probe visible images; leave the original request alive until a backup loads.
+  const watching=new Map();
+  function unwatch(img){
+    clearTimeout(watching.get(img));watching.delete(img);initial.unobserve(img);
+  }
+  const initial=new IntersectionObserver(entries=>{
+    for(const {target:img,isIntersecting} of entries){
+      if(!watching.has(img))continue;
+      clearTimeout(watching.get(img));
+      if(!isIntersecting)continue;
+      watching.set(img,setTimeout(()=>{
+        unwatch(img);
+        if(!pending.has(img)&&!img.complete&&root.contains(img)&&visible(img))failed({target:img});
+      },3500));
+    }
+  });
+  const watch=()=>{
+    for(const img of root.querySelectorAll('img.coverImg')){
+      if(!img.src||pending.has(img)||watching.has(img)||!idOf(img))continue;
+      if(img.complete){if(!img.naturalWidth)failed({target:img});continue;}
+      watching.set(img,0);initial.observe(img);
+    }
+  };
+  const cleanup=new MutationObserver(()=>{
+    for(const img of pending.keys())if(!root.contains(img))clear(img);
+    for(const img of watching.keys())if(!root.contains(img)||pending.has(img))unwatch(img);
+    watch();
+  });
+  watch();
   cleanup.observe(root,{subtree:true,childList:true});
   const refresh=()=>pending.forEach((s,img)=>run(img,s,true));
   bindings.set(root,refresh);
   root.addEventListener('error',failed,true);root.addEventListener('load',loaded,true);
   window.addEventListener('online',refresh);document.addEventListener('visibilitychange',refresh);
   return ()=>{
+    watching.forEach((s,img)=>unwatch(img));initial.disconnect();
     pending.forEach((s,img)=>clear(img));cleanup.disconnect();observer.disconnect();bindings.delete(root);
     root.removeEventListener('error',failed,true);root.removeEventListener('load',loaded,true);
     window.removeEventListener('online',refresh);document.removeEventListener('visibilitychange',refresh);

@@ -72,9 +72,9 @@ def sha10(raw: bytes) -> str:
     return hashlib.sha1(raw).hexdigest()[:10]
 
 
-def intro_preview(intro):
+def intro_preview(intro, limit=112):
     text = (intro or '').strip()
-    return text[:112].rstrip() + '…' if len(text) > 112 else text
+    return text[:limit].rstrip() + '…' if len(text) > limit else text
 
 
 # 0. Load catalog_map early so compact history snapshots can omit redundant strings
@@ -1273,7 +1273,11 @@ ordered_slim = sorted(
 core_books = [{k: v for k, v in b.items() if k not in ('intro', 'coverUrl')} for b in ordered_slim]
 # Ship the same reader count used for sorting and the search cutoff. Otherwise
 # loading trends later moves books between pages during reading.
-for core_book in core_books:
+# All card lists must have their first two lines even when the media CDN stalls.
+# A preview is not a complete introduction and must never enter the full-text index.
+for core_book, source_book in zip(core_books, ordered_slim):
+    if source_book.get('intro'):
+        core_book['introPreview'] = intro_preview(source_book['intro'], 46)
     readers_now = eff_readers(core_book)
     if readers_now != core_book.get('readers'):
         core_book['readers'] = readers_now
@@ -1784,7 +1788,7 @@ def encode_dp_rows(items_list):
             it['lpt'],
             it['start'] or None,
             it['coverUrl'] or '',
-            it['introPreview'] if idx < 300 else '',
+            it['introPreview'] if idx < 300 else intro_preview(it['fullIntro'], 46),
             it['debutDate'],
             it['dayNum'],
             it['trigMask'],
@@ -1897,7 +1901,10 @@ debut_pool_ver = sha10(debut_pool_gz)
 today_rows = [row for row in debut_pool_payload['books'] if row[13] == debut_latest_date]
 assert len(today_rows) == debut_today_count
 main_rows = [row for row in debut_pool_payload['books'] if row[13] == main_date] if main_date != debut_latest_date else []
-today_payload = {**debut_pool_payload, 'books': today_rows, 'mainBooks': main_rows}
+# Avoid hundreds of independent ID lookups for the two most-read cohorts.
+day_intros = {it['id']: it['fullIntro'] for it in debut_items
+              if it['debutDate'] in (debut_latest_date, main_date) and it['fullIntro']}
+today_payload = {**debut_pool_payload, 'books': today_rows, 'mainBooks': main_rows, 'intros': day_intros}
 today_gz = gzip.compress(
     json.dumps(today_payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8'),
     compresslevel=6, mtime=0,
@@ -1935,7 +1942,8 @@ for bid in sorted(raw_dp_books.keys()):
     for tn in tags_list:
         pre_tag_set.add(tn)
     cover_u, _ = best_cover_across((dp_e, catalog_map.get(bid), rank_meta.get(bid)), now_s, min_ttl_s=3600)
-    full_intro = (dp_e.get('intro') or '').strip()
+    full_intro = (dp_e.get('intro') or (catalog_map.get(bid) or {}).get('intro')
+                  or (rank_meta.get(bid) or {}).get('intro') or '').strip()
     intro_prev = intro_preview(full_intro)
     pre_items.append({
         'id': bid,
@@ -1991,7 +1999,7 @@ for idx, it in enumerate(sorted(pre_items, key=lambda x: (-(x['readers'] or 0), 
         it['lpt'],
         it['start'] or None,
         it['coverUrl'] or '',
-        it['introPreview'] if idx < 200 else '',
+        it['introPreview'] if idx < 200 else intro_preview(it['fullIntro'], 46),
         it['firstSeen'],
         it['lastSeen'],
     ])
