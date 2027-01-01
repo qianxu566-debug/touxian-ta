@@ -1810,10 +1810,13 @@ async function copyBookTitle(title){
   let copied=false;
   try{await navigator.clipboard.writeText(title);copied=true;}catch{}
   if(!copied){
+    const prev=document.activeElement;
+    const ta=document.createElement('textarea');
     try{
-      const ta=document.createElement('textarea');ta.value=title;ta.style.cssText='position:fixed;opacity:0';
-      document.body.append(ta);ta.select();copied=document.execCommand('copy');ta.remove();
-    }catch{}
+      ta.value=title;ta.readOnly=true;ta.style.cssText='position:fixed;top:0;left:0;opacity:0;font-size:16px';
+      document.body.append(ta);ta.focus({preventScroll:true});ta.select();ta.setSelectionRange(0,title.length);
+      copied=document.execCommand('copy');
+    }catch{}finally{ta.remove();prev?.focus?.({preventScroll:true});}
   }
   return copied;
 }
@@ -2839,6 +2842,15 @@ function resolveDetailTrend(id,merged){
   if(liveT)return {trendObj:liveT,trendsPayload:trends};
   return {trendObj:null,trendsPayload:trends};
 }
+let titleCopyResult=null,titleCopyTimer;
+function showTitleCopyResult(){
+  const button=el('detailCopyTitle');
+  if(!button)return;
+  const result=titleCopyResult?.id===activeBookId?titleCopyResult:null;
+  button.querySelector('span').textContent=result?.ok?'已复制':'复制';
+  button.setAttribute('aria-label',result?.ok?'书名已复制':'复制书名');
+  el('detailCopyHint').textContent=result&&!result.ok?'无法自动复制，请长按或选中书名复制。':'';
+}
 function renderActiveDetail({preserveScroll=false}={}){
   if(!document.body.classList.contains('detailMode')||!activeBookId)return;
   const view=el('bookDetailView');if(!view)return;
@@ -2893,6 +2905,7 @@ function renderActiveDetail({preserveScroll=false}={}){
     milestones,
     trendRange:detailTrendRange
   });
+  if(titleCopyResult)showTitleCopyResult();
   const wrap=el('detailTrendWrap');
   if(wrap){
     bindTrendChart(wrap);
@@ -3258,6 +3271,7 @@ function openBookDetail(id,opts={}){
     el('mySubView').hidden=true;
   }
   activeBookId=bid;
+  titleCopyResult=null;
   detailIntroExpanded=Boolean(opts.introExpanded);
   detailSimilarRelaxed=Boolean(opts.similarRelaxed);
   detailTrendRange=opts.trendRange||7;
@@ -3419,6 +3433,20 @@ el('bookDetailView').addEventListener('click',async e=>{
   if(e.target.closest('#detailBackBtn')){stepDetailBack();return;}
   if(e.target.closest('#detailGoSearch')){exitDetailToSearch();return;}
   if(e.target.closest('#detailShardRetry')){ensureBookShard(activeBookId,{force:true});return;}
+  const titleButton=e.target.closest('#detailCopyTitle');
+  if(titleButton){
+    const title=titleButton.closest('.dTitleLine').querySelector('.dTitle').textContent;
+    const id=activeBookId;
+    const ok=await copyBookTitle(title);
+    if(id!==activeBookId)return;
+    clearTimeout(titleCopyTimer);
+    titleCopyResult={id,ok};
+    showTitleCopyResult();
+    if(ok)titleCopyTimer=setTimeout(()=>{
+      titleCopyResult=null;showTitleCopyResult();
+    },1800);
+    return;
+  }
   const copyBtn=e.target.closest('#detailCopyLink');
   if(copyBtn){
     const url=location.origin+location.pathname+'?book='+encodeURIComponent(activeBookId);

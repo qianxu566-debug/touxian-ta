@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {recordPhase,pendingPhases,resumePage,claimSlot} from '../run-health.mjs';
-import {supplementCatalog} from '../verify-candidates.mjs';
+import {supplementCatalog,scheduledLimits} from '../verify-candidates.mjs';
 const day='2026-12-14', now=Date.parse(day+'T05:00:00Z');
 test('partial stays pending after covers, skipped, or missing ledger',()=>{
   const l={};
@@ -17,6 +17,24 @@ test('partial stays pending after covers, skipped, or missing ledger',()=>{
   assert.equal(claimSlot(l,day,'resume',now+1800000),true);
   assert.equal(claimSlot(l,day,'resume',now+3600000),false);
 });
+test('scheduled midrange catches up while leaving rotation time, requests and pages',async()=>{
+  const catalog={supplement:{date:day,elapsedMs:420000,requests:620,pages:120,sdkPages:120,checks:500,
+    midrange:{'1/261/0':{deepest:434,pages:{}}},deepPages:0,todaySignatures:{},deepBySlice:{}}};
+  const books=new Map();
+  let calls=0;
+  const result=await supplementCatalog(catalog,books,[],[{gender:1,cid:261}],{
+    clock:()=>now+calls*850,phases:['midrange'],limits:{...scheduledLimits,delayMs:0},
+    request:async()=>{
+      const book_id=String(7000000000000000000n+BigInt(++calls));
+      books.set(book_id,{});
+      return {data:{code:0,data:{has_more:true,book_list:[{book_id,read_count:'9000'}]}}};
+    }});
+  assert.equal(result.summary.midrangePages,360);
+  assert.equal(catalog.healthV1[day].midrange.duePages,72);
+  assert.ok(result.summary.requests<=1150 && result.summary.elapsedMs<=840000);
+  assert.equal(scheduledLimits.pageLimit-result.summary.pages,50);
+});
+
 test('five empty responses stop rotation but targeted rescan clears 178 pages on four days',async()=>{
   const catalog={supplement:{midrange:{'1/261/0':{deepest:180,pages:{}}}}};
   const books=new Map([['7535538904091331608',{}]]);

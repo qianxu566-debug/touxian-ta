@@ -741,6 +741,7 @@ async function main() {
           if (point.done) return;
           let version = point.lastOkDay === today ? point.version || '' : '';
           let lastSig = point.lastOkDay === today ? point.lastSig || '' : '';
+          let retryPage = -1;
           for (let page = resumePage(point,today); page <= 3; page++) {
             const offset = page * 100;
             if (rateLimited || Date.now() >= discoveryDeadline) break;
@@ -761,14 +762,12 @@ async function main() {
               const { data, headers } = await fetchJson(`https://fanqienovel.com/api/rank/category/list?${q}`, {
                 timeoutMs: Math.min(15000, discoveryDeadline - Date.now()), retries: 0,
               });
-              if (cnDay() !== today || data.code !== 0 || !Array.isArray(data.data?.book_list)) {
-                rankErrors++;
-                break;
-              }
+              if (cnDay() !== today) break;
+              if (data.code !== 0 || !Array.isArray(data.data?.book_list)) throw Error('invalid-rank-page');
               const list = data.data.book_list;
               if (!list.length) { Object.assign(point, {done:true, lastOkDay:today}); break; }
               const sig = list.map((b) => b.bookId).join(',');
-              if (sig === lastSig) { rankErrors++; break; }
+              if (sig === lastSig) throw Error('duplicate-rank-page');
               lastSig = sig;
               version = data.data.rankVersion || version;
               const font = headers.get('x-tt-zhal') || '';
@@ -804,7 +803,17 @@ async function main() {
               if (list.length < 100 || page === 3) { point.done = true; break; }
             } catch (e) {
               rankErrors++;
+              const cause = e.rateLimited ? 'rate-limited' :
+                ['duplicate-rank-page','invalid-rank-page'].includes(e.message) ? e.message : 'request-error';
+              console.warn('[debut-rank]',rankKey(scope),'page='+ (page+1),cause,'status='+ (e.status||'-'));
               if (e.rateLimited) { rateLimited = e.message; recordPause('rank',null,e); }
+              if (!rateLimited && ![404,444].includes(e.status) && retryPage !== page &&
+                  Date.now()+2500 < discoveryDeadline && cnDay()===today) {
+                retryPage=page;
+                await sleep(1200);
+                page--; // Retry this exact offset/version once. Never skip the failed page.
+                continue;
+              }
               break;
             }
           }
@@ -812,7 +821,7 @@ async function main() {
         { shouldStop: () => Boolean(rateLimited) || Date.now() >= discoveryDeadline }
       );
       mark('debutA',scopes.length > 0 && scopes.every(scope => rankCursor[rankKey(scope)]?.done),
-        'rank-incomplete',{rankRequests,rankErrors,cursor:rankCursor,
+        rateLimited?'rate-limited':'rank-incomplete',{rankRequests,rankErrors,cursor:rankCursor,totalScopes:scopes.length,
           remaining:scopes.filter(scope => !rankCursor[rankKey(scope)]?.done).length});
       console.log(`[channel-A newrank] reqs=${rankRequests} newDebuts=${rankNewDebuts} stopped=${rateLimited || 'ok'}`);
     };
@@ -820,6 +829,8 @@ async function main() {
     const runLibraryChannel = async ({ sort, maxPage, deadlineMs, onRows, early = false }) => {
       const key = early ? 'earlyC' : sort ? 'debutC' : 'debutB';
       if (!early && !phases.includes(key)) return;
+      const initialPages = sort ? sort1Pages : sort0Pages;
+      const priorPages = health[key]?.okPages || 0;
       const startedSec = health[key]?.startedSec || Math.floor(Date.now()/1000);
       let errors = 0, capped = 0;
       const cursor = phaseCursor(key);
@@ -951,7 +962,8 @@ async function main() {
         return point?.done || point?.lastOkDay===today;
       }).length;
       mark(key,scopes.length>0 && completedScopes===scopes.length,
-        why,{cursor,startedSec,errors,okPages:sort?sort1Pages:sort0Pages,
+        why,{cursor,startedSec,errors,okPages:priorPages+(sort?sort1Pages:sort0Pages)-initialPages,
+          headScopes:scopes.filter(s=>cursor[slice(s)]?.done || cursor[slice(s)]?.nextPage>=2).length,
           visitedScopes,totalScopes:scopes.length,remaining:scopes.length-completedScopes});
       console.log('[debut-list]',key,health[key].reason,'visited='+visitedScopes+'/'+scopes.length,
         'remaining='+health[key].remaining,'errors='+errors);
@@ -1040,11 +1052,16 @@ async function main() {
     const repairSmallTail = slot === 'fallback' && phases.includes('debutB') &&
       phases.includes('debutC') && health.debutB?.remaining > 0 && health.debutB.remaining <= 4 &&
       discoveryDeadline - Date.now() > 300000;
-    if (repairSmallTail) await runChannelB(Math.min(discoveryDeadline, Date.now() + 90000));
-    if (slot === 'recovery' && phases.includes('earlyC') && !rateLimited) await runChannelC(true);
-    if (slot === 'fallback' || slot === 'recent') await runChannelC();
+    // Finish missing rank pages and short primary tails before a potentially
+    // long recent-update pass can consume the deadline or trip its breaker.
     await runChannelA();
-    if (!repairSmallTail || (health.debutB.status !== 'complete' && Date.now() < discoveryDeadline)) await runChannelB();
+    if (repairSmallTail) await runChannelB(Math.min(discoveryDeadline, Date.now() + 90000));
+    if (slot === 'recovery') {
+      await runChannelB(phases.includes('earlyC') ? Math.min(discoveryDeadline,Date.now()+90000) : discoveryDeadline);
+      if (phases.includes('earlyC') && !rateLimited && !listCircuitBroken) await runChannelC(true);
+    }
+    if (slot === 'fallback' || slot === 'recent') await runChannelC();
+    if (slot !== 'recovery' && (!repairSmallTail || (health.debutB.status !== 'complete' && Date.now() < discoveryDeadline))) await runChannelB();
     if (preScan && !rateLimited && !listCircuitBroken && discoveryDeadline - Date.now() > 60000) {
       await runChannelC(true);
     }

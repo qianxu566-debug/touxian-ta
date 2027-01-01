@@ -19,9 +19,9 @@ const phaseReasons = new Set([
   'budget', 'budget-exhausted', 'page-budget', 'max-pages', 'time-budget', 'rate-limited',
   'empty-taxonomy', 'empty-streak', 'page-error', 'partial', 'complete', 'pending', 'pause',
   'limited', 'deadline', 'not-started', 'incomplete', 'request-budget', 'check-budget',
-  'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
+  'rank-incomplete', 'quota-backlog', 'budget-or-pause', 'missing-scopes', 'unfinished-slices', 'observations-incomplete',
 ]);
-const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays', 'newDuePages', 'unknownPages', 'visitedScopes', 'totalScopes'];
+const numericPhaseKeys = ['okPages', 'attemptedPages', 'duePages', 'remaining', 'oldestDays', 'newDuePages', 'unknownPages', 'visitedScopes', 'totalScopes', 'headScopes'];
 const phaseStatuses = new Set(['pending', 'partial', 'complete', 'failed', 'skipped']);
 const nonnegativeInteger = value => Number.isSafeInteger(value) && value >= 0;
 const yesterday = day => new Date(Date.parse(day) - DAY_MS).toISOString().slice(0, 10);
@@ -34,6 +34,19 @@ function rejectedRunCounts(runs) {
     rejected[reason] = (rejected[reason] || 0) + 1;
   }
   return rejected;
+}
+
+// Distinguish daily coverage from optional depth. Missing categories, explicit
+// throttling, overdue pages and missing evidence still require attention.
+export function rollingProgress(key, phase) {
+  if (phase?.status !== 'partial') return false;
+  if (key === 'midrange') return phase.reason === 'quota-backlog' &&
+    phase.unknownPages === 0 && phase.oldestDays === 7 && phase.duePages > 0 &&
+    phase.okPages > 0 && phase.okPages === phase.attemptedPages;
+  if (key === 'debutC') return ['time-budget','page-budget','pause'].includes(phase.reason) &&
+    phase.totalScopes === 40 && phase.visitedScopes === 40 && phase.headScopes === 40 &&
+    nonnegativeInteger(phase.remaining) && phase.remaining > 0 && phase.remaining <= 40;
+  return false;
 }
 
 export function summarizeDay({day, expected = [], runs = [], phases = {}, metrics = {}}) {
@@ -71,7 +84,7 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
     const required = ['ranks', 'watermark', 'sdk', 'midrange', 'rotation', 'debutA', 'debutB', 'debutC', 'debutD'].includes(key)
       || expected.some(slot => slot.task === 'deep');
     if (!required && key === 'deep') continue;
-    if (phases[key]?.status !== 'complete') {
+    if (phases[key]?.status !== 'complete' && !rollingProgress(key,phases[key])) {
       statuses.push('partial');
       reasons.push((phases[key] ? 'phase-incomplete:' : 'phase-unreported:') + key);
     }
@@ -84,7 +97,11 @@ export function summarizeDay({day, expected = [], runs = [], phases = {}, metric
     statuses.push('partial');
     reasons.push(metrics.coverProbe?.status === 'failed' ? 'cover-probe-below-target' : 'cover-probe-missing');
   }
-  if (!metrics.searchable) {
+  if (metrics.delivery && !['published','recovered'].includes(metrics.delivery)) {
+    statuses.push('partial');
+    reasons.push('reader-delivery-unconfirmed');
+  }
+  if (!metrics.searchable || (Array.isArray(metrics.searchable) && !metrics.searchable.length)) {
     statuses.push('partial');
     reasons.push('searchable-ids-missing');
   }
@@ -367,7 +384,7 @@ export function auditDays({reports, probes = {}, history = {}, lastDay, limit}) 
     const {runs, phases, searchable, coverProbe, review, exitAudit, exitReasons, readerStudies, readerSample, exitReconciled, delivery, discoveryRecovered} = metricsForDay(day);
     const movement = catalogMovement(metricsForDay(yesterday(day)).searchable, searchable, exitReasons);
     results[day] = {
-      ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe, review, requireEvening:day >= '2026-12-19'}}),
+      ...summarizeDay({day, expected: expectedForDay(day), runs, phases, metrics: {searchable, coverProbe, review, delivery, requireEvening:day >= '2026-12-19'}}),
       review,
       phases, rejectedRuns: rejectedRunCounts(runs), coverProbe: coverProbe || null, exitAudit: exitAudit || null, movement,
       readerStudy: summarizeStudy(day, readerStudies),

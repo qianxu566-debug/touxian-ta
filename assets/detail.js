@@ -672,7 +672,12 @@ export function renderDetailMarkup(ctx) {
             ${coverUrl ? `<img class="coverImg" src="${esc(coverUrl)}" referrerpolicy="no-referrer" alt="${esc(book.title)}封面">` : ''}
           </div>
           <div class="dHeroMeta">
-            <h1 class="dTitle">${esc(book.title)}</h1>
+            <div class="dTitleLine">
+              <h1 class="dTitle">${esc(book.title)}</h1>${book.title ? `<button type="button" id="detailCopyTitle" class="dCopyTitle" aria-label="复制书名" title="复制书名">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a1 1 0 0 0-1-1H5a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1h1"/></svg>
+                <span>复制</span></button>` : ''}
+            </div>
+            <div class="dCopyHint" role="status" id="detailCopyHint"></div>
             <div class="dAuthorRow">
               <span>作者：</span><a href="#detailAuthor" class="dAuthorJump" title="查看同署名作品">${esc(book.author || '未知')}</a>
               ${book.channel ? `<span class="dChTag">${esc(book.channel)}</span>` : ''}

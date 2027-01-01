@@ -19,6 +19,13 @@ export const DEFAULT_LIMITS = {
   delayMs: 180,
 };
 
+// ~2,186 tracked pages / 7 days = 313/day before the other scans refresh
+// overlapping pages. Leave headroom to pay down overdue pages, not a minimum.
+export const scheduledLimits = {
+  sdkPageLimit:120, deepPageLimit:50, midrangePageLimit:360, pageLimit:530,
+  delayMs:220, budgetMs:900_000, midReserveMs:360_000, midReserveRequests:360,
+};
+
 const MIDRANGE_START_PAGE = 3; // 0-based page_index for Page 4 (1-based)
 const MIDRANGE_DUE_DAYS = 7;
 
@@ -219,9 +226,9 @@ export async function supplementCatalog(catalog, books, hotIds, taxonomy, option
   // Hold part of the shared daily budget back for the later slots.
   const reserveMid = !phases.includes('midrange') && !catalog.healthV1?.[today]?.midrange;
   const reserveRotation = !phases.includes('rotation') && !catalog.healthV1?.[today]?.rotation;
-  lim.requestLimit -= (reserveMid ? 100 : 0) + (reserveRotation ? 50 : 0);
+  lim.requestLimit -= (reserveMid ? (lim.midReserveRequests ?? 100) : 0) + (reserveRotation ? 50 : 0);
   const deadline = startedAt + lim.budgetMs - (state.elapsedMs ?? 0)
-    - (reserveMid ? 120000 : 0) - (reserveRotation ? 60000 : 0);
+    - (reserveMid ? (lim.midReserveMs ?? 120000) : 0) - (reserveRotation ? 60000 : 0);
   const attempts = {sdk:0, rotation:0, midrange:0};
   const stats = {};
   const runSlice = {};

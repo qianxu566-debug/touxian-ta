@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {verifiedCoverProbe} from '../health-audit.mjs';
+import {verifiedCoverProbe,summarizeDay} from '../health-audit.mjs';
 import {publicHealth} from '../public-health.mjs';
 
 test('public reports group scheduled events and omit raw source values', () => {
@@ -22,6 +22,37 @@ test('public reports group scheduled events and omit raw source values', () => {
   assert.deepEqual(result.midrange, {okPages:50, duePages:133, oldestDays:null});
   assert.equal(result.study.matched, null);
   assert.equal(result.movement.net, -1);
+});
+
+test('require daily evidence; split recent depth and in-window rotation from overdue or failed work',()=>{
+  const day='2027-01-01';
+  const key=day+'/debut/19:23';
+  const runs=[{key,publish:'success'}];
+  const phases=Object.fromEntries(['ranks','watermark','sdk','rotation','debutA','debutB','debutD']
+    .map(k=>[k,{status:'complete'}]));
+  phases.debutC={status:'partial',reason:'pause',visitedScopes:40,totalScopes:40,headScopes:40,remaining:37};
+  phases.midrange={status:'partial',reason:'quota-backlog',oldestDays:7,unknownPages:0,duePages:30,okPages:360,attemptedPages:360};
+  const metrics={delivery:'published',searchable:['1'],coverProbe:{status:'passed'}};
+  const result=()=>summarizeDay({day,expected:[key],runs,phases,metrics});
+  const report=()=>publicHealth({[day]:{...result(),phases}}).days[0];
+  assert.equal(report().status,'complete');
+  assert.equal(report().progress.length,2);
+  assert.match(report().progress.join(''),/37 个分类/);
+  for(const edit of [{headScopes:39},{headScopes:undefined},{reason:'rate-limited'},{totalScopes:39}]) {
+    const prev=phases.debutC;
+    phases.debutC={...prev,...edit};
+    assert.equal(result().status,'partial');
+    phases.debutC=prev;
+  }
+  metrics.delivery='collected-only';
+  assert.equal(result().status,'partial');
+  metrics.delivery='published';
+  phases.midrange.oldestDays=10;
+  assert.match(report().issues.join(''),/超期 3 天/);
+  phases.debutA={status:'partial',reason:'rank-incomplete',remaining:1};
+  assert.match(report().issues.join(''),/1 个分类未扫完/);
+  runs[0].publish='failure';
+  assert.equal(report().status,'failed');
 });
 
 test('only the newest fourteen dates appear, with zero distinct from unknown', () => {

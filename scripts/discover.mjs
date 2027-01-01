@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { recordSlicePageSuccess, supplementCatalog } from './verify-candidates.mjs';
+import { recordSlicePageSuccess, supplementCatalog, scheduledLimits } from './verify-candidates.mjs';
 import {
   MIN_READERS,
   cnDay,
@@ -852,7 +852,7 @@ if ((!ranksOnly || recovery) && !isDeep && (!rateLimited || sdkAfterWebFailure) 
   }
   const supplementStart = Date.now();
   const phases = activeSlot==='primary'?['sdk']:activeSlot==='midrange'?['midrange']:activeSlot==='resume'?['rotation']:undefined;
-  const limits = { sdkPageLimit:120,deepPageLimit:50,midrangePageLimit:50,pageLimit:220,delayMs:220 };
+  const limits = phases ? scheduledLimits : {sdkPageLimit:120,deepPageLimit:50,midrangePageLimit:50,pageLimit:220,delayMs:220};
   const supplement = await supplementCatalog(catalog, books, hotIds, taxonomy, { limits,phases,sdkBoardCandidates });
   if (supplement.rateLimited) explicitLimit = true;
   if (supplement.rateLimited || ledger[today]?.rotation?.reason==='empty-streak') rateLimited = 'supplement-paused';

@@ -19,7 +19,12 @@ const full = {};
 for (let i = 0; i < boot.introChunks; i++) Object.assign(full, read('intros-' + i));
 const covers = read('catalog-covers');
 const bucketPath = id => '/data/card-intros/b' + id.slice(-2) + '.json.gz';
-const pageIndex = new Map(read('catalog-core').books.map((book, i) => [String(book.id), Math.floor(i / 90)]));
+const coreRows = read('catalog-core').books;
+const trendRows = read('trends').books;
+assert.equal(coreRows.filter(b=>b.readers>=8000).length,boot.stats.totalBooks,'search cutoff before trend hydration');
+assert.ok(coreRows.every(b=>!Number.isFinite(trendRows[b.id]?.[0]) || b.readers===trendRows[b.id][0]),
+  'background trend hydration must not reorder the catalog');
+const pageIndex = new Map(coreRows.map((book, i) => [String(book.id), Math.floor(i / 90)]));
 const pagePath = id => '/data/intro-pages/b' + pageIndex.get(id) + '.json.gz';
 const introPaths = ids => ids.flatMap(id => [pagePath(id), bucketPath(id)]);
 const validCover = id => {
@@ -80,6 +85,30 @@ async function checkDeepPage(page, number, {expectedId, skip = new Set()} = {}) 
   await card.locator('.nameLink').tap();
   const detail = page.locator('#detailIntroBody');
   await detail.waitFor({ state: 'visible' });
+  const copy = page.locator('#detailCopyTitle');
+  const title = await page.locator('.dTitle').textContent();
+  const before = page.url();
+  await page.evaluate(() => {
+    window.lastCopied = null;
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{window.lastCopied=text;}}});
+  });
+  await copy.tap();
+  assert.equal(await page.evaluate(()=>window.lastCopied),title);
+  assert.equal(page.url(),before);
+  assert.equal((await copy.textContent()).trim(),'已复制');
+  assert.ok(await copy.evaluate(b=>b.getBoundingClientRect().right<=innerWidth));
+  if(number===421){
+    await page.evaluate(()=>{
+      navigator.clipboard.writeText=async()=>{throw Error('denied')};
+      document.execCommand=cmd=>{window.fallbackCopy=document.activeElement.value;return cmd==='copy'};
+    });
+    await copy.tap();
+    assert.equal(await page.evaluate(()=>window.fallbackCopy),title);
+    await page.evaluate(()=>{document.execCommand=()=>{throw Error('blocked')}});
+    await copy.tap();
+    assert.match(await page.locator('#detailCopyHint').textContent(),/长按/);
+    assert.equal(await page.locator('body > textarea').count(),0);
+  }
   await page.locator('#detailIntroToggle[aria-expanded="false"]').tap();
   assert.deepEqual(await detail.locator('p').allTextContents(), paragraphs);
   await page.locator('#detailBackBtn').tap();

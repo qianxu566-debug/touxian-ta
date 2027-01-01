@@ -32,9 +32,12 @@ summary{cursor:pointer;list-style:none;font-weight:600}
 summary::-webkit-details-marker{display:none}
 summary::after{content:'＋'}
 details[open] summary::after{content:'－'}
-summary span{margin-left:auto}
+summary .badges{margin-left:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:5px}
+summary .pill{font-size:12px;padding:3px 8px}
+summary{font-variant-numeric:tabular-nums;white-space:nowrap}
+.progress{padding:9px 12px;background:#f4f6f2;border-radius:9px;font-size:14px}
 .line{border-top:1px solid #e5ebe6;padding:9px 0;font-size:15px}
-.line b{text-align:right;font-variant-numeric:tabular-nums}
+.line b{text-align:right;font-variant-numeric:tabular-nums;flex-shrink:0;max-width:58%}
 ul{padding-left:21px;font-size:15px}
 li+li{margin-top:5px}
 footer{margin-top:20px}
@@ -61,6 +64,7 @@ footer{margin-top:20px}
   <p><small id="stamp">正在读取最近的日报…</small></p>
   <p id="notice" role="status" hidden></p>
   <p id="verdict"></p>
+  <small>日常检查包含发布、主采、复查及封面抽测。中段按 7 天轮巡；近期更新逐类查前两页或到末页，另列 26 小时深扫进度。</small>
   <p id="trend"></p>
   <div id="history"></div>
   <footer>点开日期查看当天的补漏、封面和异常。缺少记录时，结果标为未知。<p><a href="https://github.com/qianxu566-debug/touxian-ta/actions/workflows/health-audit.yml">查看巡检运行记录 ↗</a></p></footer>
@@ -151,7 +155,7 @@ function updateNotice(){
   el('notice').hidden = !warnings.length;
   el('notice').textContent = warnings.join(' · ');
 }
-const labels = {complete:'正常',partial:'部分完成',failed:'有任务失败',missing:'缺少记录'};
+const labels = {complete:'日常检查通过',partial:'有待核查项',failed:'有任务失败',missing:'缺少记录'};
 const count = value => Number.isSafeInteger(value) ? value.toLocaleString('zh-CN') : '未知';
 const time = date => new Date(Date.parse(date) + 8 * 3600000).toISOString().slice(0,16).replace('T',' ');
 
@@ -251,8 +255,8 @@ function render(report, local){
   const last = report.days[0];
   el('verdict').textContent = latest + ' ' + ({
     failed:'有任务失败。请查看下方的失败时段和上方的在读日期。',
-    partial:'有工作尚未完成或缺少记录。系统会按计划继续补采。',
-    complete:'各项巡检通过，无需处理。',
+    partial:'有待核查项，具体影响见下方明细。',
+    complete:last.progress?.length?'日常检查通过，另有补扫进度。':'日常检查通过。',
     missing:'缺少运行记录，需要维护者核对巡检任务。',
   }[last.status] || '运行情况未知。');
   el('history').replaceChildren();
@@ -260,13 +264,16 @@ function render(report, local){
     const box = add(el('history'),'details','');
     box.open = i === 0;
     const heading = add(box,'summary',day.day);
-    add(heading,'span',labels[day.status] || '未知','pill ' + day.status);
+    const badges=add(heading,'span','','badges');
+    if (['published','recovered'].includes(day.delivery)) add(badges,'span',day.delivery==='published'?'在读已发布':'在读已补发','pill complete');
+    add(badges,'span',labels[day.status] || '未知','pill ' + day.status);
     const line = (name,value) => add(add(box,'div',name,'line'),'b',value);
     if (day.issues?.length) {
       const list = add(box,'ul','');
       for (const issue of day.issues) add(list,'li',issue);
     }
-    line('中段补扫成功 / 待扫页数',count(day.midrange?.okPages)+' / '+count(day.midrange?.duePages));
+    for (const note of day.progress || []) add(box,'p',note,'progress');
+    line('中段已补 / 剩余页数',count(day.midrange?.okPages)+' / '+count(day.midrange?.duePages));
     if (day.midrange?.oldestDays != null) line('最久未扫',count(day.midrange.oldestDays)+' 天');
     if (day.midrange?.newDuePages != null) line('新到期待查',count(day.midrange.newDuePages)+' 页');
     if (day.midrange?.unknownPages != null) line('上次检查日期未知',count(day.midrange.unknownPages)+' 页');

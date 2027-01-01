@@ -1276,6 +1276,13 @@ ordered_slim = sorted(
     key=lambda b: (hot_idx.get(b['id'], 10**9), -(eff_readers(b) or 0), b['id']),
 )
 core_books = [{k: v for k, v in b.items() if k not in ('intro', 'coverUrl')} for b in ordered_slim]
+# Ship the same reader count used for sorting and the search cutoff. Otherwise
+# loading trends later moves books between pages during reading.
+for core_book in core_books:
+    readers_now = eff_readers(core_book)
+    if readers_now != core_book.get('readers'):
+        core_book['readers'] = readers_now
+        core_book.pop('readersText', None)
 core_sig_bytes = json.dumps(
     {'coverage': cat.get('coverage'), 'books': sorted(core_books, key=lambda b: b['id'])},
     ensure_ascii=False,

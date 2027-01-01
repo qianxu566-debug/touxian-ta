@@ -223,6 +223,27 @@ test('rank and library restart at the head on a new business day', t => {
   assert.deepEqual(result.healthV1[prior], priorHealth);
 });
 
+test('one transient rank failure retries the same fourth page, without losing earlier coverage',t=>{
+  const {run}=fixture(t,{books:{1:{state:'baseline',lastSeen:prior}},healthV1:{
+    [day]:{debutB:complete,debutC:complete,debutA:{status:'partial',cursor:{
+      '1/1141':{lastOkDay:day,nextPage:3,version:'snapshot'}
+    }}}
+  }});
+  const result=run('23:23',`
+    let n=0;
+    globalThis.fetch=async raw=>{
+      const u=new URL(raw);
+      if(u.pathname.includes('category_list'))return Response.json({code:0,data:[]});
+      if(u.searchParams.get('offset')!=='300'||u.searchParams.get('rank_version')!=='snapshot')throw Error('wrong rank cursor');
+      if(!n++)return new Response('unavailable',{status:503});
+      return Response.json({code:0,data:{book_list:[]}});
+    };`);
+  const a=result.healthV1[day].debutA;
+  assert.equal(a.status,'complete');
+  assert.equal(a.rankRequests,2);
+  assert.equal(a.rankErrors,1);
+});
+
 test('an unknown library count leaves the current page pending', t => {
   const key = '1/1141/0';
   const {run} = fixture(t, {books:{1:{state:'baseline',lastSeen:prior}}, healthV1:{
